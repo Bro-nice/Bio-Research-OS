@@ -1,0 +1,6 @@
+{
+  "name": "Bio-Research OS",
+  "description": "AI-powered computational biology research operating system with multi-step RNA-seq pipelines, provenance-linked knowledge graph, executable notebooks, and grounded co-pilot.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
