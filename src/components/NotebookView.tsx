@@ -1,10 +1,11 @@
-import { useState } from 'react';
-import { ArrowRight, Play, Plus, Terminal } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, Cpu, Play, Plus, Terminal } from 'lucide-react';
+import { buildPyodidePreludeDocs, type PyodideRunResponse } from '../lib/notebookKernel';
 import type { NotebookCell, ResearchProject } from '../lib/types';
 
 interface NotebookViewProps {
   project: ResearchProject;
-  onExecuteCell: (cellId: string, title: string, code: string) => Promise<void>;
+  onIngestClientRun: (payload: Record<string, unknown>) => Promise<void>;
   onInspectNode: (nodeId: string) => void;
   onNavigateVisuals: () => void;
   busy: boolean;
@@ -12,73 +13,190 @@ interface NotebookViewProps {
 
 const SNIPPET_PRESETS = [
   {
-    label: 'Filter High-Confidence DEGs',
-    title: 'Strict DEG Filter (|log2FC| >= 1.5)',
-    code: `# Filter strong differential expression hits and write node to graph\ndeg = filter_deg(lfc=1.5, padj=0.05)\ntop_genes(n=6)`,
+    label: 'pandas DEG Filter',
+    title: 'Filter Significant DEGs (pandas)',
+    code: [
+      'import pandas as pd',
+      'df = bio_os.get_deg_table()',
+      'sig = df[(df["padj"] <= 0.05) & (df["log2FoldChange"].abs() >= 1.5)].sort_values("log2FoldChange", ascending=False)',
+      'print(f"Tested {len(df)} genes; {len(sig)} pass |log2FC| >= 1.5 & padj <= 0.05")',
+      'bio_os.emit_table(sig[["gene", "pathway", "log2FoldChange", "padj", "robustness"]], max_rows=10)',
+      'bio_os.log_result(f"Pandas DEG Filter (n={len(sig)})", {"significant": len(sig)})',
+    ].join('\n'),
   },
   {
-    label: 'Record Verified Claim',
-    title: 'Register EGFR Bypass Claim',
-    code: `create_claim("EGFR upregulation exceeds 2-fold in resistant replicates", evidence="RES-003")`,
+    label: 'matplotlib Histogram',
+    title: 'Plot log2FC Distribution (matplotlib)',
+    code: [
+      'import numpy as np',
+      'import matplotlib.pyplot as plt',
+      'df = bio_os.get_deg_table()',
+      'fig, ax = plt.subplots(figsize=(6.4, 3.0))',
+      'ax.hist(df["log2FoldChange"], bins=18, color="#1D4ED8", edgecolor="white", alpha=0.88)',
+      'ax.axvline(0, color="#64748B", linestyle="--", linewidth=1)',
+      'ax.set_title("Distribution of log2 Fold Changes (Pyodide matplotlib)")',
+      'ax.set_xlabel("log2 Fold Change")',
+      'ax.set_ylabel("Gene Count")',
+      'bio_os.emit_figure(fig)',
+      'print(f"Mean log2FC={np.mean(df[\'log2FoldChange\']):.3f}, SD={np.std(df[\'log2FoldChange\']):.3f}")',
+    ].join('\n'),
   },
   {
-    label: 'Check FASTQ QC',
-    title: 'Verify QC Summary Thresholds',
-    code: `qc_summary()`,
+    label: 'SciPy Rank-Sum Check',
+    title: 'Verify DUSP6 via scipy.stats.mannwhitneyu',
+    code: [
+      'from scipy import stats',
+      'df = bio_os.get_deg_table()',
+      'row = df[df["gene"] == "DUSP6"].iloc[0]',
+      'u, p = stats.mannwhitneyu(row["treatedCounts"], row["controlCounts"], alternative="two-sided")',
+      'print(f"DUSP6 exact Mann-Whitney U={u}, p={p:.4f}")',
+      'bio_os.log_result("SciPy DUSP6 Rank-Sum", {"uStat": float(u), "pValue": float(p)})',
+    ].join('\n'),
   },
   {
-    label: 'Compute Sequence GC%',
-    title: 'KRAS Amplicon GC Content',
-    code: `compute_gc("ATGACTGAATATAAACTTGTGGTAGTTGGAGCTGGTGGCGTAGGCAAGAG")`,
+    label: 'Register Typed Claim',
+    title: 'Create Typed Claim from Python',
+    code: [
+      'df = bio_os.get_deg_table()',
+      'egfr = df[df["gene"] == "EGFR"].iloc[0]',
+      'lfc = float(egfr["log2FoldChange"])',
+      'print(f"EGFR log2FC = {lfc:.3f}")',
+      'bio_os.create_claim(',
+      '    f"EGFR upregulation ({lfc:+.2f} log2FC) observed in resistant replicates",',
+      '    "RES-003",',
+      '    {"target": "EGFR", "metric": "log2FC", "op": ">", "value": 1.0, "maxPadj": 0.05}',
+      ')',
+    ].join('\n'),
   },
 ];
 
 export function NotebookView({
   project,
-  onExecuteCell,
+  onIngestClientRun,
   onInspectNode,
   onNavigateVisuals,
   busy,
 }: NotebookViewProps) {
-  const [drafts, setDrafts] = useState<Record<string, { title: string; code: string }>>(() => {
-    const init: Record<string, { title: string; code: string }> = {};
+  const [drafts, setDrafts] = useState<Record<string, { title: string; code: string; seed: number }>>(() => {
+    const init: Record<string, { title: string; code: string; seed: number }> = {};
     for (const c of project.notebookCells) {
-      init[c.id] = { title: c.title, code: c.code };
+      init[c.id] = { title: c.title, code: c.code, seed: c.randomSeed ?? 42 };
     }
     return init;
   });
 
-  const [newCellTitle, setNewCellTitle] = useState('New Exploratory Analysis');
+  const [newCellTitle, setNewCellTitle] = useState(SNIPPET_PRESETS[0].title);
   const [newCellCode, setNewCellCode] = useState(SNIPPET_PRESETS[0].code);
+  const [newCellSeed, setNewCellSeed] = useState(42);
   const [showNew, setShowNew] = useState(false);
 
-  const getDraft = (cell: NotebookCell) =>
-    drafts[cell.id] ?? { title: cell.title, code: cell.code };
+  const workerRef = useRef<Worker | null>(null);
+  const [runningCellId, setRunningCellId] = useState<string | null>(null);
+  const [runtimeMessage, setRuntimeMessage] = useState('');
 
-  const updateDraft = (cellId: string, field: 'title' | 'code', val: string, fallback: NotebookCell) => {
+  useEffect(() => {
+    return () => {
+      workerRef.current?.terminate();
+    };
+  }, []);
+
+  const getDraft = (cell: NotebookCell) =>
+    drafts[cell.id] ?? { title: cell.title, code: cell.code, seed: cell.randomSeed ?? 42 };
+
+  const updateDraft = (
+    cellId: string,
+    field: 'title' | 'code' | 'seed',
+    val: string | number,
+    fallback: NotebookCell
+  ) => {
     setDrafts((prev) => ({
       ...prev,
       [cellId]: {
-        title: field === 'title' ? val : prev[cellId]?.title ?? fallback.title,
-        code: field === 'code' ? val : prev[cellId]?.code ?? fallback.code,
+        title: field === 'title' ? String(val) : prev[cellId]?.title ?? fallback.title,
+        code: field === 'code' ? String(val) : prev[cellId]?.code ?? fallback.code,
+        seed: field === 'seed' ? Number(val) || 42 : prev[cellId]?.seed ?? fallback.randomSeed ?? 42,
       },
     }));
   };
 
-  const handleAddAndRun = async (e: React.FormEvent) => {
+  const executeInPyodide = (cellId: string, title: string, code: string, randomSeed: number) => {
+    setRunningCellId(cellId);
+    setRuntimeMessage('Initializing isolated Pyodide CPython WASM worker…');
+
+    if (!workerRef.current) {
+      workerRef.current = new Worker(new URL('../workers/pyodideWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+    }
+    const worker = workerRef.current;
+    const reqId = `py-${Date.now()}`;
+
+    const handleMsg = async (
+      event: MessageEvent<PyodideRunResponse | { id: string; kind: 'progress'; message: string }>
+    ) => {
+      if (event.data.id !== reqId) return;
+      if (event.data.kind === 'progress') {
+        setRuntimeMessage(event.data.message);
+        return;
+      }
+      worker.removeEventListener('message', handleMsg);
+      const res = event.data as PyodideRunResponse;
+      setRunningCellId(null);
+      setRuntimeMessage('');
+
+      await onIngestClientRun({
+        engine: 'pyodide',
+        cellId,
+        title,
+        code,
+        status: res.status,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        table: res.table,
+        figureDataUrl: res.figureDataUrl,
+        loggedResults: res.loggedResults,
+        loggedClaims: res.loggedClaims,
+        codeHash: res.codeHash,
+        randomSeed: res.randomSeed,
+      });
+    };
+
+    worker.addEventListener('message', handleMsg);
+    worker.postMessage({
+      id: reqId,
+      code,
+      randomSeed,
+      datasets: project.datasets.map((d) => ({
+        id: d.id,
+        name: d.name,
+        format: d.format,
+        rawContent: d.rawContent,
+        checksumSha256: d.checksumSha256,
+      })),
+      degResults: project.degResults,
+    });
+  };
+
+  const handleAddAndRun = (e: React.FormEvent) => {
     e.preventDefault();
     const cellId = `CELL-${Date.now()}`;
-    await onExecuteCell(cellId, newCellTitle, newCellCode);
+    executeInPyodide(cellId, newCellTitle, newCellCode, newCellSeed);
     setShowNew(false);
   };
+
+  const isWorking = busy || runningCellId !== null;
 
   return (
     <div className="space-y-6">
       <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
+          <div className="flex items-center gap-2 text-xs font-mono text-[#0F766E] mb-1">
+            <Cpu className="w-3.5 h-3.5" />
+            Pyodide CPython WASM v0.27.3 · Real numpy / pandas / scipy / matplotlib
+          </div>
           <h1 className="text-xl font-semibold text-slate-900">Executable Research Notebook</h1>
           <p className="text-sm text-slate-600 mt-0.5">
-            Run deterministic Python-compatible bioinformatics cells against project data. Every execution records its code hash and writes an output node to the knowledge graph.
+            Executes genuine Python inside an isolated WebWorker with deterministic seeding, SHA-256 code hashing, inline matplotlib PNG capture, and automatic provenance graph logging.
           </p>
         </div>
         <button
@@ -91,9 +209,15 @@ export function NotebookView({
         </button>
       </div>
 
+      {runtimeMessage && (
+        <div className="px-4 py-2.5 bg-blue-50 border border-blue-200 rounded-md text-xs font-mono text-[#1E3A8A]">
+          {runtimeMessage}
+        </div>
+      )}
+
       {/* Quick Presets */}
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="text-slate-500 font-medium mr-1">Insert template:</span>
+        <span className="text-slate-500 font-medium mr-1">Insert Python template:</span>
         {SNIPPET_PRESETS.map((preset) => (
           <button
             key={preset.label}
@@ -110,21 +234,38 @@ export function NotebookView({
         ))}
       </div>
 
+      <details className="bg-slate-50 border border-slate-200 rounded-md px-4 py-2.5 text-xs">
+        <summary className="font-mono font-medium text-slate-700 cursor-pointer">
+          View available bio_os Python bridge bindings
+        </summary>
+        <pre className="mt-2 font-mono text-[11px] text-slate-600 whitespace-pre-wrap leading-relaxed">
+          {buildPyodidePreludeDocs()}
+        </pre>
+      </details>
+
       {showNew && (
-        <form
-          onSubmit={handleAddAndRun}
-          className="bg-white border border-slate-200 rounded-lg p-5 space-y-3"
-        >
-          <input
-            type="text"
-            aria-label="New cell title"
-            value={newCellTitle}
-            onChange={(e) => setNewCellTitle(e.target.value)}
-            className="w-full px-3 py-1.5 text-sm font-medium bg-slate-50 border border-slate-200 rounded-md"
-          />
+        <form onSubmit={handleAddAndRun} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <input
+              type="text"
+              aria-label="New cell title"
+              value={newCellTitle}
+              onChange={(e) => setNewCellTitle(e.target.value)}
+              className="flex-1 min-w-[220px] px-3 py-1.5 text-sm font-medium bg-slate-50 border border-slate-200 rounded-md"
+            />
+            <label className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-600">
+              seed:
+              <input
+                type="number"
+                value={newCellSeed}
+                onChange={(e) => setNewCellSeed(Number(e.target.value) || 42)}
+                className="w-20 px-2 py-1 bg-slate-50 border border-slate-200 rounded"
+              />
+            </label>
+          </div>
           <textarea
             aria-label="New cell Python code"
-            rows={4}
+            rows={7}
             spellCheck={false}
             value={newCellCode}
             onChange={(e) => setNewCellCode(e.target.value)}
@@ -140,11 +281,11 @@ export function NotebookView({
             </button>
             <button
               type="submit"
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+              disabled={isWorking}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded-md cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
-              Run &amp; Log to Graph
+              Run in Pyodide &amp; Log
             </button>
           </div>
         </form>
@@ -154,13 +295,12 @@ export function NotebookView({
       <div className="space-y-5">
         {project.notebookCells.map((cell, idx) => {
           const draft = getDraft(cell);
+          const isThisRunning = runningCellId === cell.id;
           return (
             <div key={cell.id} className="bg-white border border-slate-200 rounded-lg overflow-hidden">
               <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <span className="font-mono text-xs text-slate-400 tabular-nums">
-                    In [{idx + 1}]
-                  </span>
+                  <span className="font-mono text-xs text-slate-400 tabular-nums">In [{idx + 1}]</span>
                   <input
                     type="text"
                     aria-label={`Title for ${cell.id}`}
@@ -169,7 +309,22 @@ export function NotebookView({
                     className="bg-transparent text-sm font-semibold text-slate-900 focus:outline-none focus:underline min-w-[200px] flex-1"
                   />
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-500">
+                    seed
+                    <input
+                      type="number"
+                      aria-label={`Random seed for ${cell.id}`}
+                      value={draft.seed}
+                      onChange={(e) => updateDraft(cell.id, 'seed', Number(e.target.value) || 42, cell)}
+                      className="w-14 px-1.5 py-0.5 bg-white border border-slate-200 rounded text-slate-800"
+                    />
+                  </label>
+                  {cell.codeHash && (
+                    <span className="text-[11px] font-mono text-slate-400" title={cell.codeHash}>
+                      sha:{cell.codeHash.slice(0, 8)}
+                    </span>
+                  )}
                   {cell.generatedNodeId && (
                     <button
                       type="button"
@@ -182,12 +337,12 @@ export function NotebookView({
                   )}
                   <button
                     type="button"
-                    disabled={busy}
-                    onClick={() => onExecuteCell(cell.id, draft.title, draft.code)}
+                    disabled={isWorking}
+                    onClick={() => executeInPyodide(cell.id, draft.title, draft.code, draft.seed)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <Play className="w-3 h-3" />
-                    Run Cell
+                    {isThisRunning ? 'Running…' : 'Run Cell'}
                   </button>
                 </div>
               </div>
@@ -195,7 +350,7 @@ export function NotebookView({
               <div className="p-4 bg-[#0F172A]">
                 <textarea
                   aria-label={`Code editor for ${cell.title}`}
-                  rows={Math.max(3, draft.code.split('\n').length)}
+                  rows={Math.max(4, draft.code.split('\n').length)}
                   spellCheck={false}
                   value={draft.code}
                   onChange={(e) => updateDraft(cell.id, 'code', e.target.value, cell)}
@@ -203,18 +358,32 @@ export function NotebookView({
                 />
               </div>
 
-              {cell.stdout && (
+              {(cell.stdout || cell.stderr || cell.table || cell.figureDataUrl) && (
                 <div className="border-t border-slate-200 p-4 space-y-4 bg-white">
-                  <div className="flex items-start gap-2">
-                    <Terminal className="w-3.5 h-3.5 text-slate-400 mt-0.5 shrink-0" />
-                    <pre
-                      className={`font-mono text-xs whitespace-pre-wrap leading-relaxed ${
-                        cell.status === 'error' ? 'text-rose-700' : 'text-slate-700'
-                      }`}
-                    >
-                      {cell.stdout}
+                  {cell.stdout && (
+                    <div className="flex items-start gap-2">
+                      <Terminal className="w-3.5 h-3.5 text-slate-400 mt-0.5 shrink-0" />
+                      <pre className="font-mono text-xs whitespace-pre-wrap leading-relaxed text-slate-700">
+                        {cell.stdout}
+                      </pre>
+                    </div>
+                  )}
+
+                  {cell.stderr && (
+                    <pre className="font-mono text-xs whitespace-pre-wrap leading-relaxed text-rose-700 bg-rose-50 border border-rose-200 rounded p-3">
+                      {cell.stderr}
                     </pre>
-                  </div>
+                  )}
+
+                  {cell.figureDataUrl && (
+                    <div className="border border-slate-200 rounded-md p-3 bg-white inline-block max-w-full">
+                      <img
+                        src={cell.figureDataUrl}
+                        alt={`Matplotlib figure output from ${cell.title}`}
+                        className="max-w-full h-auto rounded"
+                      />
+                    </div>
+                  )}
 
                   {cell.table && (
                     <div className="overflow-x-auto border border-slate-200 rounded-md">

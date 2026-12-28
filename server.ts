@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
@@ -15,48 +14,86 @@ import {
   serializePipelineYaml,
 } from './src/lib/bioinformatics';
 import {
+  evaluateClaimAssertion,
+  propagateInvalidation,
+} from './src/lib/invalidationEngine';
+import {
   canDeleteNode,
   executeGraphQuery,
   stripPiiForExternalApi,
   verifyGeneratedClaims,
 } from './src/lib/provenance';
-import { executeNotebookCell } from './src/lib/notebookKernel';
+import { selectProjectStats } from './src/lib/selectors';
 import { createSeedProjects } from './src/lib/seedData';
+import { createRepository, type StoredUser } from './src/server/repository';
 import type {
   AuthUser,
   ChatMessage,
   CitationItem,
+  ClaimAssertion,
   DatasetFile,
   GraphEdge,
   GraphNode,
+  NegativeResultEntry,
   PipelineRun,
   ResearchProject,
+  StatisticalMethod,
 } from './src/lib/types';
-
-interface StoredUser {
-  id: string;
-  name: string;
-  email: string;
-  role: 'Lead Investigator' | 'Computational Biologist' | 'Reviewer';
-  passwordHash: string;
-  salt: string;
-  avatarUrl?: string;
-}
-
-interface PersistedStore {
-  users: StoredUser[];
-  projects: ResearchProject[];
-}
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), '.data');
-const STORE_PATH = path.join(DATA_DIR, 'bio_os_store.json');
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Require an explicit GEMINI_MODEL env var (zero hardcoded non-standard model IDs)
+const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || '';
+
+// Strictly fail closed in production if SESSION_SECRET is missing or weak
+function resolveSessionSecret(): string {
+  const configured = process.env.SESSION_SECRET?.trim() || '';
+  if (IS_PROD) {
+    if (configured.length < 16) {
+      throw new Error(
+        '[SECURITY] SESSION_SECRET must be set (>= 16 characters) when NODE_ENV=production. ' +
+          'Generate one with: openssl rand -hex 32'
+      );
+    }
+    return configured;
+  }
+  if (configured.length >= 16) return configured;
+  console.warn(
+    '[SECURITY] SESSION_SECRET not set in development; generating ephemeral dev key (sessions reset on restart).'
+  );
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SECRET = resolveSessionSecret();
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
+
+async function callGeminiWithRetry(
+  params: { model: string; system_instruction: string; input: string; store: false },
+  maxRetries = 2
+) {
+  let attempt = 0;
+  let lastError: unknown;
+  while (attempt <= maxRetries) {
+    try {
+      return await ai.interactions.create(params);
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const retryable = /\b(429|500|502|503|504|rate limit|timeout|ECONNRESET)\b/i.test(msg);
+      if (!retryable || attempt === maxRetries) break;
+      const delayMs = 350 * Math.pow(2, attempt);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      attempt += 1;
+    }
+  }
+  throw lastError;
+}
 
 function sha256(content: string): string {
   return crypto.createHash('sha256').update(content).digest('hex');
@@ -116,57 +153,32 @@ function verifyToken(token: string): AuthUser | null {
   }
 }
 
-function loadStore(): PersistedStore {
-  try {
-    if (fs.existsSync(STORE_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')) as PersistedStore;
-      if (Array.isArray(parsed.projects) && parsed.projects.length > 0) {
-        return parsed;
-      }
-    }
-  } catch {
-    // Fall back to fresh seed store if file is unreadable
-  }
+// Initialize ACID SQLite WAL repository
+const repo = createRepository(DATA_DIR);
 
-  const demoSaltElena = crypto.randomBytes(16).toString('hex');
-  const demoSaltMarcus = crypto.randomBytes(16).toString('hex');
-  const store: PersistedStore = {
-    users: [
-      {
-        id: 'usr-elena',
-        name: 'Dr. Elena Vance',
-        email: 'elena.vance@biolab.org',
-        role: 'Lead Investigator',
-        passwordHash: '',
-        salt: demoSaltElena,
-        avatarUrl: '/src/assets/images/avatar_researcher_elena_1798361624664.jpg',
-      },
-      {
-        id: 'usr-marcus',
-        name: 'Dr. Marcus Chen',
-        email: 'marcus.chen@biolab.org',
-        role: 'Computational Biologist',
-        passwordHash: '',
-        salt: demoSaltMarcus,
-        avatarUrl: '/src/assets/images/avatar_researcher_marcus_1798361626508.jpg',
-      },
-    ],
-    projects: createSeedProjects(),
-  };
-  saveStore(store);
-  return store;
+if (repo.listProjects().length === 0) {
+  const demoUsers: StoredUser[] = [
+    {
+      id: 'usr-elena',
+      name: 'Dr. Elena Vance',
+      email: 'elena.vance@biolab.org',
+      role: 'Lead Investigator',
+      passwordHash: '',
+      salt: crypto.randomBytes(16).toString('hex'),
+      avatarUrl: '/src/assets/images/avatar_researcher_elena_1798361624664.jpg',
+    },
+    {
+      id: 'usr-marcus',
+      name: 'Dr. Marcus Chen',
+      email: 'marcus.chen@biolab.org',
+      role: 'Computational Biologist',
+      passwordHash: '',
+      salt: crypto.randomBytes(16).toString('hex'),
+      avatarUrl: '/src/assets/images/avatar_researcher_marcus_1798361626508.jpg',
+    },
+  ];
+  repo.replaceAll(demoUsers, createSeedProjects());
 }
-
-function saveStore(store: PersistedStore): void {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf8');
-  } catch (err) {
-    console.error('Failed to persist store:', err);
-  }
-}
-
-const store = loadStore();
 
 // Real-time SSE collaboration channels keyed by project ID
 const projectSubscribers = new Map<string, Set<Response>>();
@@ -195,10 +207,6 @@ function resolveUser(req: Request): AuthUser | null {
     const verified = verifyToken(token);
     if (verified) return verified;
   }
-  const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
-  if (queryToken) {
-    return verifyToken(queryToken);
-  }
   return null;
 }
 
@@ -212,13 +220,14 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   next();
 }
 
-function sanitizeProjectForClient(project: ResearchProject): ResearchProject {
-  // Keep rawContent only up to reasonable preview size if huge, though seeded files are small
-  return project;
+function commitProject(project: ResearchProject): void {
+  project.updatedAt = new Date().toISOString();
+  repo.saveProject(project);
+  broadcastProjectUpdate(project.id, 'project_updated', project);
 }
 
 const app = express();
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 // Security headers suitable for AI Studio iframe preview
 app.use((_req, res, next) => {
@@ -227,10 +236,21 @@ app.use((_req, res, next) => {
   next();
 });
 
+// ---- HEALTH & METADATA ----
+app.get('/api/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    storage: repo.getBackendName(),
+    geminiModelConfigured: Boolean(GEMINI_MODEL),
+    geminiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    nodeEnv: process.env.NODE_ENV || 'development',
+  });
+});
+
 // ---- AUTH ROUTES ----
 app.post('/api/auth/demo', (req, res) => {
   const profile = req.body?.profile === 'marcus' ? 'usr-marcus' : 'usr-elena';
-  const found = store.users.find((u) => u.id === profile) ?? store.users[0];
+  const found = repo.findUserById(profile) ?? repo.listUsers()[0];
   const publicUser: AuthUser = {
     id: found.id,
     name: found.name,
@@ -260,7 +280,7 @@ app.post('/api/auth/register', (req, res) => {
     return;
   }
 
-  if (store.users.some((u) => u.email.toLowerCase() === email)) {
+  if (repo.findUserByEmail(email)) {
     res.status(409).json({ error: 'An account with this email already exists.' });
     return;
   }
@@ -274,8 +294,7 @@ app.post('/api/auth/register', (req, res) => {
     passwordHash: hash,
     salt,
   };
-  store.users.push(newUser);
-  saveStore(store);
+  repo.saveUser(newUser);
 
   const publicUser: AuthUser = {
     id: newUser.id,
@@ -293,7 +312,7 @@ app.post('/api/auth/login', (req, res) => {
     res.status(400).json({ error: 'Email and password are required.' });
     return;
   }
-  const found = store.users.find((u) => u.email.toLowerCase() === email);
+  const found = repo.findUserByEmail(email);
   if (!found || !found.passwordHash || !verifyPassword(password, found.salt, found.passwordHash)) {
     res.status(401).json({ error: 'Invalid credentials. Check email and password.' });
     return;
@@ -314,16 +333,16 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
 
 // ---- PROJECTS & REAL-TIME COLLABORATION ----
 app.get('/api/projects', requireAuth, (_req, res) => {
-  res.json({ projects: store.projects.map(sanitizeProjectForClient) });
+  res.json({ projects: repo.listProjects() });
 });
 
 app.get('/api/projects/:id', requireAuth, (req, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
+  const project = repo.findProjectById(req.params.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
-  res.json({ project: sanitizeProjectForClient(project) });
+  res.json({ project });
 });
 
 app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
@@ -374,6 +393,9 @@ app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
     researchQuestion: researchQuestion.slice(0, 400),
     organism: organism.slice(0, 80),
     assay: assay.slice(0, 80),
+    isDemoFixture: false,
+    statMethod: 'welch_log2cpm',
+    excludedReplicates: [],
     goals: ['Ingest and checksum raw sequencing/count datasets', 'Execute traceable 3-step pipeline'],
     tags: tags.length > 0 ? tags : ['genomics'],
     createdAt: now,
@@ -426,15 +448,22 @@ app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
     notebookCells: [
       {
         id: `CELL-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-        title: 'Exploratory QC Check',
+        title: 'Pyodide Workspace Check',
         language: 'python',
-        code: 'compute_gc("ATGACTGAATATAAACTTGTGGTAGTTGGAGCTGGTGGCGTAGGCAAGAG")',
+        runtime: 'pyodide-wasm',
+        randomSeed: 42,
+        code: [
+          'import sys',
+          'print(f"Python {sys.version.split()[0]} (Pyodide WASM)")',
+          'print("Datasets:", bio_os.list_datasets())',
+        ].join('\n'),
         status: 'idle',
         stdout: '',
         chartKind: 'none',
       },
     ],
     degResults: [],
+    discardedBranches: [],
     activityLog: [
       {
         id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
@@ -449,13 +478,12 @@ app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
     chatHistory: [],
   };
 
-  store.projects.unshift(project);
-  saveStore(store);
+  repo.saveProject(project);
   res.status(201).json({ project });
 });
 
 app.post('/api/projects/:id/invite', requireAuth, (req: AuthedRequest, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
+  const project = repo.findProjectById(req.params.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -488,9 +516,7 @@ app.post('/api/projects/:id/invite', requireAuth, (req: AuthedRequest, res) => {
       actorType: 'user',
       action: `Invited ${name} (${role}) to collaborate`,
     });
-    project.updatedAt = now;
-    saveStore(store);
-    broadcastProjectUpdate(project.id, 'project_updated', project);
+    commitProject(project);
   }
 
   res.json({
@@ -501,7 +527,7 @@ app.post('/api/projects/:id/invite', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.post('/api/projects/join/:token', requireAuth, (req: AuthedRequest, res) => {
-  const project = store.projects.find((p) => p.inviteToken === req.params.token);
+  const project = repo.findProjectByInviteToken(req.params.token);
   if (!project) {
     res.status(404).json({ error: 'Invite link is invalid or expired.' });
     return;
@@ -526,17 +552,15 @@ app.post('/api/projects/join/:token', requireAuth, (req: AuthedRequest, res) => 
       actorType: 'user',
       action: `Joined shared project via invite link`,
     });
-    project.updatedAt = now;
-    saveStore(store);
-    broadcastProjectUpdate(project.id, 'project_updated', project);
+    commitProject(project);
   }
   res.json({ project });
 });
 
-// SSE endpoint for real-time multi-user sync
+// Header-authenticated SSE endpoint (no JWT query parameter allowed)
 app.get('/api/projects/:id/events', requireAuth, (req, res) => {
   const projectId = req.params.id;
-  if (!store.projects.some((p) => p.id === projectId)) {
+  if (!repo.findProjectById(projectId)) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
@@ -570,7 +594,7 @@ app.get('/api/projects/:id/events', requireAuth, (req, res) => {
 
 // ---- FILE UPLOAD & DATASET INGEST ----
 app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
+  const project = repo.findProjectById(req.params.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -586,7 +610,6 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  // Sanitize filename to avoid path characters
   const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_');
   const ext = safeName.split('.').pop()?.toLowerCase();
   const format: DatasetFile['format'] =
@@ -598,7 +621,9 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
           ? 'fasta'
           : ext === 'json'
             ? 'json'
-            : 'csv';
+            : ext === 'bam'
+              ? 'bam'
+              : 'csv';
 
   const dsId = `DS-${String(project.datasets.length + 10).padStart(3, '0')}`;
   const now = new Date().toISOString();
@@ -614,6 +639,7 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
     contentPreview: content.split(/\r?\n/).slice(0, 8).join('\n'),
     rawContent: content.slice(0, 500_000),
     description: description.slice(0, 300),
+    isSyntheticFixture: false,
   };
 
   project.datasets.push(dataset);
@@ -658,16 +684,14 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
     action: `Uploaded dataset ${safeName} [${dsId}] (SHA-256: ${checksum.slice(0, 10)})`,
     targetNodeId: dsId,
   });
-  project.updatedAt = now;
-  saveStore(store);
-  broadcastProjectUpdate(project.id, 'project_updated', project);
+  commitProject(project);
 
   res.status(201).json({ dataset, project });
 });
 
-// ---- PIPELINE YAML UPDATE & EXECUTION ----
+// ---- PIPELINE YAML UPDATE (WITH LIVING GRAPH INVALIDATION) ----
 app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, (req: AuthedRequest, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
+  const project = repo.findProjectById(req.params.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -691,22 +715,455 @@ app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, (req: AuthedRequest,
   pipe.updatedAt = new Date().toISOString();
   pipe.updatedBy = req.user!.name;
 
+  const minPhred =
+    typeof pipe.steps[0]?.parameters?.min_phred === 'number'
+      ? Number(pipe.steps[0].parameters.min_phred)
+      : 30;
+  const inv = propagateInvalidation(project, {
+    triggerNodeId: project.nodes.find((n) => n.id.startsWith('TASK-001'))?.id,
+    changeSummary: `Pipeline YAML updated (min_phred=${minPhred})`,
+    minPhred,
+  });
+  project.nodes = inv.nodes;
+
   project.activityLog.unshift({
     id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
     projectId: project.id,
     timestamp: pipe.updatedAt,
     actorName: req.user!.name,
     actorType: 'user',
-    action: `Updated pipeline YAML "${pipe.name}" (${pipe.steps.length} steps)`,
+    action: `Updated pipeline YAML "${pipe.name}" · ${inv.summary}`,
   });
-  project.updatedAt = pipe.updatedAt;
-  saveStore(store);
-  broadcastProjectUpdate(project.id, 'project_updated', project);
-  res.json({ pipeline: pipe, project });
+  commitProject(project);
+  res.json({ pipeline: pipe, invalidationSummary: inv.summary, project });
 });
 
+// ---- MULTIVERSE TOGGLE & REPLICATE EXCLUSION ----
+app.post('/api/projects/:id/multiverse', requireAuth, (req: AuthedRequest, res) => {
+  const project = repo.findProjectById(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+
+  const method: StatisticalMethod =
+    req.body?.statMethod === 'wilcoxon_ranksum' ? 'wilcoxon_ranksum' : 'welch_log2cpm';
+  const excludedRaw = Array.isArray(req.body?.excludedReplicates) ? req.body.excludedReplicates : [];
+  const excludedReplicates = excludedRaw
+    .filter((x: unknown): x is string => typeof x === 'string' && /^(ctrl|trt)_\d+$/.test(x))
+    .slice(0, 4);
+
+  const csvDs = project.datasets.find((d) => d.format === 'csv');
+  const pipe = project.pipelines[0];
+  const lfcThreshold = Number(pipe?.steps[2]?.parameters?.lfc_threshold ?? 1.0);
+  const padjThreshold = Number(pipe?.steps[2]?.parameters?.padj_threshold ?? 0.05);
+
+  if (csvDs) {
+    const entries = parseCountMatrixCsv(csvDs.rawContent);
+    if (entries.length > 0) {
+      project.degResults = runDifferentialQuantification(entries, {
+        lfcThreshold,
+        padjThreshold,
+        sourceDatasetId: csvDs.id,
+        resultNodeId: 'RES-003',
+        taskNodeId: 'TASK-003',
+        excludeReplicates: excludedReplicates,
+        statMethod: method,
+      });
+    }
+  }
+
+  project.statMethod = method;
+  project.excludedReplicates = excludedReplicates;
+
+  const inv = propagateInvalidation(project, {
+    triggerNodeId: csvDs?.id ?? 'RES-003',
+    changeSummary: `method=${method}, excluded=[${excludedReplicates.join(',') || 'none'}]`,
+    degRows: project.degResults,
+    statMethod: method,
+  });
+  project.nodes = inv.nodes;
+
+  project.activityLog.unshift({
+    id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
+    projectId: project.id,
+    timestamp: new Date().toISOString(),
+    actorName: req.user!.name,
+    actorType: 'user',
+    action: `Multiverse re-analysis (${method === 'wilcoxon_ranksum' ? 'Wilcoxon rank-sum' : 'Welch log2-CPM'}, excluded: ${excludedReplicates.join(', ') || 'none'}) · ${inv.summary}`,
+  });
+  commitProject(project);
+  res.json({ invalidationSummary: inv.summary, project });
+});
+
+// ---- NEGATIVE-RESULT & DISCARDED-BRANCH LEDGER ----
+app.post('/api/projects/:id/negative-results', requireAuth, (req: AuthedRequest, res) => {
+  const project = repo.findProjectById(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+
+  const kindInput = req.body?.kind;
+  const kind: NegativeResultEntry['kind'] =
+    kindInput === 'failed_qc' || kindInput === 'null_hypothesis' ? kindInput : 'rejected_branch';
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const rationale = typeof req.body?.rationale === 'string' ? req.body.rationale.trim() : '';
+  const evidenceIds = Array.isArray(req.body?.evidenceIds)
+    ? req.body.evidenceIds.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+
+  if (title.length < 4 || rationale.length < 8) {
+    res.status(400).json({ error: 'Provide a descriptive title (4+ chars) and rationale (8+ chars).' });
+    return;
+  }
+
+  const entry: NegativeResultEntry = {
+    id: `NR-${String((project.discardedBranches?.length ?? 0) + 1).padStart(3, '0')}`,
+    projectId: project.id,
+    kind,
+    title: title.slice(0, 140),
+    rationale: rationale.slice(0, 600),
+    parameters:
+      req.body?.parameters && typeof req.body.parameters === 'object' ? req.body.parameters : {},
+    evidenceIds: evidenceIds.slice(0, 8),
+    archivedAt: new Date().toISOString(),
+    archivedBy: req.user!.name,
+  };
+
+  project.discardedBranches = [...(project.discardedBranches ?? []), entry];
+  project.activityLog.unshift({
+    id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
+    projectId: project.id,
+    timestamp: entry.archivedAt,
+    actorName: req.user!.name,
+    actorType: 'user',
+    action: `Archived negative result [${entry.id}] (${entry.kind}): "${entry.title}"`,
+  });
+  commitProject(project);
+  res.status(201).json({ entry, project });
+});
+
+// ---- CLIENT-SIDE WASM PROVENANCE INGEST (BIOWASM + PYODIDE) ----
+app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, (req: AuthedRequest, res) => {
+  const project = repo.findProjectById(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+
+  const engine = req.body?.engine === 'biowasm' ? 'biowasm' : 'pyodide';
+  const now = new Date().toISOString();
+
+  if (engine === 'biowasm') {
+    const toolName = typeof req.body?.toolName === 'string' ? req.body.toolName.trim() : 'seqtk (Biowasm WASM)';
+    const toolVersion = typeof req.body?.toolVersion === 'string' ? req.body.toolVersion.trim() : '1.4';
+    const command = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'local_file';
+    const exitCode = Number.isFinite(Number(req.body?.exitCode)) ? Number(req.body.exitCode) : 0;
+    const inputSha256 = typeof req.body?.inputSha256 === 'string' ? req.body.inputSha256 : '';
+    const stdoutSha256 = typeof req.body?.stdoutSha256 === 'string' ? req.body.stdoutSha256 : '';
+    const summaryMetrics =
+      req.body?.summaryMetrics && typeof req.body.summaryMetrics === 'object'
+        ? req.body.summaryMetrics
+        : {};
+
+    const count = project.nodes.filter((n) => n.id.startsWith('RES-WASM')).length + 1;
+    const taskId = `TASK-WASM${String(count).padStart(2, '0')}`;
+    const resId = `RES-WASM${String(count).padStart(2, '0')}`;
+
+    project.nodes.push(
+      {
+        id: taskId,
+        projectId: project.id,
+        type: 'task',
+        label: `Biowasm: ${toolName.split(' ')[0]}`,
+        description: `Local browser-native WebAssembly execution (zero cloud upload): ${command}`,
+        createdAt: now,
+        createdBy: req.user!.name,
+        tags: ['biowasm', 'wasm', 'local-compute'],
+        provenance: {
+          sourceFile: fileName,
+          toolName,
+          toolVersion,
+          codeSnippet: command,
+          checksumSha256: inputSha256 || sha256(command),
+          stdoutSha256,
+          exitCode,
+          actor: 'user',
+          actorName: req.user!.name,
+          recordedAt: now,
+          immutable: true,
+        },
+      },
+      {
+        id: resId,
+        projectId: project.id,
+        type: 'result',
+        label: `WASM QC: ${fileName}`,
+        description: `Executed ${command} locally in browser WASM (exit=${exitCode}). Input SHA-256: ${inputSha256.slice(0, 12)}.`,
+        createdAt: now,
+        createdBy: req.user!.name,
+        tags: ['biowasm', 'qc', 'immutable'],
+        metrics: summaryMetrics,
+        epistemic: {
+          status: exitCode === 0 ? 'VALID' : 'INVALIDATED',
+          reason:
+            exitCode === 0
+              ? `Verified Biowasm exit code 0 with stdout digest ${stdoutSha256.slice(0, 12)}.`
+              : `Biowasm command exited with non-zero code ${exitCode}.`,
+          evaluatedAt: now,
+        },
+        provenance: {
+          sourceFile: fileName,
+          toolName,
+          toolVersion,
+          codeSnippet: command,
+          checksumSha256: inputSha256,
+          stdoutSha256,
+          exitCode,
+          actor: 'user',
+          actorName: req.user!.name,
+          recordedAt: now,
+          immutable: true,
+        },
+      }
+    );
+    project.edges.push({
+      id: `EDGE-${taskId}-${resId}`,
+      projectId: project.id,
+      sourceId: taskId,
+      targetId: resId,
+      relation: 'GENERATED',
+      createdAt: now,
+    });
+    project.activityLog.unshift({
+      id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
+      projectId: project.id,
+      timestamp: now,
+      actorName: req.user!.name,
+      actorType: 'user',
+      action: `Logged local Biowasm run [${resId}] (${command})`,
+      targetNodeId: resId,
+    });
+    commitProject(project);
+    res.status(201).json({ nodeId: resId, project });
+    return;
+  }
+
+  // Pyodide CPython WASM execution persistence
+  const cellId = typeof req.body?.cellId === 'string' ? req.body.cellId : '';
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : 'Python Cell';
+  const code = typeof req.body?.code === 'string' ? req.body.code : '';
+  const status = req.body?.status === 'error' ? 'error' : 'ran';
+  const stdout = typeof req.body?.stdout === 'string' ? req.body.stdout : '';
+  const stderr = typeof req.body?.stderr === 'string' ? req.body.stderr : '';
+  const codeHash = typeof req.body?.codeHash === 'string' ? req.body.codeHash : sha256(code);
+  const randomSeed = Number.isFinite(Number(req.body?.randomSeed)) ? Number(req.body.randomSeed) : 42;
+  const table = req.body?.table && Array.isArray(req.body.table.columns) ? req.body.table : undefined;
+  const figureDataUrl =
+    typeof req.body?.figureDataUrl === 'string' && req.body.figureDataUrl.startsWith('data:image/png;base64,')
+      ? req.body.figureDataUrl.slice(0, 2_000_000)
+      : undefined;
+  const loggedResults = Array.isArray(req.body?.loggedResults) ? req.body.loggedResults : [];
+  const loggedClaims = Array.isArray(req.body?.loggedClaims) ? req.body.loggedClaims : [];
+
+  let createdNodeId: string | undefined;
+  const baseDataset = project.datasets.find((d) => d.format === 'csv') ?? project.datasets[0];
+
+  if (status === 'ran') {
+    const nbCount = project.nodes.filter((n) => n.id.startsWith('RES-NB')).length + 1;
+    const resId = `RES-NB${String(nbCount).padStart(2, '0')}`;
+    const taskId = `TASK-NB${String(nbCount).padStart(2, '0')}`;
+    const primaryLogged = loggedResults[0];
+    createdNodeId = resId;
+
+    project.nodes.push(
+      {
+        id: taskId,
+        projectId: project.id,
+        type: 'task',
+        label: `Pyodide: ${title}`,
+        description: `Executed CPython WASM cell (seed=${randomSeed}, codeHash=${codeHash.slice(0, 12)}).`,
+        createdAt: now,
+        createdBy: req.user!.name,
+        tags: ['pyodide', 'python', 'notebook'],
+        provenance: {
+          sourceFile: baseDataset?.name ?? 'workspace',
+          toolName: 'Pyodide CPython WASM',
+          toolVersion: '0.27.3',
+          codeSnippet: code,
+          parameters: { randomSeed },
+          checksumSha256: codeHash,
+          stdoutSha256: sha256(stdout),
+          exitCode: 0,
+          actor: 'user',
+          actorName: req.user!.name,
+          recordedAt: now,
+          immutable: true,
+        },
+      },
+      {
+        id: resId,
+        projectId: project.id,
+        type: 'result',
+        label: primaryLogged?.label ? String(primaryLogged.label).slice(0, 100) : `Notebook: ${title}`,
+        description:
+          primaryLogged?.description ||
+          `Real Pyodide execution result (seed=${randomSeed}, codeHash=${codeHash.slice(0, 12)}).`,
+        createdAt: now,
+        createdBy: req.user!.name,
+        tags: ['pyodide', 'notebook', 'immutable'],
+        metrics: primaryLogged?.metrics ?? { randomSeed, hasFigure: figureDataUrl ? 'yes' : 'no' },
+        epistemic: {
+          status: 'VALID',
+          reason: `Reproducible Pyodide CPython WASM execution with seed=${randomSeed}.`,
+          evaluatedAt: now,
+        },
+        provenance: {
+          sourceFile: baseDataset?.name ?? 'workspace',
+          toolName: 'Pyodide CPython WASM',
+          toolVersion: '0.27.3',
+          codeSnippet: code,
+          parameters: { randomSeed },
+          checksumSha256: codeHash,
+          stdoutSha256: sha256(stdout),
+          exitCode: 0,
+          actor: 'user',
+          actorName: req.user!.name,
+          recordedAt: now,
+          immutable: true,
+        },
+      }
+    );
+    project.edges.push({
+      id: `EDGE-${taskId}-${resId}`,
+      projectId: project.id,
+      sourceId: taskId,
+      targetId: resId,
+      relation: 'GENERATED',
+      createdAt: now,
+    });
+    if (baseDataset) {
+      project.edges.push({
+        id: `EDGE-${baseDataset.id}-${taskId}`,
+        projectId: project.id,
+        sourceId: baseDataset.id,
+        targetId: taskId,
+        relation: 'USED',
+        createdAt: now,
+      });
+    }
+
+    for (const clm of loggedClaims.slice(0, 3)) {
+      if (!clm || typeof clm.statement !== 'string' || clm.statement.trim().length < 4) continue;
+      const clmCount = project.nodes.filter((n) => n.type === 'claim').length + 1;
+      const clmId = `CLM-${String(clmCount).padStart(3, '0')}`;
+      const evId = typeof clm.evidenceId === 'string' && clm.evidenceId ? clm.evidenceId : resId;
+      const assertion = clm.assertion && typeof clm.assertion === 'object' ? (clm.assertion as ClaimAssertion) : undefined;
+      const epistemic = assertion
+        ? evaluateClaimAssertion(
+            assertion,
+            project.degResults,
+            project.pipelineRuns.find((r) => r.qcMetrics)?.qcMetrics,
+            project.statMethod ?? 'welch_log2cpm'
+          )
+        : undefined;
+      project.nodes.push({
+        id: clmId,
+        projectId: project.id,
+        type: 'claim',
+        label: clm.statement.slice(0, 60),
+        description: `${clm.statement} [${evId}]`,
+        createdAt: now,
+        createdBy: req.user!.name,
+        tags: ['notebook', 'pyodide', 'claim'],
+        assertion,
+        epistemic,
+        provenance: {
+          sourceFile: evId,
+          toolName: 'Pyodide CPython WASM',
+          toolVersion: '0.27.3',
+          checksumSha256: codeHash,
+          actor: 'user',
+          actorName: req.user!.name,
+          recordedAt: now,
+          immutable: false,
+        },
+      });
+      project.edges.push({
+        id: `EDGE-${evId}-${clmId}`,
+        projectId: project.id,
+        sourceId: evId,
+        targetId: clmId,
+        relation: 'DERIVED_FROM',
+        createdAt: now,
+      });
+    }
+  }
+
+  let cell = project.notebookCells.find((c) => c.id === cellId);
+  if (!cell) {
+    cell = {
+      id: `CELL-${String(project.notebookCells.length + 1).padStart(3, '0')}`,
+      title,
+      language: 'python',
+      runtime: 'pyodide-wasm',
+      code,
+      codeHash,
+      randomSeed,
+      status,
+      stdout,
+      stderr,
+      table,
+      figureDataUrl,
+      lastRunAt: now,
+      lastRunBy: req.user!.name,
+      generatedNodeId: createdNodeId,
+    };
+    project.notebookCells.push(cell);
+  } else {
+    cell.title = title;
+    cell.runtime = 'pyodide-wasm';
+    cell.code = code;
+    cell.codeHash = codeHash;
+    cell.randomSeed = randomSeed;
+    cell.status = status;
+    cell.stdout = stdout;
+    cell.stderr = stderr;
+    cell.table = table;
+    cell.figureDataUrl = figureDataUrl;
+    cell.lastRunAt = now;
+    cell.lastRunBy = req.user!.name;
+    cell.generatedNodeId = createdNodeId ?? cell.generatedNodeId;
+  }
+
+  project.activityLog.unshift({
+    id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
+    projectId: project.id,
+    timestamp: now,
+    actorName: req.user!.name,
+    actorType: 'user',
+    action: createdNodeId
+      ? `Executed Pyodide cell "${title}" → logged [${createdNodeId}] (seed=${randomSeed})`
+      : `Pyodide cell "${title}" finished with error`,
+    targetNodeId: createdNodeId,
+  });
+  commitProject(project);
+  res.json({ cell, nodeId: createdNodeId, project });
+});
+
+// Reject legacy fake regex DSL execution explicitly
+app.post('/api/projects/:id/notebook/execute', requireAuth, (_req, res) => {
+  res.status(410).json({
+    error:
+      'Simulated regex DSL execution has been retired. Run notebook cells in the browser Pyodide CPython WASM worker and persist via /provenance/ingest-client-run.',
+  });
+});
+
+// ---- PIPELINE EXECUTION ----
 app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
+  const project = repo.findProjectById(req.params.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -730,9 +1187,16 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
 
   const lfcOverride = Number(req.body?.lfcThreshold);
   const padjOverride = Number(req.body?.padjThreshold);
-  const lfcThreshold = Number.isFinite(lfcOverride) && lfcOverride > 0 ? lfcOverride : Number(pipe.steps[2]?.parameters?.lfc_threshold ?? 1.0);
-  const padjThreshold = Number.isFinite(padjOverride) && padjOverride > 0 ? padjOverride : Number(pipe.steps[2]?.parameters?.padj_threshold ?? 0.05);
+  const lfcThreshold =
+    Number.isFinite(lfcOverride) && lfcOverride > 0
+      ? lfcOverride
+      : Number(pipe.steps[2]?.parameters?.lfc_threshold ?? 1.0);
+  const padjThreshold =
+    Number.isFinite(padjOverride) && padjOverride > 0
+      ? padjOverride
+      : Number(pipe.steps[2]?.parameters?.padj_threshold ?? 0.05);
   const kmerSize = Math.max(7, Math.min(15, Number(pipe.steps[1]?.parameters?.kmer_size ?? 11)));
+  const minPhred = Number(pipe.steps[0]?.parameters?.min_phred ?? 30);
 
   const startedAt = new Date().toISOString();
   const runNumber = project.pipelineRuns.length + 1;
@@ -759,12 +1223,13 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
           sourceDatasetId: csvDs!.id,
           resultNodeId: resQuantId,
           taskNodeId: taskQuantId,
+          excludeReplicates: project.excludedReplicates ?? [],
+          statMethod: project.statMethod ?? 'welch_log2cpm',
         })
       : [];
 
   const completedAt = new Date().toISOString();
   const generatedNodeIds: string[] = [];
-
   const stepRuns: PipelineRun['steps'] = [];
 
   if (qcMetrics && fastqDs) {
@@ -829,6 +1294,12 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
           meanPhred: qcMetrics.meanPhredQuality,
           gcPercent: qcMetrics.gcPercent,
         },
+        epistemic: {
+          status: qcMetrics.meanPhredQuality >= minPhred ? 'VALID' : 'INVALIDATED',
+          reason: `Mean Phred ${qcMetrics.meanPhredQuality} vs configured threshold >= ${minPhred}.`,
+          evaluatedAt: completedAt,
+          currentValue: qcMetrics.meanPhredQuality,
+        },
         provenance: {
           sourceFile: fastqDs.name,
           toolName: 'FastQC',
@@ -851,7 +1322,7 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
   if (alignMetrics && fastqDs) {
     stepRuns.push({
       stepId: 'step_align',
-      name: pipe.steps[1]?.name ?? 'K-mer Transcript Alignment',
+      name: pipe.steps[1]?.name ?? 'K-mer Pseudo-Alignment',
       tool: pipe.steps[1]?.tool ?? 'Salmon-KmerAlign',
       version: pipe.steps[1]?.version ?? '1.10.3',
       status: 'completed',
@@ -861,13 +1332,14 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
       outputNodeId: resAlnId,
       metricsSummary: {
         kmerSize,
+        outputArtifact: 'quant.sf',
         mappingRate: `${alignMetrics.mappingRatePercent}%`,
         uniqueReads: alignMetrics.uniquelyMappedReads,
       },
       logs: [
         `[Salmon-KmerAlign] Built k=${kmerSize} index over ${REFERENCE_TRANSCRIPTOME.length} transcripts`,
         `[Salmon-KmerAlign] Mapped ${alignMetrics.mappedReads}/${alignMetrics.totalReads} reads (${alignMetrics.mappingRatePercent}%)`,
-        `[Salmon-KmerAlign] Unique=${alignMetrics.uniquelyMappedReads}, Multi=${alignMetrics.multiMappedReads}, Unmapped=${alignMetrics.unmappedReads}`,
+        `[Salmon-KmerAlign] Output transcript abundance file: quant.sf (Salmon emits quant.sf by default, not BAM)`,
         `[Provenance] Logged immutable result ${resAlnId}`,
       ],
     });
@@ -876,18 +1348,18 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
         id: taskAlnId,
         projectId: project.id,
         type: 'task',
-        label: `Salmon Alignment ${seqTag}`,
-        description: `K-mer (k=${kmerSize}) pseudo-alignment on ${fastqDs.name}.`,
+        label: `Salmon quant.sf ${seqTag}`,
+        description: `Strand-aware k=${kmerSize} pseudo-alignment emitting quant.sf on ${fastqDs.name}.`,
         createdAt: startedAt,
         createdBy: req.user!.name,
-        tags: ['pipeline', runId, 'alignment'],
+        tags: ['pipeline', runId, 'quant.sf'],
         provenance: {
           sourceFile: fastqDs.name,
           toolName: 'Salmon-KmerAlign',
           toolVersion: pipe.steps[1]?.version ?? '1.10.3',
           dockerImage: pipe.steps[1]?.dockerImage ?? 'combinelab/salmon:1.10.3',
-          parameters: { kmer_size: kmerSize, min_hits: 2 },
-          codeSnippet: `salmon quant -k ${kmerSize} -i grch38_panel -r ${fastqDs.name}`,
+          parameters: { kmer_size: kmerSize, output: 'quant.sf' },
+          codeSnippet: `salmon quant -k ${kmerSize} -i grch38_panel -r ${fastqDs.name} -o quant_out`,
           checksumSha256: sha256(`${taskAlnId}:${kmerSize}`),
           actor: 'pipeline-runner',
           actorName: 'Bio-Research Engine',
@@ -899,11 +1371,11 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
         id: resAlnId,
         projectId: project.id,
         type: 'result',
-        label: `Alignment ${seqTag}: ${alignMetrics.mappingRatePercent}%`,
-        description: `${alignMetrics.uniquelyMappedReads} uniquely mapped reads using k=${kmerSize}.`,
+        label: `quant.sf ${seqTag}: ${alignMetrics.mappingRatePercent}%`,
+        description: `${alignMetrics.uniquelyMappedReads} uniquely mapped reads (k=${kmerSize}, quant.sf abundance output).`,
         createdAt: completedAt,
         createdBy: 'Bio-Research Engine',
-        tags: ['alignment', runId, 'immutable'],
+        tags: ['alignment', 'quant.sf', runId, 'immutable'],
         metrics: {
           mappingRate: alignMetrics.mappingRatePercent,
           uniqueReads: alignMetrics.uniquelyMappedReads,
@@ -930,11 +1402,13 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
   if (degRows.length > 0 && csvDs) {
     const up = degRows.filter((r) => r.regulation === 'Up').length;
     const down = degRows.filter((r) => r.regulation === 'Down').length;
+    const topUp = degRows.find((r) => r.regulation === 'Up');
+    const topDown = degRows.find((r) => r.regulation === 'Down');
     stepRuns.push({
       stepId: 'step_quant',
-      name: pipe.steps[2]?.name ?? 'Differential Expression Quantification',
-      tool: pipe.steps[2]?.tool ?? 'DESeq2-WelchBH',
-      version: pipe.steps[2]?.version ?? '1.42.0',
+      name: pipe.steps[2]?.name ?? 'Differential Expression (Welch + Wilcoxon)',
+      tool: pipe.steps[2]?.tool ?? 'Exact-WelchT-BH',
+      version: pipe.steps[2]?.version ?? '1.1.0',
       status: 'completed',
       startedAt,
       completedAt,
@@ -948,9 +1422,9 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
         padjThreshold,
       },
       logs: [
-        `[DESeq2-WelchBH] Loaded ${degRows.length} genes from ${csvDs.name}`,
-        `[DESeq2-WelchBH] Cutoffs: |log2FC| >= ${lfcThreshold}, padj <= ${padjThreshold}`,
-        `[DESeq2-WelchBH] Identified ${up} Up, ${down} Down significant DEGs`,
+        `[Exact-WelchT-BH] Loaded ${degRows.length} genes from ${csvDs.name}`,
+        `[Exact-WelchT-BH] Cutoffs: |log2FC| >= ${lfcThreshold}, padj <= ${padjThreshold}`,
+        `[Multiverse] Computed Welch log2-CPM + exact Wilcoxon rank-sum (${up} Up, ${down} Down under Welch)`,
         `[Provenance] Logged immutable result ${resQuantId}`,
       ],
     });
@@ -959,18 +1433,18 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
         id: taskQuantId,
         projectId: project.id,
         type: 'task',
-        label: `DESeq2-WelchBH ${seqTag}`,
-        description: `Differential expression quantification with |log2FC| >= ${lfcThreshold}, padj <= ${padjThreshold}.`,
+        label: `Exact-WelchT-BH ${seqTag}`,
+        description: `Multiverse DE quantification (|log2FC| >= ${lfcThreshold}, padj <= ${padjThreshold}).`,
         createdAt: startedAt,
         createdBy: req.user!.name,
         tags: ['pipeline', runId, 'quantification'],
         provenance: {
           sourceFile: csvDs.name,
-          toolName: 'DESeq2-WelchBH',
-          toolVersion: pipe.steps[2]?.version ?? '1.42.0',
-          dockerImage: pipe.steps[2]?.dockerImage ?? 'bioconductor/deseq2:1.42.0',
-          parameters: { lfcThreshold, padjThreshold, normMethod: 'CPM' },
-          codeSnippet: `Rscript run_deg.R --counts ${csvDs.name} --fdr ${padjThreshold} --lfc ${lfcThreshold}`,
+          toolName: 'Exact-WelchT-BH',
+          toolVersion: pipe.steps[2]?.version ?? '1.1.0',
+          dockerImage: pipe.steps[2]?.dockerImage ?? 'local/exact-welcht-bh:1.1.0',
+          parameters: { lfcThreshold, padjThreshold, normMethod: 'CPM', method: project.statMethod ?? 'welch_log2cpm' },
+          codeSnippet: `welch_bh_deg --counts ${csvDs.name} --fdr ${padjThreshold} --lfc ${lfcThreshold}`,
           checksumSha256: sha256(`${taskQuantId}:${lfcThreshold}:${padjThreshold}`),
           actor: 'pipeline-runner',
           actorName: 'Bio-Research Engine',
@@ -983,7 +1457,7 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
         projectId: project.id,
         type: 'result',
         label: `DEG Matrix ${seqTag} (${up}↑ / ${down}↓)`,
-        description: `Differential expression results from ${csvDs.name}. Top hit: ${degRows[0].gene} (log2FC=${degRows[0].log2FoldChange}).`,
+        description: `Differential expression results from ${csvDs.name}. Top up: ${topUp ? `${topUp.gene} (${topUp.log2FoldChange})` : 'none'}. Top down: ${topDown ? `${topDown.gene} (${topDown.log2FoldChange})` : 'none'}.`,
         createdAt: completedAt,
         createdBy: 'Bio-Research Engine',
         tags: ['deg-table', runId, 'immutable'],
@@ -991,8 +1465,8 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
         provenance: {
           sourceFile: csvDs.name,
           parameters: { lfcThreshold, padjThreshold },
-          toolName: 'DESeq2-WelchBH',
-          toolVersion: pipe.steps[2]?.version ?? '1.42.0',
+          toolName: 'Exact-WelchT-BH',
+          toolVersion: pipe.steps[2]?.version ?? '1.1.0',
           checksumSha256: sha256(JSON.stringify(degRows)),
           actor: 'pipeline-runner',
           actorName: 'Bio-Research Engine',
@@ -1020,6 +1494,8 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
     startedAt,
     completedAt,
     inputDatasetId: fastqDs?.id ?? csvDs!.id,
+    statMethod: project.statMethod ?? 'welch_log2cpm',
+    excludedReplicates: project.excludedReplicates ?? [],
     steps: stepRuns,
     qcMetrics,
     alignmentMetrics: alignMetrics,
@@ -1028,118 +1504,32 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
   };
 
   project.pipelineRuns.unshift(runRecord);
+  const inv = propagateInvalidation(project, {
+    triggerNodeId: fastqDs?.id ?? csvDs?.id,
+    changeSummary: `Pipeline run ${runId} (lfc=${lfcThreshold}, padj=${padjThreshold})`,
+    degRows: project.degResults,
+    qcMetrics,
+    minPhred,
+  });
+  project.nodes = inv.nodes;
+
   project.activityLog.unshift({
     id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
     projectId: project.id,
     timestamp: completedAt,
     actorName: req.user!.name,
     actorType: 'pipeline-runner',
-    action: `Executed ${stepRuns.length}-step pipeline run ${runId} (generated ${generatedNodeIds.join(', ')})`,
+    action: `Executed ${stepRuns.length}-step run ${runId} · ${inv.summary}`,
     targetNodeId: generatedNodeIds[generatedNodeIds.length - 1],
   });
-  project.updatedAt = completedAt;
-  saveStore(store);
-  broadcastProjectUpdate(project.id, 'project_updated', project);
+  commitProject(project);
 
-  res.status(201).json({ run: runRecord, project });
-});
-
-// ---- NOTEBOOK EXECUTION ----
-app.post('/api/projects/:id/notebook/execute', requireAuth, (req: AuthedRequest, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
-  if (!project) {
-    res.status(404).json({ error: 'Project not found.' });
-    return;
-  }
-
-  const cellId = typeof req.body?.cellId === 'string' ? req.body.cellId : '';
-  const code = typeof req.body?.code === 'string' ? req.body.code : '';
-  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : 'Analysis Cell';
-
-  const outcome = executeNotebookCell(project, code, title, req.user!.name);
-  const now = new Date().toISOString();
-
-  let cell = project.notebookCells.find((c) => c.id === cellId);
-  if (!cell) {
-    cell = {
-      id: `CELL-${String(project.notebookCells.length + 1).padStart(3, '0')}`,
-      title: title || 'New Analysis Cell',
-      language: 'python',
-      code,
-      status: outcome.status,
-      stdout: outcome.stdout,
-      table: outcome.table,
-      chartKind: outcome.chartKind,
-      lastRunAt: now,
-      lastRunBy: req.user!.name,
-      generatedNodeId: outcome.newNode?.id,
-    };
-    project.notebookCells.push(cell);
-  } else {
-    cell.title = title || cell.title;
-    cell.code = code;
-    cell.status = outcome.status;
-    cell.stdout = outcome.stdout;
-    cell.table = outcome.table;
-    cell.chartKind = outcome.chartKind;
-    cell.lastRunAt = now;
-    cell.lastRunBy = req.user!.name;
-    cell.generatedNodeId = outcome.newNode?.id;
-  }
-
-  if (outcome.newNode) {
-    project.nodes.push(outcome.newNode);
-  }
-  if (outcome.newEdges && outcome.newEdges.length > 0) {
-    for (const edge of outcome.newEdges) {
-      // Ensure referenced source node exists for standalone notebook tasks
-      if (edge.relation === 'GENERATED' && !project.nodes.some((n) => n.id === edge.sourceId)) {
-        project.nodes.push({
-          id: edge.sourceId,
-          projectId: project.id,
-          type: 'task',
-          label: `Notebook Task: ${cell.title}`,
-          description: 'Interactive Python-compatible cell execution recorded in provenance graph.',
-          createdAt: now,
-          createdBy: req.user!.name,
-          tags: ['notebook', 'task'],
-          provenance: {
-            toolName: 'Bio-Research Notebook',
-            toolVersion: 'Python-compat 3.11',
-            codeSnippet: code,
-            checksumSha256: sha256(code),
-            actor: 'user',
-            actorName: req.user!.name,
-            recordedAt: now,
-            immutable: true,
-          },
-        });
-      }
-      project.edges.push(edge);
-    }
-  }
-
-  project.activityLog.unshift({
-    id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
-    projectId: project.id,
-    timestamp: now,
-    actorName: req.user!.name,
-    actorType: 'user',
-    action: outcome.newNode
-      ? `Executed notebook cell "${cell.title}" → logged [${outcome.newNode.id}]`
-      : `Attempted notebook cell "${cell.title}" (${outcome.status})`,
-    targetNodeId: outcome.newNode?.id,
-  });
-  project.updatedAt = now;
-  saveStore(store);
-  broadcastProjectUpdate(project.id, 'project_updated', project);
-
-  res.json({ cell, outcome, project });
+  res.status(201).json({ run: runRecord, invalidationSummary: inv.summary, project });
 });
 
 // ---- KNOWLEDGE GRAPH CRUD & QUERIES ----
 app.post('/api/projects/:id/graph/query', requireAuth, (req, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
+  const project = repo.findProjectById(req.params.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1166,7 +1556,7 @@ app.post('/api/projects/:id/graph/query', requireAuth, (req, res) => {
 });
 
 app.post('/api/projects/:id/graph/nodes', requireAuth, (req: AuthedRequest, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
+  const project = repo.findProjectById(req.params.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1178,16 +1568,49 @@ app.post('/api/projects/:id/graph/nodes', requireAuth, (req: AuthedRequest, res)
   const evidenceId = typeof req.body?.evidenceId === 'string' ? req.body.evidenceId.trim() : '';
   const doi = typeof req.body?.doi === 'string' ? req.body.doi.trim() : undefined;
   const pmid = typeof req.body?.pmid === 'string' ? req.body.pmid.trim() : undefined;
+  const rawAssertion = req.body?.assertion;
 
   if (label.length < 3 || description.length < 6) {
     res.status(400).json({ error: 'Provide a concise title and supporting description.' });
     return;
   }
 
+  let assertion: ClaimAssertion | undefined;
+  if (
+    type === 'claim' &&
+    rawAssertion &&
+    typeof rawAssertion === 'object' &&
+    typeof rawAssertion.target === 'string' &&
+    rawAssertion.target.trim().length > 0 &&
+    ['log2FC', 'padj', 'controlMeanCpm', 'treatedMeanCpm', 'meanPhred'].includes(rawAssertion.metric) &&
+    ['<', '<=', '>', '>='].includes(rawAssertion.op) &&
+    Number.isFinite(Number(rawAssertion.value))
+  ) {
+    assertion = {
+      target: rawAssertion.target.trim().toUpperCase(),
+      metric: rawAssertion.metric,
+      op: rawAssertion.op,
+      value: Number(rawAssertion.value),
+      maxPadj:
+        rawAssertion.maxPadj !== undefined && Number.isFinite(Number(rawAssertion.maxPadj))
+          ? Number(rawAssertion.maxPadj)
+          : undefined,
+    };
+  }
+
   const prefix = type === 'publication' ? 'PUB' : 'CLM';
   const count = project.nodes.filter((n) => n.type === type).length + 1;
   const id = `${prefix}-${String(count).padStart(3, '0')}`;
   const now = new Date().toISOString();
+
+  const epistemic = assertion
+    ? evaluateClaimAssertion(
+        assertion,
+        project.degResults,
+        project.pipelineRuns.find((r) => r.qcMetrics)?.qcMetrics,
+        project.statMethod ?? 'welch_log2cpm'
+      )
+    : undefined;
 
   const node: GraphNode = {
     id,
@@ -1200,13 +1623,15 @@ app.post('/api/projects/:id/graph/nodes', requireAuth, (req: AuthedRequest, res)
         : description,
     createdAt: now,
     createdBy: req.user!.name,
-    tags: type === 'publication' ? ['literature'] : ['claim'],
+    tags: type === 'publication' ? ['literature'] : assertion ? ['claim', 'typed-assertion'] : ['claim'],
     doi,
     pmid,
+    assertion,
+    epistemic,
     provenance: {
       sourceFile: evidenceId || doi || pmid || project.id,
       toolName: 'Graph Entry',
-      toolVersion: '1.0',
+      toolVersion: '2.0',
       actor: req.body?.actorType === 'agent-suggested' ? 'agent-suggested' : 'user',
       actorName: req.user!.name,
       recordedAt: now,
@@ -1245,19 +1670,16 @@ app.post('/api/projects/:id/graph/nodes', requireAuth, (req: AuthedRequest, res)
     timestamp: now,
     actorName: req.user!.name,
     actorType: node.provenance.actor,
-    action: `Added ${type} node [${id}] "${label.slice(0, 48)}"`,
+    action: `Added ${type} node [${id}] "${label.slice(0, 48)}"${epistemic ? ` (${epistemic.status})` : ''}`,
     targetNodeId: id,
   });
-  project.updatedAt = now;
-  saveStore(store);
-  broadcastProjectUpdate(project.id, 'project_updated', project);
+  commitProject(project);
 
   res.status(201).json({ node, project });
 });
 
-// Explicitly enforce immutable provenance (no deletion of results or tasks)
 app.delete('/api/projects/:id/graph/nodes/:nodeId', requireAuth, (req: AuthedRequest, res) => {
-  const project = store.projects.find((p) => p.id === req.params.id);
+  const project = repo.findProjectById(req.params.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1274,30 +1696,38 @@ app.delete('/api/projects/:id/graph/nodes/:nodeId', requireAuth, (req: AuthedReq
   }
   project.nodes = project.nodes.filter((n) => n.id !== node.id);
   project.edges = project.edges.filter((e) => e.sourceId !== node.id && e.targetId !== node.id);
-  saveStore(store);
-  broadcastProjectUpdate(project.id, 'project_updated', project);
+  commitProject(project);
   res.json({ deleted: node.id, project });
 });
 
-// ---- GROUNDED AI CO-PILOT (SERVER-SIDE GEMINI + PII STRIPPING + CLAIM CHECK) ----
+// ---- GROUNDED AI CO-PILOT (STRICT ENV MODEL + PII STRIPPING + CLAIM CHECK) ----
 function buildProjectContextDigest(project: ResearchProject): string {
+  const stats = selectProjectStats(project);
   const latestRun = project.pipelineRuns[0];
-  const topDeg = project.degResults.slice(0, 10).map((r) => ({
+  const topDeg = project.degResults.slice(0, 12).map((r) => ({
     gene: r.gene,
     pathway: r.pathway,
     log2FC: r.log2FoldChange,
     padj: r.padj,
     direction: r.regulation,
+    wilcoxonPValue: r.wilcoxonPValue,
+    robustness: r.robustness,
     source: r.sourceDatasetId,
     result: r.resultNodeId,
   }));
-  const datasets = project.datasets.map((d) => ({ id: d.id, name: d.name, format: d.format, bytes: d.sizeBytes }));
+  const datasets = project.datasets.map((d) => ({
+    id: d.id,
+    name: d.name,
+    format: d.format,
+    bytes: d.sizeBytes,
+    synthetic: Boolean(d.isSyntheticFixture),
+  }));
   const pubs = project.nodes
     .filter((n) => n.type === 'publication')
     .map((n) => ({ id: n.id, title: n.label, doi: n.doi, pmid: n.pmid }));
   const claims = project.nodes
     .filter((n) => n.type === 'claim')
-    .map((n) => ({ id: n.id, text: n.description }));
+    .map((n) => ({ id: n.id, text: n.description, epistemic: n.epistemic?.status ?? 'VALID' }));
   const results = project.nodes
     .filter((n) => n.type === 'result')
     .map((n) => ({ id: n.id, label: n.label, tool: n.provenance.toolName, version: n.provenance.toolVersion }));
@@ -1305,9 +1735,12 @@ function buildProjectContextDigest(project: ResearchProject): string {
   return JSON.stringify({
     projectId: project.id,
     title: project.title,
+    isDemoFixture: Boolean(project.isDemoFixture),
     researchQuestion: project.researchQuestion,
     organism: project.organism,
     assay: project.assay,
+    canonicalCounts: stats,
+    excludedReplicates: project.excludedReplicates ?? [],
     datasets,
     qc: latestRun?.qcMetrics
       ? {
@@ -1320,12 +1753,14 @@ function buildProjectContextDigest(project: ResearchProject): string {
       : null,
     alignment: latestRun?.alignmentMetrics
       ? {
+          outputArtifact: 'quant.sf',
           mappingRatePercent: latestRun.alignmentMetrics.mappingRatePercent,
           uniqueReads: latestRun.alignmentMetrics.uniquelyMappedReads,
           multiMappedReads: latestRun.alignmentMetrics.multiMappedReads,
         }
       : null,
     topDifferentialExpression: topDeg,
+    discardedBranches: project.discardedBranches ?? [],
     results,
     publications: pubs,
     claims,
@@ -1336,7 +1771,7 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
   const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId : '';
   const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
 
-  const project = store.projects.find((p) => p.id === projectId);
+  const project = repo.findProjectById(projectId);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1346,10 +1781,24 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
 
-  // Strip any PII/PHI before leaving the local server boundary
   const { scrubbed, redactions } = stripPiiForExternalApi(rawPrompt);
   const contextDigest = buildProjectContextDigest(project);
   const { scrubbed: scrubbedContext } = stripPiiForExternalApi(contextDigest);
+
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({
+      error:
+        'GEMINI_API_KEY is not configured in server secrets. Set GEMINI_API_KEY and GEMINI_MODEL in .env to enable the AI Co-Pilot.',
+    });
+    return;
+  }
+  if (!GEMINI_MODEL) {
+    res.status(503).json({
+      error:
+        'GEMINI_MODEL is not configured. Explicitly set GEMINI_MODEL (e.g., a supported GA Gemini model ID) in .env and restart the server.',
+    });
+    return;
+  }
 
   const userMsg: ChatMessage = {
     id: `MSG-${crypto.randomBytes(4).toString('hex')}`,
@@ -1361,28 +1810,21 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
     timestamp: new Date().toISOString(),
   };
 
-  if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({
-      error:
-        'GEMINI_API_KEY is not configured in server secrets. Configure it in Settings > Secrets to enable the AI Co-Pilot.',
-    });
-    return;
-  }
-
   const systemInstruction = [
     'You are Bio-Research Co-Pilot, a rigorous computational biology assistant embedded in Bio-Research OS.',
     'STRICT GROUNDING RULES:',
     '1. Answer ONLY using facts explicitly present in the provided PROJECT_CONTEXT JSON.',
     '2. Cite exact bracketed IDs for every scientific fact, number, gene, or metric (e.g., [RES-003], [DS-002], [PUB-001], [DS-001], [PRJ-KRAS-01]).',
     '3. Never fabricate genes, p-values, DOIs, or datasets not in PROJECT_CONTEXT.',
-    '4. If asked for something absent from PROJECT_CONTEXT, explicitly state: "Not available in current data."',
-    '5. If offering a biological hypothesis or next experimental step beyond direct evidence, prefix that sentence with "(Speculation)".',
-    '6. Keep responses concise (3-6 sentences), structured, precise, and defensible.',
+    '4. If isDemoFixture is true, explicitly note that values derive from a synthetic demo fixture and never claim clinical confidence.',
+    '5. If asked for something absent from PROJECT_CONTEXT, explicitly state: "Not available in current data."',
+    '6. If offering a biological hypothesis or next experimental step beyond direct evidence, prefix that sentence with "(Speculation)".',
+    '7. Keep responses concise (3-6 sentences), structured, precise, and defensible.',
   ].join('\n');
 
   try {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const interaction = await callGeminiWithRetry({
+      model: GEMINI_MODEL,
       system_instruction: systemInstruction,
       input: `PROJECT_CONTEXT:\n${scrubbedContext}\n\nUSER_QUESTION:\n${scrubbed}`,
       store: false,
@@ -1396,8 +1838,9 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
     ];
     const verification = verifyGeneratedClaims(answer, validIds);
 
-    // Extract referenced citation objects
-    const refMatches = Array.from(new Set(answer.match(/\[(?:DS|RES|TASK|PUB|CLM|PRJ)-[A-Za-z0-9-]+\]/gi) ?? []));
+    const refMatches: string[] = Array.from(
+      new Set(answer.match(/\[(?:DS|RES|TASK|PUB|CLM|PRJ)-[A-Za-z0-9-]+\]/gi) ?? [])
+    );
     const citations: CitationItem[] = [];
     for (const rawRef of refMatches) {
       const id = rawRef.slice(1, -1);
@@ -1414,14 +1857,13 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
       }
     }
 
-    const confidence: ChatMessage['confidence'] =
-      verification.unverifiedSentences.length > 0
+    const confidence: ChatMessage['confidence'] = project.isDemoFixture
+      ? 'Demo-Fixture'
+      : verification.unverifiedSentences.length > 0
         ? 'Low'
         : verification.speculativeSentences > 0 && verification.groundedSentences === 0
           ? 'Speculation'
-          : verification.coveragePercent >= 90
-            ? 'High'
-            : 'Medium';
+          : 'Medium';
 
     const assistantMsg: ChatMessage = {
       id: `MSG-${crypto.randomBytes(4).toString('hex')}`,
@@ -1437,9 +1879,7 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
     };
 
     project.chatHistory.push(userMsg, assistantMsg);
-    project.updatedAt = assistantMsg.timestamp;
-    saveStore(store);
-    broadcastProjectUpdate(project.id, 'project_updated', project);
+    commitProject(project);
 
     res.json({ message: assistantMsg, project });
   } catch (err) {
@@ -1453,9 +1893,7 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
 });
 
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
-
-  if (!isProd) {
+  if (!IS_PROD) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1470,7 +1908,9 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Bio-Research OS server running on http://localhost:${PORT}`);
+    console.log(
+      `Bio-Research OS server running on http://localhost:${PORT} [storage: ${repo.getBackendName()}]`
+    );
   });
 }
 

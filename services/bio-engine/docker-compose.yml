@@ -1,0 +1,25 @@
+services:
+  bio-engine:
+    build: .
+    container_name: bio-research-os-engine
+    ports:
+      - "8000:8000"
+    environment:
+      ALLOWED_ORIGINS: "http://localhost:3000"
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: bio-research-os-db
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: bio_research_os
+      POSTGRES_USER: bioos
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in environment}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  pgdata:

@@ -1,4 +1,5 @@
-import { ArrowRight, Lock, X } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowRight, Check, Copy, Lock, X } from 'lucide-react';
 import { traceProvenanceChain } from '../lib/provenance';
 import type { ResearchProject } from '../lib/types';
 
@@ -15,9 +16,22 @@ export function ProvenanceModal({
   onClose,
   onSelectNode,
 }: ProvenanceModalProps) {
+  const [copied, setCopied] = useState(false);
+
   if (!nodeId) return null;
   const node = project.nodes.find((n) => n.id === nodeId);
   if (!node) return null;
+
+  const handleCopySha = async () => {
+    if (!node.provenance.checksumSha256) return;
+    try {
+      await navigator.clipboard.writeText(node.provenance.checksumSha256);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
 
   const chain = traceProvenanceChain(
     { projectId: project.id, nodes: project.nodes, edges: project.edges },
@@ -87,17 +101,87 @@ export function ProvenanceModal({
               </div>
             </div>
             <div className="bg-slate-50 border border-slate-200 rounded p-3">
-              <div className="text-slate-500">SHA-256 Digest</div>
-              <div className="font-mono text-slate-900 mt-0.5 truncate">
+              <div className="flex items-center justify-between gap-2 text-slate-500">
+                <span>SHA-256 Digest</span>
+                {node.provenance.checksumSha256 && (
+                  <button
+                    type="button"
+                    onClick={handleCopySha}
+                    aria-label="Copy full SHA-256 digest"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="w-3 h-3 text-[#0F766E]" /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" /> Copy
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+              <div className="font-mono text-slate-900 mt-0.5 truncate" title={node.provenance.checksumSha256}>
                 {node.provenance.checksumSha256 ?? 'not recorded'}
               </div>
             </div>
           </div>
 
-          {node.provenance.dockerImage && (
-            <div className="text-xs">
-              <span className="text-slate-500 font-medium">Container Image: </span>
-              <span className="font-mono text-slate-800">{node.provenance.dockerImage}</span>
+          {node.epistemic && (
+            <div
+              className={`rounded-md border p-3.5 text-xs space-y-1 ${
+                node.epistemic.status === 'VALID'
+                  ? 'bg-teal-50/70 border-teal-200 text-teal-950'
+                  : node.epistemic.status === 'STALE'
+                    ? 'bg-amber-50 border-amber-200 text-amber-950'
+                    : 'bg-rose-50 border-rose-200 text-rose-950'
+              }`}
+            >
+              <div className="flex items-center justify-between font-mono font-semibold">
+                <span>Epistemic Status: {node.epistemic.status}</span>
+                {node.epistemic.delta !== undefined && (
+                  <span>
+                    Δ {node.epistemic.delta >= 0 ? '+' : ''}
+                    {node.epistemic.delta}
+                  </span>
+                )}
+              </div>
+              <p className="leading-relaxed">{node.epistemic.reason}</p>
+              {node.epistemic.previousValue !== undefined && node.epistemic.currentValue !== undefined && (
+                <div className="font-mono text-[11px] opacity-80">
+                  {String(node.epistemic.previousValue)} → {String(node.epistemic.currentValue)}
+                </div>
+              )}
+            </div>
+          )}
+
+          {(node.provenance.dockerImage || node.provenance.stdoutSha256 || node.provenance.exitCode !== undefined) && (
+            <div className="space-y-1 text-xs font-mono text-slate-700 bg-slate-50 border border-slate-200 rounded p-3">
+              {node.provenance.dockerImage && (
+                <div>
+                  <span className="text-slate-500">Container: </span>
+                  {node.provenance.dockerImage}
+                </div>
+              )}
+              {node.provenance.containerDigest && (
+                <div className="truncate">
+                  <span className="text-slate-500">Digest: </span>
+                  {node.provenance.containerDigest}
+                </div>
+              )}
+              {node.provenance.stdoutSha256 && (
+                <div className="truncate">
+                  <span className="text-slate-500">stdout SHA-256: </span>
+                  {node.provenance.stdoutSha256}
+                </div>
+              )}
+              {node.provenance.exitCode !== undefined && (
+                <div>
+                  <span className="text-slate-500">Exit Code: </span>
+                  {node.provenance.exitCode}
+                </div>
+              )}
             </div>
           )}
 

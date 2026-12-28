@@ -1,6 +1,24 @@
-import { useMemo, useState } from 'react';
-import { GitBranch, Lock, Plus, Search, Trash2 } from 'lucide-react';
-import type { GraphNode, GraphNodeType, GraphQueryResult, ResearchProject } from '../lib/types';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  GitBranch,
+  Lock,
+  Maximize2,
+  Plus,
+  Search,
+  Trash2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import type {
+  ClaimAssertion,
+  EpistemicStatus,
+  GraphNode,
+  GraphNodeType,
+  GraphQueryResult,
+  NegativeResultEntry,
+  ResearchProject,
+} from '../lib/types';
 
 interface KnowledgeGraphViewProps {
   project: ResearchProject;
@@ -13,6 +31,13 @@ interface KnowledgeGraphViewProps {
     evidenceId?: string;
     doi?: string;
     pmid?: string;
+    assertion?: ClaimAssertion;
+  }) => Promise<void>;
+  onArchiveNegativeResult: (payload: {
+    kind: NegativeResultEntry['kind'];
+    title: string;
+    rationale: string;
+    evidenceIds: string[];
   }) => Promise<void>;
   onAttemptDelete: (nodeId: string) => Promise<{ ok: boolean; message: string }>;
 }
@@ -38,11 +63,18 @@ const NODE_META: Record<
   publication: { title: 'Publication', fill: '#F1F5F9', stroke: '#334155', text: '#0F172A' },
 };
 
+const EPISTEMIC_STYLE: Record<EpistemicStatus, { label: string; stroke: string; fill: string; text: string }> = {
+  VALID: { label: 'VALID', stroke: '#0F766E', fill: '#CCFBF1', text: '#115E59' },
+  STALE: { label: 'STALE', stroke: '#B45309', fill: '#FEF3C7', text: '#92400E' },
+  INVALIDATED: { label: 'INVALID', stroke: '#BE123C', fill: '#FFE4E6', text: '#9F1239' },
+};
+
 export function KnowledgeGraphView({
   project,
   onInspectNode,
   onRunQuery,
   onAddNode,
+  onArchiveNegativeResult,
   onAttemptDelete,
 }: KnowledgeGraphViewProps) {
   const [queryResult, setQueryResult] = useState<GraphQueryResult | null>(null);
@@ -59,16 +91,32 @@ export function KnowledgeGraphView({
   );
   const [newDoi, setNewDoi] = useState('');
   const [newPmid, setNewPmid] = useState('');
+  const [assertionTarget, setAssertionTarget] = useState('');
+  const [assertionMetric, setAssertionMetric] = useState<ClaimAssertion['metric']>('log2FC');
+  const [assertionOp, setAssertionOp] = useState<ClaimAssertion['op']>('>');
+  const [assertionValue, setAssertionValue] = useState('1.0');
+  const [assertionMaxPadj, setAssertionMaxPadj] = useState('0.05');
   const [showAddForm, setShowAddForm] = useState(false);
 
-  // Deterministic layered DAG layout coordinates
+  // Negative-result ledger form
+  const [showArchiveForm, setShowArchiveForm] = useState(false);
+  const [nrKind, setNrKind] = useState<NegativeResultEntry['kind']>('rejected_branch');
+  const [nrTitle, setNrTitle] = useState('');
+  const [nrRationale, setNrRationale] = useState('');
+  const [nrEvidence, setNrEvidence] = useState('');
+
+  const graphContainerRef = useRef<HTMLDivElement | null>(null);
+  const [fitScale, setFitScale] = useState(1);
+  const [zoomMode, setZoomMode] = useState<'fit' | 'manual'>('fit');
+  const [manualScale, setManualScale] = useState(1);
+
   const layout = useMemo(() => {
     const colWidth = 232;
-    const nodeWidth = 164;
-    const nodeHeight = 62;
+    const nodeWidth = 172;
+    const nodeHeight = 68;
     const padX = 24;
     const padY = 44;
-    const rowGap = 88;
+    const rowGap = 94;
 
     const positions = new Map<string, { x: number; y: number }>();
     let maxRows = 1;
@@ -90,6 +138,22 @@ export function KnowledgeGraphView({
     return { positions, width, height, nodeWidth, nodeHeight, colWidth, padX };
   }, [project.nodes]);
 
+  useEffect(() => {
+    const el = graphContainerRef.current;
+    if (!el) return;
+    const recomputeFit = () => {
+      const available = Math.max(320, el.clientWidth - 24);
+      const next = Math.min(1, available / layout.width);
+      setFitScale(Number(next.toFixed(3)));
+    };
+    recomputeFit();
+    const ro = new ResizeObserver(recomputeFit);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [layout.width]);
+
+  const effectiveScale = zoomMode === 'fit' ? fitScale : manualScale;
+
   const highlightedIds = useMemo(
     () => new Set(queryResult ? queryResult.nodes.map((n) => n.id) : []),
     [queryResult]
@@ -107,6 +171,17 @@ export function KnowledgeGraphView({
       setFeedback({ tone: 'error', text: 'Provide both title and description to record a node.' });
       return;
     }
+    const assertion: ClaimAssertion | undefined =
+      newType === 'claim' && assertionTarget.trim().length > 0
+        ? {
+            target: assertionTarget.trim().toUpperCase(),
+            metric: assertionMetric,
+            op: assertionOp,
+            value: Number(assertionValue) || 0,
+            maxPadj: assertionMaxPadj.trim() ? Number(assertionMaxPadj) : undefined,
+          }
+        : undefined;
+
     try {
       await onAddNode({
         type: newType,
@@ -115,20 +190,47 @@ export function KnowledgeGraphView({
         evidenceId: newEvidenceId || undefined,
         doi: newType === 'publication' ? newDoi.trim() || undefined : undefined,
         pmid: newType === 'publication' ? newPmid.trim() || undefined : undefined,
+        assertion,
       });
       setNewLabel('');
       setNewDescription('');
       setNewDoi('');
       setNewPmid('');
+      setAssertionTarget('');
       setShowAddForm(false);
       setFeedback({
         tone: 'info',
-        text: `Added ${newType} node to the knowledge graph with provenance link.`,
+        text: `Added ${newType} node to the Living Evidence Graph${assertion ? ' with live typed assertion.' : '.'}`,
       });
     } catch (err) {
       setFeedback({
         tone: 'error',
         text: err instanceof Error ? err.message : 'Unable to add graph node.',
+      });
+    }
+  };
+
+  const handleArchiveSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nrTitle.trim() || !nrRationale.trim()) return;
+    try {
+      await onArchiveNegativeResult({
+        kind: nrKind,
+        title: nrTitle.trim(),
+        rationale: nrRationale.trim(),
+        evidenceIds: nrEvidence
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      });
+      setNrTitle('');
+      setNrRationale('');
+      setNrEvidence('');
+      setShowArchiveForm(false);
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to archive negative result.',
       });
     }
   };
@@ -139,6 +241,7 @@ export function KnowledgeGraphView({
   };
 
   const resultNodes = project.nodes.filter((n) => n.type === 'result');
+  const discarded = project.discardedBranches ?? [];
 
   return (
     <div className="space-y-6">
@@ -146,19 +249,23 @@ export function KnowledgeGraphView({
       <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div>
-            <h1 className="text-xl font-semibold text-slate-900">Knowledge Graph &amp; Lineage</h1>
+            <h1 className="text-xl font-semibold text-slate-900">
+              Living Causal Evidence Graph
+            </h1>
             <p className="text-sm text-slate-600 mt-0.5">
-              Query relationships across projects, datasets, tasks, results, claims, and peer-reviewed publications. Click any node to trace provenance.
+              Every claim binds a typed assertion to upstream hashes, parameters, and statistical lenses. Changes propagate <span className="font-mono text-xs text-[#0F766E]">VALID</span> / <span className="font-mono text-xs text-amber-700">STALE</span> / <span className="font-mono text-xs text-rose-700">INVALID</span> status automatically.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowAddForm((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Add Claim / Paper
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowAddForm((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add Claim / Paper
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
@@ -236,7 +343,7 @@ export function KnowledgeGraphView({
         )}
       </div>
 
-      {/* Add Claim / Publication Form */}
+      {/* Add Claim / Publication Form (with optional Typed Claim Assertion) */}
       {showAddForm && (
         <form
           onSubmit={handleCreateNode}
@@ -277,7 +384,7 @@ export function KnowledgeGraphView({
               onChange={(e) => setNewLabel(e.target.value)}
               placeholder={
                 newType === 'claim'
-                  ? 'e.g., EGFR and IL6 co-activate bypass survival signaling'
+                  ? 'e.g., EGFR upregulation exceeds 2-fold in treated replicates'
                   : 'e.g., Ryan et al., Cell Reports 2022 — KRAS G12C adaptation'
               }
               className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
@@ -294,6 +401,60 @@ export function KnowledgeGraphView({
               className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
             />
           </label>
+
+          {newType === 'claim' && (
+            <div className="md:col-span-2 p-3.5 bg-slate-50 border border-slate-200 rounded-md space-y-2.5">
+              <div className="text-xs font-semibold text-slate-700">
+                Optional Typed Claim Assertion (enables automatic invalidation)
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                <input
+                  type="text"
+                  value={assertionTarget}
+                  onChange={(e) => setAssertionTarget(e.target.value)}
+                  placeholder="Gene (e.g. DUSP6) or QC"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                />
+                <select
+                  value={assertionMetric}
+                  onChange={(e) => setAssertionMetric(e.target.value as ClaimAssertion['metric'])}
+                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                >
+                  <option value="log2FC">log2FC</option>
+                  <option value="padj">padj</option>
+                  <option value="treatedMeanCpm">treatedMeanCpm</option>
+                  <option value="controlMeanCpm">controlMeanCpm</option>
+                  <option value="meanPhred">meanPhred</option>
+                </select>
+                <select
+                  value={assertionOp}
+                  onChange={(e) => setAssertionOp(e.target.value as ClaimAssertion['op'])}
+                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                >
+                  <option value=">">&gt;</option>
+                  <option value=">=">&gt;=</option>
+                  <option value="<">&lt;</option>
+                  <option value="<=">&lt;=</option>
+                </select>
+                <input
+                  type="number"
+                  step="0.1"
+                  value={assertionValue}
+                  onChange={(e) => setAssertionValue(e.target.value)}
+                  placeholder="Threshold"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                />
+                <input
+                  type="number"
+                  step="0.01"
+                  value={assertionMaxPadj}
+                  onChange={(e) => setAssertionMaxPadj(e.target.value)}
+                  placeholder="max padj"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                />
+              </div>
+            </div>
+          )}
 
           {newType === 'publication' && (
             <>
@@ -340,24 +501,69 @@ export function KnowledgeGraphView({
 
       {/* Interactive Layered SVG Graph */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between text-xs text-slate-600">
+        <div className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
           <div className="flex items-center gap-2 font-medium text-slate-800">
             <GitBranch className="w-4 h-4 text-slate-500" />
             Provenance Directed Acyclic Graph
           </div>
-          <span className="font-mono tabular-nums">
-            {project.nodes.length} entities · {project.edges.length} relationships
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="font-mono tabular-nums">
+              {project.nodes.length} entities · {project.edges.length} relationships
+            </span>
+            <div className="inline-flex items-center gap-1 border border-slate-200 bg-white rounded-md p-0.5">
+              <button
+                type="button"
+                aria-label="Zoom out graph"
+                onClick={() => {
+                  setZoomMode('manual');
+                  setManualScale((prev) =>
+                    Math.max(0.5, Number(((zoomMode === 'fit' ? fitScale : prev) - 0.15).toFixed(2)))
+                  );
+                }}
+                className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100 cursor-pointer"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <span className="px-1.5 font-mono text-[11px] tabular-nums text-slate-700">
+                {Math.round(effectiveScale * 100)}%
+              </span>
+              <button
+                type="button"
+                aria-label="Zoom in graph"
+                onClick={() => {
+                  setZoomMode('manual');
+                  setManualScale((prev) =>
+                    Math.min(1.6, Number(((zoomMode === 'fit' ? fitScale : prev) + 0.15).toFixed(2)))
+                  );
+                }}
+                className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100 cursor-pointer"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Fit graph to view"
+                title="Fit entire DAG to container width"
+                onClick={() => setZoomMode('fit')}
+                className={`inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium rounded cursor-pointer ${
+                  zoomMode === 'fit' ? 'bg-blue-50 text-[#1D4ED8]' : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Maximize2 className="w-3 h-3" />
+                Fit
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div className="overflow-x-auto bg-[#FAFCFF]">
+        <div ref={graphContainerRef} className="overflow-x-auto bg-[#FAFCFF] p-3">
           <svg
-            width={layout.width}
-            height={layout.height}
+            width={Math.round(layout.width * effectiveScale)}
+            height={Math.round(layout.height * effectiveScale)}
             viewBox={`0 0 ${layout.width} ${layout.height}`}
             role="img"
-            aria-label="Interactive Bio-Research OS knowledge graph"
-            className="block"
+            aria-label="Interactive Bio-Research OS living causal evidence graph"
+            className="block mx-auto"
           >
             <defs>
               <marker
@@ -373,7 +579,6 @@ export function KnowledgeGraphView({
               </marker>
             </defs>
 
-            {/* Column Headers */}
             {COLUMN_ORDER.map((col, idx) => (
               <text
                 key={col}
@@ -386,7 +591,6 @@ export function KnowledgeGraphView({
               </text>
             ))}
 
-            {/* Edges */}
             {project.edges.map((edge) => {
               const from = layout.positions.get(edge.sourceId);
               const to = layout.positions.get(edge.targetId);
@@ -435,13 +639,13 @@ export function KnowledgeGraphView({
               );
             })}
 
-            {/* Nodes */}
             {project.nodes.map((node) => {
               const pos = layout.positions.get(node.id);
               if (!pos) return null;
               const meta = NODE_META[node.type];
+              const ep = node.epistemic ? EPISTEMIC_STYLE[node.epistemic.status] : null;
               const active = !queryResult || highlightedIds.has(node.id);
-              const shortLabel = node.label.length > 21 ? `${node.label.slice(0, 20)}…` : node.label;
+              const shortLabel = node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label;
 
               return (
                 <g
@@ -465,23 +669,35 @@ export function KnowledgeGraphView({
                     height={layout.nodeHeight}
                     rx={6}
                     fill={meta.fill}
-                    stroke={meta.stroke}
-                    strokeWidth={queryResult && active ? 2 : 1.2}
+                    stroke={ep ? ep.stroke : meta.stroke}
+                    strokeWidth={ep && node.epistemic?.status !== 'VALID' ? 2.2 : queryResult && active ? 2 : 1.2}
                   />
-                  <text
-                    x={10}
-                    y={20}
-                    className="font-mono text-[10px] font-semibold"
-                    fill={meta.text}
-                  >
+                  <text x={10} y={20} className="font-mono text-[10px] font-semibold" fill={meta.text}>
                     {node.id}
                   </text>
-                  <text x={10} y={38} className="text-[11px] font-medium" fill="#0F172A">
+                  <text x={10} y={39} className="text-[11px] font-medium" fill="#0F172A">
                     {shortLabel}
                   </text>
-                  {node.provenance.immutable && (
-                    <text x={layout.nodeWidth - 10} y={20} textAnchor="end" className="text-[9px] font-mono fill-slate-500">
+                  {ep ? (
+                    <g transform={`translate(${layout.nodeWidth - 54}, 8)`}>
+                      <rect width={46} height={15} rx={3} fill={ep.fill} stroke={ep.stroke} strokeWidth={0.6} />
+                      <text x={23} y={10.5} textAnchor="middle" fontSize={8} fontFamily="monospace" fontWeight={700} fill={ep.text}>
+                        {ep.label}
+                      </text>
+                    </g>
+                  ) : node.provenance.immutable ? (
+                    <text
+                      x={layout.nodeWidth - 10}
+                      y={20}
+                      textAnchor="end"
+                      className="text-[9px] font-mono fill-slate-500"
+                    >
                       LOCK
+                    </text>
+                  ) : null}
+                  {node.epistemic?.delta !== undefined && (
+                    <text x={10} y={56} className="font-mono text-[9px] fill-slate-600">
+                      Δ {node.epistemic.delta >= 0 ? '+' : ''}{node.epistemic.delta}
                     </text>
                   )}
                 </g>
@@ -491,7 +707,7 @@ export function KnowledgeGraphView({
         </div>
       </div>
 
-      {/* Queryable Entity Table with Immutability Guard */}
+      {/* Queryable Entity Table with Epistemic Status & Immutability Guard */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
           <h2 className="text-sm font-semibold text-slate-900">
@@ -507,67 +723,197 @@ export function KnowledgeGraphView({
               <tr className="border-b border-slate-200 text-xs font-medium text-slate-500">
                 <th className="py-2.5 px-4">ID</th>
                 <th className="py-2.5 px-4">Type</th>
+                <th className="py-2.5 px-4">Epistemic</th>
                 <th className="py-2.5 px-4">Entity</th>
-                <th className="py-2.5 px-4">Actor</th>
                 <th className="py-2.5 px-4">Source / DOI</th>
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
-              {(queryResult ? queryResult.nodes : project.nodes).map((node) => (
-                <tr key={node.id} className="hover:bg-slate-50">
-                  <td className="py-2.5 px-4 font-mono font-medium text-slate-900 whitespace-nowrap">
-                    {node.id}
-                  </td>
-                  <td className="py-2.5 px-4 capitalize text-slate-600 whitespace-nowrap">
-                    {node.type}
-                  </td>
-                  <td className="py-2.5 px-4">
-                    <div className="font-medium text-slate-900">{node.label}</div>
-                    <div className="text-slate-500 truncate max-w-[380px]">{node.description}</div>
-                  </td>
-                  <td className="py-2.5 px-4 text-slate-600 whitespace-nowrap">
-                    {node.provenance.actorName}
-                  </td>
-                  <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
-                    {node.doi ? `DOI:${node.doi}` : node.provenance.sourceFile ?? '—'}
-                  </td>
-                  <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                    <div className="inline-flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => onInspectNode(node.id)}
-                        className="font-medium text-[#1D4ED8] hover:underline cursor-pointer"
-                      >
-                        Trace
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteTest(node)}
-                        aria-label={`Delete ${node.id}`}
-                        title={
-                          node.provenance.immutable
-                            ? 'Protected by immutable provenance guard'
-                            : 'Remove entity'
-                        }
-                        className={`inline-flex items-center gap-1 cursor-pointer ${
-                          node.provenance.immutable
-                            ? 'text-slate-400 hover:text-rose-700'
-                            : 'text-slate-500 hover:text-rose-700'
-                        }`}
-                      >
-                        {node.provenance.immutable ? (
-                          <Lock className="w-3.5 h-3.5" />
-                        ) : (
-                          <Trash2 className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+              {(queryResult ? queryResult.nodes : project.nodes).map((node) => {
+                const ep = node.epistemic ? EPISTEMIC_STYLE[node.epistemic.status] : null;
+                return (
+                  <tr key={node.id} className="hover:bg-slate-50">
+                    <td className="py-2.5 px-4 font-mono font-medium text-slate-900 whitespace-nowrap">
+                      {node.id}
+                    </td>
+                    <td className="py-2.5 px-4 capitalize text-slate-600 whitespace-nowrap">
+                      {node.type}
+                    </td>
+                    <td className="py-2.5 px-4 whitespace-nowrap">
+                      {ep ? (
+                        <span
+                          title={node.epistemic?.reason}
+                          className="font-mono text-[11px] font-semibold"
+                          style={{ color: ep.text }}
+                        >
+                          {ep.label}
+                          {node.epistemic?.delta !== undefined && (
+                            <span className="text-slate-500 font-normal ml-1">
+                              (Δ{node.epistemic.delta >= 0 ? '+' : ''}{node.epistemic.delta})
+                            </span>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400 font-mono">—</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-4">
+                      <div className="font-medium text-slate-900">{node.label}</div>
+                      <div className="text-slate-500 truncate max-w-[380px]">
+                        {node.epistemic?.reason || node.description}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
+                      {node.doi ? `DOI:${node.doi}` : node.provenance.sourceFile ?? '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => onInspectNode(node.id)}
+                          className="font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                        >
+                          Trace
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteTest(node)}
+                          aria-label={`Delete ${node.id}`}
+                          title={
+                            node.provenance.immutable
+                              ? 'Protected by immutable provenance guard'
+                              : 'Remove entity'
+                          }
+                          className={`inline-flex items-center gap-1 cursor-pointer ${
+                            node.provenance.immutable
+                              ? 'text-slate-400 hover:text-rose-700'
+                              : 'text-slate-500 hover:text-rose-700'
+                          }`}
+                        >
+                          {node.provenance.immutable ? (
+                            <Lock className="w-3.5 h-3.5" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* Negative-Result & Discarded-Branch Ledger */}
+      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Archive className="w-4 h-4 text-slate-600" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Negative-Result &amp; Discarded-Branch Ledger ({discarded.length})
+              </h2>
+              <p className="text-xs text-slate-500">
+                Permanently archives failed QC runs, null hypotheses, and rejected branches to combat publication bias.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowArchiveForm((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-md cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Archive Entry
+          </button>
+        </div>
+
+        {showArchiveForm && (
+          <form onSubmit={handleArchiveSubmit} className="p-4 border-b border-slate-200 bg-slate-50/70 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <select
+              value={nrKind}
+              onChange={(e) => setNrKind(e.target.value as NegativeResultEntry['kind'])}
+              className="px-3 py-2 bg-white border border-slate-200 rounded-md"
+            >
+              <option value="rejected_branch">rejected_branch</option>
+              <option value="null_hypothesis">null_hypothesis</option>
+              <option value="failed_qc">failed_qc</option>
+            </select>
+            <input
+              type="text"
+              required
+              value={nrTitle}
+              onChange={(e) => setNrTitle(e.target.value)}
+              placeholder="Title (e.g. Null response in BRCA1 locus)"
+              className="px-3 py-2 bg-white border border-slate-200 rounded-md md:col-span-2"
+            />
+            <textarea
+              rows={2}
+              required
+              value={nrRationale}
+              onChange={(e) => setNrRationale(e.target.value)}
+              placeholder="Document why this hypothesis/branch failed or was discarded..."
+              className="px-3 py-2 bg-white border border-slate-200 rounded-md md:col-span-2"
+            />
+            <div className="flex flex-col gap-2">
+              <input
+                type="text"
+                value={nrEvidence}
+                onChange={(e) => setNrEvidence(e.target.value)}
+                placeholder="Evidence IDs (comma sep, e.g. RES-003)"
+                className="px-3 py-2 font-mono bg-white border border-slate-200 rounded-md"
+              />
+              <button
+                type="submit"
+                className="px-3 py-2 font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+              >
+                Commit to Ledger
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="divide-y divide-slate-100">
+          {discarded.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              No discarded branches or null hypotheses archived yet.
+            </div>
+          ) : (
+            discarded.map((entry) => (
+              <div key={entry.id} className="px-5 py-3.5 text-xs space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-semibold text-slate-900">{entry.id}</span>
+                    <span className="font-mono text-[11px] text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
+                      {entry.kind}
+                    </span>
+                    <span className="font-medium text-slate-900">{entry.title}</span>
+                  </div>
+                  <span className="text-slate-500">
+                    {entry.archivedBy} · {new Date(entry.archivedAt).toLocaleDateString()}
+                  </span>
+                </div>
+                <p className="text-slate-600 leading-relaxed">{entry.rationale}</p>
+                {entry.evidenceIds.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] font-mono text-[#1D4ED8]">
+                    {entry.evidenceIds.map((ev) => (
+                      <button
+                        key={ev}
+                        type="button"
+                        onClick={() => onInspectNode(ev)}
+                        className="hover:underline cursor-pointer"
+                      >
+                        [{ev}]
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
         </div>
       </div>
     </div>

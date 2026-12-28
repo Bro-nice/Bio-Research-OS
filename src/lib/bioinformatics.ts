@@ -3,6 +3,8 @@ import type {
   DifferentialExpressionRow,
   FastqQcMetrics,
   PipelineStepDef,
+  ResearchProject,
+  StatisticalMethod,
 } from './types';
 
 export interface ReferenceTranscript {
@@ -226,6 +228,21 @@ export function runFastqQc(rawFastq: string): FastqQcMetrics {
   };
 }
 
+export function reverseComplement(seq: string): string {
+  const map: Record<string, string> = {
+    A: 'T',
+    T: 'A',
+    C: 'G',
+    G: 'C',
+    N: 'N',
+  };
+  let out = '';
+  for (let i = seq.length - 1; i >= 0; i -= 1) {
+    out += map[seq[i]] ?? 'N';
+  }
+  return out;
+}
+
 export function runPseudoAlignment(
   rawFastq: string,
   references: ReferenceTranscript[] = REFERENCE_TRANSCRIPTOME,
@@ -258,20 +275,33 @@ export function runPseudoAlignment(
   let unmappedReads = 0;
   const sampleAlignments: AlignmentMetrics['sampleAlignments'] = [];
 
-  for (const r of reads) {
-    const cleanSeq = r.sequence.includes(ADAPTER_MOTIF)
-      ? r.sequence.slice(0, r.sequence.indexOf(ADAPTER_MOTIF))
-      : r.sequence;
-
+  const scoreStrand = (seq: string): Map<string, number> => {
     const hitMap = new Map<string, number>();
-    for (let i = 0; i <= cleanSeq.length - kmerSize; i += 1) {
-      const kmer = cleanSeq.slice(i, i + kmerSize);
+    for (let i = 0; i <= seq.length - kmerSize; i += 1) {
+      const kmer = seq.slice(i, i + kmerSize);
       const genes = kmerIndex.get(kmer);
       if (!genes) continue;
       for (const gene of genes) {
         hitMap.set(gene, (hitMap.get(gene) ?? 0) + 1);
       }
     }
+    return hitMap;
+  };
+
+  for (const r of reads) {
+    const cleanSeq = r.sequence.includes(ADAPTER_MOTIF)
+      ? r.sequence.slice(0, r.sequence.indexOf(ADAPTER_MOTIF))
+      : r.sequence;
+    const revSeq = reverseComplement(cleanSeq);
+
+    const fwdHits = scoreStrand(cleanSeq);
+    const revHits = scoreStrand(revSeq);
+
+    const fwdBest = Math.max(0, ...Array.from(fwdHits.values()));
+    const revBest = Math.max(0, ...Array.from(revHits.values()));
+    const strand: '+' | '-' = revBest > fwdBest ? '-' : '+';
+    const hitMap = strand === '-' ? revHits : fwdHits;
+    const alignedSeq = strand === '-' ? revSeq : cleanSeq;
 
     const candidates = Array.from(hitMap.entries())
       .filter(([, hits]) => hits >= minKmerHits)
@@ -284,6 +314,7 @@ export function runPseudoAlignment(
 
     mappedReads += 1;
     const topHits = candidates[0][1];
+    const secondHits = candidates[1]?.[1] ?? 0;
     const tied = candidates.filter(([, hits]) => hits === topHits);
 
     if (tied.length === 1) {
@@ -292,14 +323,18 @@ export function runPseudoAlignment(
       transcriptCounts[gene] = (transcriptCounts[gene] ?? 0) + 1;
       if (sampleAlignments.length < 18) {
         const ref = references.find((x) => x.gene === gene);
-        const seed = cleanSeq.slice(0, kmerSize);
+        const seed = alignedSeq.slice(0, kmerSize);
         const pos = ref ? Math.max(1, ref.sequence.indexOf(seed) + 1) : 1;
+        // Honest specificity-based mapping score derived from hit margin over runner-up
+        const margin = topHits - secondHits;
+        const mapq = Math.min(60, Math.round((margin / Math.max(1, topHits)) * 60));
         sampleAlignments.push({
           readId: r.header.split(' ')[0],
           gene,
           position: pos,
-          mapq: Math.min(60, 20 + topHits * 2),
-          cigar: `${cleanSeq.length}M`,
+          strand,
+          mapq,
+          cigar: `${alignedSeq.length}M`,
           kmerHits: topHits,
         });
       }
@@ -370,24 +405,177 @@ export function parseCountMatrixCsv(rawCsv: string): CountMatrixEntry[] {
   return entries;
 }
 
-// Error function approximation (Abramowitz & Stegun 7.1.26) for two-sided normal p-value
-function erf(x: number): number {
-  const sign = x < 0 ? -1 : 1;
-  const ax = Math.abs(x);
-  const t = 1 / (1 + 0.3275911 * ax);
-  const y =
-    1 -
-    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
-      t *
-      Math.exp(-ax * ax));
-  return sign * y;
+// Lanczos approximation to ln(Gamma(z)) accurate to ~15 digits for z > 0
+function logGamma(z: number): number {
+  const g = 7;
+  const p = [
+    0.99999999999980993,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.32342877765313,
+    -176.61502916214059,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.9843695780195716e-6,
+    1.5056327351493116e-7,
+  ];
+  if (z < 0.5) {
+    return Math.log(Math.PI / Math.sin(Math.PI * z)) - logGamma(1 - z);
+  }
+  let x = p[0];
+  const zm1 = z - 1;
+  for (let i = 1; i < p.length; i += 1) {
+    x += p[i] / (zm1 + i);
+  }
+  const t = zm1 + g + 0.5;
+  return 0.5 * Math.log(2 * Math.PI) + (zm1 + 0.5) * Math.log(t) - t + Math.log(x);
 }
 
-function twoSidedPValue(tAbs: number, df: number): number {
-  // Student-t-inspired conservative tail adjustment for small replicate df (3v3 -> df=4)
-  const effectiveT = tAbs / Math.sqrt(1 + (tAbs * tAbs) / (Math.max(2, df) * 2.4));
-  const p = Math.max(1e-12, Math.min(1, 1 - erf(effectiveT / Math.SQRT2)));
-  return p;
+// Lentz's continued fraction for regularized incomplete beta I_x(a, b)
+function betaContinuedFraction(x: number, a: number, b: number): number {
+  const maxIter = 200;
+  const eps = 3e-12;
+  const fpMin = 1e-30;
+  const qab = a + b;
+  const qap = a + 1;
+  const qam = a - 1;
+  let c = 1;
+  let d = 1 - (qab * x) / qap;
+  if (Math.abs(d) < fpMin) d = fpMin;
+  d = 1 / d;
+  let h = d;
+
+  for (let m = 1; m <= maxIter; m += 1) {
+    const m2 = 2 * m;
+    let aa = (m * (b - m) * x) / ((qam + m2) * (a + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < fpMin) d = fpMin;
+    c = 1 + aa / c;
+    if (Math.abs(c) < fpMin) c = fpMin;
+    d = 1 / d;
+    h *= d * c;
+
+    aa = (-(a + m) * (qab + m) * x) / ((a + m2) * (qap + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < fpMin) d = fpMin;
+    c = 1 + aa / c;
+    if (Math.abs(c) < fpMin) c = fpMin;
+    d = 1 / d;
+    const del = d * c;
+    h *= del;
+    if (Math.abs(del - 1) < eps) break;
+  }
+  return h;
+}
+
+function regularizedIncompleteBeta(x: number, a: number, b: number): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const bt = Math.exp(
+    logGamma(a + b) - logGamma(a) - logGamma(b) + a * Math.log(x) + b * Math.log(1 - x)
+  );
+  if (x < (a + 1) / (a + b + 2)) {
+    return (bt * betaContinuedFraction(x, a, b)) / a;
+  }
+  return 1 - (bt * betaContinuedFraction(1 - x, b, a)) / b;
+}
+
+export function exactStudentTwoSidedPValue(tAbs: number, df: number): number {
+  if (!Number.isFinite(tAbs) || tAbs === 0) return 1;
+  const v = Math.max(1, df);
+  const x = v / (v + tAbs * tAbs);
+  const p = regularizedIncompleteBeta(x, v / 2, 0.5);
+  return Math.max(1e-30, Math.min(1, p));
+}
+
+// Exact two-sided Mann-Whitney U (Wilcoxon rank-sum) p-value via dynamic programming for small n
+function mannWhitneyExactCount(n1: number, n2: number, uTarget: number): number {
+  const maxU = n1 * n2;
+  const dp: number[][] = Array.from({ length: n1 + 1 }, () => new Array<number>(maxU + 1).fill(0));
+  dp[0][0] = 1;
+  for (let i = 1; i <= n1 + n2; i += 1) {
+    for (let k = Math.min(i, n1); k >= 1; k -= 1) {
+      for (let u = maxU; u >= i - k; u -= 1) {
+        dp[k][u] += dp[k - 1][u - (i - k)];
+      }
+    }
+  }
+  return dp[n1][uTarget] ?? 0;
+}
+
+function normalCdf(z: number): number {
+  const t = 1 / (1 + 0.2316419 * Math.abs(z));
+  const d = 0.3989423 * Math.exp((-z * z) / 2);
+  const prob =
+    d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+  return z > 0 ? 1 - prob : prob;
+}
+
+export function computeWilcoxonRankSum(
+  groupA: number[],
+  groupB: number[]
+): { uStat: number; pValue: number } {
+  const n1 = groupA.length;
+  const n2 = groupB.length;
+  if (n1 === 0 || n2 === 0) return { uStat: 0, pValue: 1 };
+
+  const combined = [
+    ...groupA.map((v) => ({ v, grp: 0 })),
+    ...groupB.map((v) => ({ v, grp: 1 })),
+  ].sort((a, b) => a.v - b.v);
+
+  let rankSumA = 0;
+  let i = 0;
+  while (i < combined.length) {
+    let j = i;
+    while (j + 1 < combined.length && combined[j + 1].v === combined[i].v) j += 1;
+    const avgRank = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k += 1) {
+      if (combined[k].grp === 0) rankSumA += avgRank;
+    }
+    i = j + 1;
+  }
+
+  const uA = rankSumA - (n1 * (n1 + 1)) / 2;
+  const uB = n1 * n2 - uA;
+  const uMin = Math.min(uA, uB);
+
+  const hasTies = new Set(combined.map((x) => x.v)).size < combined.length;
+  if (!hasTies && n1 <= 8 && n2 <= 8) {
+    const totalWays = (() => {
+      let c = 1;
+      for (let k = 1; k <= n1; k += 1) c = (c * (n2 + k)) / k;
+      return c;
+    })();
+    let tail = 0;
+    for (let u = 0; u <= Math.floor(uMin); u += 1) {
+      tail += mannWhitneyExactCount(n1, n2, u);
+    }
+    const pTwoSided = Math.min(1, (2 * tail) / totalWays);
+    return { uStat: uMin, pValue: Math.max(1e-30, pTwoSided) };
+  }
+
+  const meanU = (n1 * n2) / 2;
+  const sdU = Math.sqrt((n1 * n2 * (n1 + n2 + 1)) / 12);
+  if (sdU === 0) return { uStat: uMin, pValue: 1 };
+  const z = (Math.abs(uA - meanU) - 0.5) / sdU;
+  return { uStat: uMin, pValue: Math.max(1e-30, Math.min(1, 2 * (1 - normalCdf(Math.max(0, z))))) };
+}
+
+function adjustBh(pValues: number[]): number[] {
+  const m = pValues.length;
+  if (m === 0) return [];
+  const indexed = pValues.map((p, index) => ({ index, p }));
+  indexed.sort((a, b) => a.p - b.p);
+  const adjusted = new Array<number>(m);
+  let runningMin = 1;
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const rank = i + 1;
+    const bh = (indexed[i].p * m) / rank;
+    runningMin = Math.min(runningMin, bh);
+    adjusted[indexed[i].index] = Math.max(1e-30, Math.min(1, runningMin));
+  }
+  return adjusted;
 }
 
 export function runDifferentialQuantification(
@@ -398,6 +586,8 @@ export function runDifferentialQuantification(
     sourceDatasetId?: string;
     resultNodeId?: string;
     taskNodeId?: string;
+    excludeReplicates?: string[];
+    statMethod?: StatisticalMethod;
   } = {}
 ): DifferentialExpressionRow[] {
   const lfcThreshold = options.lfcThreshold ?? 1.0;
@@ -405,28 +595,39 @@ export function runDifferentialQuantification(
   const sourceDatasetId = options.sourceDatasetId ?? 'DS-002';
   const resultNodeId = options.resultNodeId ?? 'RES-003';
   const taskNodeId = options.taskNodeId ?? 'TASK-003';
+  const excluded = new Set(options.excludeReplicates ?? []);
 
   if (entries.length === 0) return [];
 
-  const ctrlCount = entries[0].controlCounts.length;
-  const trtCount = entries[0].treatedCounts.length;
+  const ctrlIndices = entries[0].controlCounts
+    .map((_, idx) => idx)
+    .filter((idx) => !excluded.has(`ctrl_${idx + 1}`));
+  const trtIndices = entries[0].treatedCounts
+    .map((_, idx) => idx)
+    .filter((idx) => !excluded.has(`trt_${idx + 1}`));
 
-  const ctrlTotals = Array.from({ length: ctrlCount }, (_, idx) =>
-    Math.max(1, entries.reduce((sum, e) => sum + (e.controlCounts[idx] ?? 0), 0))
+  const activeCtrlIdx = ctrlIndices.length >= 2 ? ctrlIndices : entries[0].controlCounts.map((_, i) => i);
+  const activeTrtIdx = trtIndices.length >= 2 ? trtIndices : entries[0].treatedCounts.map((_, i) => i);
+
+  const ctrlTotals = activeCtrlIdx.map((cIdx) =>
+    Math.max(1, entries.reduce((sum, e) => sum + (e.controlCounts[cIdx] ?? 0), 0))
   );
-  const trtTotals = Array.from({ length: trtCount }, (_, idx) =>
-    Math.max(1, entries.reduce((sum, e) => sum + (e.treatedCounts[idx] ?? 0), 0))
+  const trtTotals = activeTrtIdx.map((tIdx) =>
+    Math.max(1, entries.reduce((sum, e) => sum + (e.treatedCounts[tIdx] ?? 0), 0))
   );
 
-  const rawRows = entries.map((entry) => {
-    const ctrlCpm = entry.controlCounts.map((c, idx) => (c / ctrlTotals[idx]) * 1_000_000);
-    const trtCpm = entry.treatedCounts.map((c, idx) => (c / trtTotals[idx]) * 1_000_000);
+  const rawRows: DifferentialExpressionRow[] = entries.map((entry) => {
+    const ctrlSub = activeCtrlIdx.map((idx) => entry.controlCounts[idx] ?? 0);
+    const trtSub = activeTrtIdx.map((idx) => entry.treatedCounts[idx] ?? 0);
+
+    const ctrlCpm = ctrlSub.map((c, idx) => (c / ctrlTotals[idx]) * 1_000_000);
+    const trtCpm = trtSub.map((c, idx) => (c / trtTotals[idx]) * 1_000_000);
 
     const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length);
     const variance = (arr: number[], m: number) =>
       arr.length > 1
         ? arr.reduce((acc, v) => acc + (v - m) ** 2, 0) / (arr.length - 1)
-        : Math.max(1, m * 0.05);
+        : 0;
 
     const cMean = mean(ctrlCpm);
     const tMean = mean(trtCpm);
@@ -435,17 +636,27 @@ export function runDifferentialQuantification(
     // Log2 fold change with pseudocount of 1 CPM
     const log2FoldChange = Math.log2((tMean + 1) / (cMean + 1));
 
-    // Welch's t-statistic on log2(CPM + 1)
+    // Lens 1: Exact Welch's t-test with Welch-Satterthwaite df on log2(CPM + 1)
     const cLog = ctrlCpm.map((v) => Math.log2(v + 1));
     const tLog = trtCpm.map((v) => Math.log2(v + 1));
     const cLogM = mean(cLog);
     const tLogM = mean(tLog);
-    const cVar = Math.max(0.015, variance(cLog, cLogM));
-    const tVar = Math.max(0.015, variance(tLog, tLogM));
-    const se = Math.sqrt(cVar / Math.max(1, cLog.length) + tVar / Math.max(1, tLog.length));
+    const n1 = Math.max(1, cLog.length);
+    const n2 = Math.max(1, tLog.length);
+    const v1 = Math.max(1e-8, variance(cLog, cLogM));
+    const v2 = Math.max(1e-8, variance(tLog, tLogM));
+    const s1 = v1 / n1;
+    const s2 = v2 / n2;
+    const se = Math.sqrt(s1 + s2);
     const tStat = (tLogM - cLogM) / se;
-    const df = Math.max(2, cLog.length + tLog.length - 2);
-    const pValue = twoSidedPValue(Math.abs(tStat), df);
+    const dfNum = (s1 + s2) ** 2;
+    const dfDen =
+      (n1 > 1 ? (s1 * s1) / (n1 - 1) : 0) + (n2 > 1 ? (s2 * s2) / (n2 - 1) : 0);
+    const df = dfDen > 0 ? Math.max(1, dfNum / dfDen) : Math.max(1, n1 + n2 - 2);
+    const pValue = exactStudentTwoSidedPValue(Math.abs(tStat), df);
+
+    // Lens 2: Exact Mann-Whitney U (Wilcoxon rank-sum) nonparametric test on CPM
+    const wilcox = computeWilcoxonRankSum(ctrlCpm, trtCpm);
 
     return {
       gene: entry.gene,
@@ -461,38 +672,106 @@ export function runDifferentialQuantification(
       pValue: Number(pValue.toExponential(3)),
       padj: pValue,
       regulation: 'NS' as 'Up' | 'Down' | 'NS',
+      wilcoxonU: wilcox.uStat,
+      wilcoxonPValue: Number(wilcox.pValue.toExponential(3)),
+      wilcoxonPadj: wilcox.pValue,
+      wilcoxonRegulation: 'NS' as 'Up' | 'Down' | 'NS',
+      robustness: 'Robust',
       sourceDatasetId,
       resultNodeId,
       taskNodeId,
     };
   });
 
-  // Benjamini-Hochberg FDR adjustment
-  const indexed = rawRows.map((row, index) => ({ index, p: row.padj }));
-  indexed.sort((a, b) => a.p - b.p);
-  const m = indexed.length;
-  const adjusted = new Array<number>(m);
-  let runningMin = 1;
-  for (let i = m - 1; i >= 0; i -= 1) {
-    const rank = i + 1;
-    const bh = (indexed[i].p * m) / rank;
-    runningMin = Math.min(runningMin, bh);
-    adjusted[indexed[i].index] = Math.max(1e-12, Math.min(1, runningMin));
-  }
+  const welchAdj = adjustBh(rawRows.map((r) => r.padj));
+  const wilcoxAdj = adjustBh(rawRows.map((r) => r.wilcoxonPadj ?? 1));
 
   for (let i = 0; i < rawRows.length; i += 1) {
-    const padj = Number(adjusted[i].toExponential(3));
+    const padj = Number(welchAdj[i].toExponential(3));
+    const wPadj = Number(wilcoxAdj[i].toExponential(3));
     rawRows[i].padj = padj;
-    if (padj <= padjThreshold && rawRows[i].log2FoldChange >= lfcThreshold) {
-      rawRows[i].regulation = 'Up';
-    } else if (padj <= padjThreshold && rawRows[i].log2FoldChange <= -lfcThreshold) {
-      rawRows[i].regulation = 'Down';
-    } else {
-      rawRows[i].regulation = 'NS';
-    }
+    rawRows[i].wilcoxonPadj = wPadj;
+
+    const lfc = rawRows[i].log2FoldChange;
+    rawRows[i].regulation =
+      padj <= padjThreshold && lfc >= lfcThreshold
+        ? 'Up'
+        : padj <= padjThreshold && lfc <= -lfcThreshold
+          ? 'Down'
+          : 'NS';
+
+    // Note: With n=3v3 exact Wilcoxon minimum two-sided p is 0.10 before BH;
+    // compare against nominal alpha=0.10 or padjThreshold to flag method sensitivity transparently
+    const wilcoxAlpha = activeCtrlIdx.length <= 3 && activeTrtIdx.length <= 3 ? 0.11 : padjThreshold;
+    const rawWp = rawRows[i].wilcoxonPValue ?? 1;
+    rawRows[i].wilcoxonRegulation =
+      rawWp <= wilcoxAlpha && lfc >= lfcThreshold
+        ? 'Up'
+        : rawWp <= wilcoxAlpha && lfc <= -lfcThreshold
+          ? 'Down'
+          : 'NS';
+
+    // Classify multiverse robustness
+    const nearBoundary =
+      Math.abs(Math.abs(lfc) - lfcThreshold) < 0.35 || (padj > padjThreshold * 0.4 && padj <= padjThreshold * 2.5);
+    rawRows[i].robustness =
+      rawRows[i].regulation === rawRows[i].wilcoxonRegulation && !nearBoundary
+        ? 'Robust'
+        : 'Method-Sensitive';
   }
 
   return rawRows.sort((a, b) => Math.abs(b.log2FoldChange) - Math.abs(a.log2FoldChange));
+}
+
+export function generateNextflowConfig(project: ResearchProject): string {
+  const pipe = project.pipelines[0];
+  const minPhred = pipe?.steps[0]?.parameters?.min_phred ?? 30;
+  const kmerSize = pipe?.steps[1]?.parameters?.kmer_size ?? 11;
+  const lfc = pipe?.steps[2]?.parameters?.lfc_threshold ?? 1.0;
+  const padj = pipe?.steps[2]?.parameters?.padj_threshold ?? 0.05;
+  const fastqName = project.datasets.find((d) => d.format === 'fastq')?.name ?? 'reads_R1.fastq.gz';
+
+  return `// Parameterized nf-core/rnaseq configuration generated by Bio-Research OS
+// Project: ${project.id} (${project.shortCode})
+// Note: Execute on a Linux/Docker/Singularity compute node with nextflow >= 23.10
+
+params {
+  // Input & reference
+  input            = 'samplesheet.csv'
+  outdir           = './results/${project.shortCode.toLowerCase()}'
+  fasta            = 's3://ngi-igenomes/igenomes/Homo_sapiens/NCBI/GRCh38/Sequence/WholeGenomeFasta/genome.fa'
+  gtf              = 's3://ngi-igenomes/igenomes/Homo_sapiens/NCBI/GRCh38/Annotation/Genes/genes.gtf'
+
+  // QC & Aligner settings (synchronized with Bio-Research OS pipeline YAML)
+  aligner          = 'star_salmon'
+  pseudo_aligner   = 'salmon'
+  min_trimmed_reads = 1000
+  extra_fastp_args = '--qualified_quality_phred ${minPhred}'
+  salmon_kmer_size = ${kmerSize}
+  // Primary fixture read reference: ${fastqName}
+
+  // Downstream DEG handoff (services/bio-engine PyDESeq2)
+  deg_lfc_cutoff   = ${lfc}
+  deg_padj_cutoff  = ${padj}
+}
+
+profiles {
+  docker {
+    docker.enabled = true
+    docker.runOptions = '-u $(id -u):$(id -g)'
+  }
+  singularity {
+    singularity.enabled = true
+    singularity.autoMounts = true
+  }
+}
+
+process {
+  cpus   = { 4 * task.attempt }
+  memory = { 16.GB * task.attempt }
+  time   = { 4.h * task.attempt }
+}
+`;
 }
 
 export function serializePipelineYaml(name: string, steps: PipelineStepDef[]): string {

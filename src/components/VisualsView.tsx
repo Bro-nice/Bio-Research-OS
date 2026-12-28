@@ -1,13 +1,26 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, Crosshair, Layers } from 'lucide-react';
-import type { DifferentialExpressionRow, ResearchProject } from '../lib/types';
+import { ArrowRight, Crosshair, Layers, SlidersHorizontal } from 'lucide-react';
+import { selectProjectStats } from '../lib/selectors';
+import type { DifferentialExpressionRow, ResearchProject, StatisticalMethod } from '../lib/types';
 
 interface VisualsViewProps {
   project: ResearchProject;
   onInspectNode: (nodeId: string) => void;
+  onMultiverseUpdate: (payload: {
+    statMethod: StatisticalMethod;
+    excludedReplicates: string[];
+  }) => Promise<void>;
+  busy: boolean;
 }
 
-export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
+const REPLICATE_IDS = ['ctrl_1', 'ctrl_2', 'ctrl_3', 'trt_1', 'trt_2', 'trt_3'];
+
+export function VisualsView({
+  project,
+  onInspectNode,
+  onMultiverseUpdate,
+  busy,
+}: VisualsViewProps) {
   const [selectedGene, setSelectedGene] = useState<DifferentialExpressionRow | null>(
     project.degResults[0] ?? null
   );
@@ -20,8 +33,22 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
     padj: number;
   } | null>(null);
 
+  const stats = selectProjectStats(project);
+  const activeMethod: StatisticalMethod = stats.activeMethod;
+  const excluded = useMemo(() => new Set(project.excludedReplicates ?? []), [project.excludedReplicates]);
   const deg = project.degResults;
   const qc = project.pipelineRuns.find((r) => r.qcMetrics)?.qcMetrics;
+
+  const getPVal = (row: DifferentialExpressionRow) =>
+    activeMethod === 'wilcoxon_ranksum' ? (row.wilcoxonPValue ?? row.padj) : row.padj;
+
+  const getReg = (row: DifferentialExpressionRow) =>
+    activeMethod === 'wilcoxon_ranksum' && row.wilcoxonRegulation
+      ? row.wilcoxonRegulation
+      : row.regulation;
+
+  const activeSelected =
+    selectedGene ? deg.find((r) => r.gene === selectedGene.gene) ?? deg[0] ?? null : deg[0] ?? null;
 
   const volcano = useMemo(() => {
     const w = 680;
@@ -37,14 +64,21 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
       2.5,
       Math.ceil(Math.max(...deg.map((d) => Math.abs(d.log2FoldChange)), 2) * 1.15)
     );
-    const negLogP = (p: number) => Math.min(12, -Math.log10(Math.max(1e-12, p)));
-    const maxY = Math.max(4, Math.ceil(Math.max(...deg.map((d) => negLogP(d.padj)), 3) * 1.12));
+    const negLogP = (p: number) => Math.min(30, -Math.log10(Math.max(1e-30, p)));
+    const rawMaxY = Math.max(
+      ...deg.map((d) => negLogP(activeMethod === 'wilcoxon_ranksum' ? (d.wilcoxonPValue ?? d.padj) : d.padj)),
+      3
+    );
+    const maxY = Math.max(4, Math.ceil(rawMaxY * 1.12));
+    const tickStep = maxY > 14 ? 4 : maxY > 8 ? 2 : 1;
+    const yTicks: number[] = [];
+    for (let t = 0; t <= maxY; t += tickStep) yTicks.push(t);
 
     const sx = (lfc: number) => padL + ((lfc + maxAbsX) / (2 * maxAbsX)) * plotW;
     const sy = (val: number) => padT + plotH - (val / maxY) * plotH;
 
-    return { w, h, padL, padR, padT, padB, plotW, plotH, maxAbsX, maxY, sx, sy, negLogP };
-  }, [deg]);
+    return { w, h, padL, padR, padT, padB, plotW, plotH, maxAbsX, maxY, yTicks, sx, sy, negLogP };
+  }, [deg, activeMethod]);
 
   const topBarGenes = useMemo(
     () => [...deg].sort((a, b) => Math.abs(b.log2FoldChange) - Math.abs(a.log2FoldChange)).slice(0, 8),
@@ -56,32 +90,131 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
     [topBarGenes]
   );
 
-  const fdrThresholdY = volcano.sy(-Math.log10(0.05));
+  const alphaLine = activeMethod === 'wilcoxon_ranksum' ? 0.1 : 0.05;
+  const fdrThresholdY = volcano.sy(-Math.log10(alphaLine));
+
+  const toggleReplicate = async (repId: string) => {
+    const next = new Set(excluded);
+    if (next.has(repId)) {
+      next.delete(repId);
+    } else {
+      const groupPrefix = repId.startsWith('ctrl_') ? 'ctrl_' : 'trt_';
+      const remainingInGroup = REPLICATE_IDS.filter(
+        (id) => id.startsWith(groupPrefix) && !next.has(id) && id !== repId
+      );
+      if (remainingInGroup.length < 2) return; // Require >= 2 replicates per group
+      next.add(repId);
+    }
+    await onMultiverseUpdate({
+      statMethod: activeMethod,
+      excludedReplicates: Array.from(next),
+    });
+  };
 
   return (
     <div className="space-y-6">
-      <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900">Provenance-Linked Visualizations</h1>
-          <p className="text-sm text-slate-600 mt-0.5">
-            Click any gene point or bar to reveal its underlying count matrix dataset, statistical parameters, and generating task node.
-          </p>
+      <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div>
+            <h1 className="text-xl font-semibold text-slate-900">
+              Provenance-Linked Visualizations &amp; Multiverse Sensitivity
+            </h1>
+            <p className="text-sm text-slate-600 mt-0.5">
+              Compare parametric Welch t-test on <code className="font-mono text-xs">log2(CPM+1)</code> vs. exact nonparametric Wilcoxon rank-sum and test replicate exclusion live.
+            </p>
+          </div>
+          <label className="flex items-center gap-3 text-xs text-slate-600">
+            <span>|log2FC| guide:</span>
+            <input
+              type="range"
+              min="0.5"
+              max="2.5"
+              step="0.1"
+              value={lfcLine}
+              onChange={(e) => setLfcLine(Number(e.target.value))}
+              className="w-28 accent-[#1D4ED8]"
+            />
+            <span className="font-mono tabular-nums font-semibold text-slate-900 w-8">
+              ±{lfcLine.toFixed(1)}
+            </span>
+          </label>
         </div>
-        <label className="flex items-center gap-3 text-xs text-slate-600">
-          <span>Fold-change guide (|log2FC|):</span>
-          <input
-            type="range"
-            min="0.5"
-            max="2.5"
-            step="0.1"
-            value={lfcLine}
-            onChange={(e) => setLfcLine(Number(e.target.value))}
-            className="w-28 accent-[#1D4ED8]"
-          />
-          <span className="font-mono tabular-nums font-semibold text-slate-900 w-8">
-            ±{lfcLine.toFixed(1)}
-          </span>
-        </label>
+
+        {/* Multiverse Controls */}
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 mr-1">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
+              Statistical Lens:
+            </span>
+            <div className="inline-flex p-0.5 bg-slate-100 rounded-md">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  onMultiverseUpdate({
+                    statMethod: 'welch_log2cpm',
+                    excludedReplicates: Array.from(excluded),
+                  })
+                }
+                className={`px-3 py-1.5 font-medium rounded cursor-pointer ${
+                  activeMethod === 'welch_log2cpm'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Welch log2-CPM (BH FDR)
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  onMultiverseUpdate({
+                    statMethod: 'wilcoxon_ranksum',
+                    excludedReplicates: Array.from(excluded),
+                  })
+                }
+                className={`px-3 py-1.5 font-medium rounded cursor-pointer ${
+                  activeMethod === 'wilcoxon_ranksum'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Wilcoxon Rank-Sum (Exact)
+              </button>
+            </div>
+            <span className="font-mono text-slate-500 ml-1">
+              {stats.robustCount} Robust · {stats.sensitiveCount} Method-Sensitive
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-slate-700">Replicates:</span>
+            {REPLICATE_IDS.map((rep) => {
+              const isExcluded = excluded.has(rep);
+              return (
+                <button
+                  key={rep}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => toggleReplicate(rep)}
+                  title={isExcluded ? `Restore ${rep}` : `Exclude ${rep} as outlier`}
+                  className={`px-2 py-1 font-mono text-[11px] rounded border cursor-pointer transition-colors ${
+                    isExcluded
+                      ? 'bg-rose-50 border-rose-200 text-rose-700 line-through'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {rep}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <p className="text-[11px] font-mono text-slate-500">
+          Note: Full negative-binomial GLM differential expression (<code className="text-slate-700">DESeq2</code> / <code className="text-slate-700">edgeR</code>) requires server/container execution via <code className="text-slate-700">services/bio-engine/</code> (FastAPI + PyDESeq2).
+        </p>
       </div>
 
       {deg.length === 0 ? (
@@ -99,10 +232,10 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
             <div className="flex items-center justify-between gap-4 mb-3">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900">
-                  Figure 1 · Differential Expression Volcano Plot
+                  Figure 1 · Differential Expression Volcano Plot ({activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon Rank-Sum' : 'Welch log2-CPM'})
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Source: <span className="font-mono">{deg[0]?.sourceDatasetId}</span> →{' '}
+                  {stats.testedGenes} genes · Source: <span className="font-mono">{deg[0]?.sourceDatasetId}</span> →{' '}
                   <span className="font-mono">{deg[0]?.resultNodeId}</span>
                 </p>
               </div>
@@ -126,7 +259,6 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                 aria-label="Interactive volcano plot of differential gene expression"
                 className="w-full h-auto max-h-[360px] cursor-crosshair select-none"
               >
-                {/* Plot Frame & Grid */}
                 <rect
                   x={volcano.padL}
                   y={volcano.padT}
@@ -137,31 +269,27 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                   strokeWidth={1}
                 />
 
-                {/* Y-axis ticks */}
-                {[0, 2, 4, 6, 8, 10, 12]
-                  .filter((t) => t <= volcano.maxY)
-                  .map((t) => (
-                    <g key={t}>
-                      <line
-                        x1={volcano.padL}
-                        x2={volcano.padL + volcano.plotW}
-                        y1={volcano.sy(t)}
-                        y2={volcano.sy(t)}
-                        stroke="#E2E8F0"
-                        strokeDasharray="2 3"
-                      />
-                      <text
-                        x={volcano.padL - 8}
-                        y={volcano.sy(t) + 4}
-                        textAnchor="end"
-                        className="fill-slate-500 font-mono text-[10px]"
-                      >
-                        {t}
-                      </text>
-                    </g>
-                  ))}
+                {volcano.yTicks.map((t) => (
+                  <g key={t}>
+                    <line
+                      x1={volcano.padL}
+                      x2={volcano.padL + volcano.plotW}
+                      y1={volcano.sy(t)}
+                      y2={volcano.sy(t)}
+                      stroke="#E2E8F0"
+                      strokeDasharray="2 3"
+                    />
+                    <text
+                      x={volcano.padL - 8}
+                      y={volcano.sy(t) + 4}
+                      textAnchor="end"
+                      className="fill-slate-500 font-mono text-[10px]"
+                    >
+                      {t}
+                    </text>
+                  </g>
+                ))}
 
-                {/* X-axis ticks */}
                 {[-3, -2, -1, 0, 1, 2, 3]
                   .filter((t) => Math.abs(t) <= volcano.maxAbsX)
                   .map((t) => (
@@ -185,7 +313,6 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                     </g>
                   ))}
 
-                {/* Threshold Guides */}
                 <line
                   x1={volcano.sx(-lfcLine)}
                   x2={volcano.sx(-lfcLine)}
@@ -217,15 +344,14 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                   opacity={0.7}
                 />
                 <text
-                  x={volcano.padL + volcano.plotW - 4}
-                  y={fdrThresholdY - 4}
+                  x={volcano.padL + volcano.plotW - 6}
+                  y={activeMethod === 'wilcoxon_ranksum' ? fdrThresholdY + 14 : fdrThresholdY - 5}
                   textAnchor="end"
                   className="fill-slate-500 font-mono text-[9px]"
                 >
-                  padj = 0.05
+                  {activeMethod === 'wilcoxon_ranksum' ? 'p = 0.10 (n=3v3 exact floor)' : 'padj = 0.05'}
                 </text>
 
-                {/* Axis Labels */}
                 <text
                   x={volcano.padL + volcano.plotW / 2}
                   y={volcano.h - 10}
@@ -241,36 +367,37 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                   transform={`rotate(-90 16 ${volcano.padT + volcano.plotH / 2})`}
                   className="fill-slate-700 text-[11px] font-medium"
                 >
-                  -log10 (adjusted p-value)
+                  {activeMethod === 'wilcoxon_ranksum' ? '-log10 (exact Wilcoxon p)' : '-log10 (BH adjusted p)'}
                 </text>
 
-                {/* Gene Points */}
                 {(() => {
                   const sorted = [...deg].sort((a, b) => a.log2FoldChange - b.log2FoldChange);
                   const placed: Array<{ x: number; y: number }> = [];
 
                   return sorted.map((row) => {
+                    const pVal = getPVal(row);
                     const cx = volcano.sx(row.log2FoldChange);
-                    const cy = volcano.sy(volcano.negLogP(row.padj));
-                    const isSelected = selectedGene?.gene === row.gene;
+                    const cy = volcano.sy(volcano.negLogP(pVal));
+                    const isSelected = activeSelected?.gene === row.gene;
+                    const reg = getReg(row);
                     const fill =
-                      row.padj <= 0.05 && row.log2FoldChange >= lfcLine
+                      reg === 'Up' && row.log2FoldChange >= lfcLine
                         ? '#1D4ED8'
-                        : row.padj <= 0.05 && row.log2FoldChange <= -lfcLine
+                        : reg === 'Down' && row.log2FoldChange <= -lfcLine
                           ? '#0F766E'
                           : '#94A3B8';
-                    const showLabel = Math.abs(row.log2FoldChange) >= lfcLine || isSelected;
-                    let labelY = cy - 10;
+                    const showLabel = Math.abs(row.log2FoldChange) >= Math.max(lfcLine, 1.4) || isSelected;
+                    let labelY = cy - 9;
                     if (showLabel) {
-                      for (let step = 0; step < 5; step += 1) {
-                        const collides = placed.some(
-                          (p) => Math.abs(p.x - cx) < 42 && Math.abs(p.y - labelY) < 12
-                        );
-                        if (!collides) break;
-                        labelY = step % 2 === 0 ? cy + 16 + step * 5 : cy - 12 - step * 6;
+                      const collides = placed.some(
+                        (p) => Math.abs(p.x - cx) < 38 && Math.abs(p.y - labelY) < 11
+                      );
+                      if (collides && !isSelected) {
+                        labelY = -999;
+                      } else {
+                        labelY = Math.max(volcano.padT + 10, Math.min(volcano.padT + volcano.plotH - 6, labelY));
+                        placed.push({ x: cx, y: labelY });
                       }
-                      labelY = Math.max(volcano.padT + 10, Math.min(volcano.padT + volcano.plotH - 6, labelY));
-                      placed.push({ x: cx, y: labelY });
                     }
 
                     return (
@@ -284,7 +411,7 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                             x: cx,
                             y: cy,
                             lfc: row.log2FoldChange,
-                            padj: row.padj,
+                            padj: pVal,
                           })
                         }
                         onMouseLeave={() => setHoverInfo(null)}
@@ -301,12 +428,13 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                         <circle
                           cx={cx}
                           cy={cy}
-                          r={isSelected ? 7.5 : 5}
+                          r={isSelected ? 7.5 : reg === 'NS' ? 3.5 : 5.2}
                           fill={fill}
+                          fillOpacity={reg === 'NS' && !isSelected ? 0.55 : 0.92}
                           stroke={isSelected ? '#0F172A' : '#FFFFFF'}
-                          strokeWidth={isSelected ? 2 : 1.2}
+                          strokeWidth={isSelected ? 2 : 0.8}
                         />
-                        {showLabel && (
+                        {showLabel && labelY > -100 && (
                           <text
                             x={cx}
                             y={labelY}
@@ -324,8 +452,7 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
 
               {hoverInfo && (
                 <div className="pointer-events-none absolute top-2 right-3 bg-[#0F172A] text-white px-2.5 py-1.5 rounded text-[11px] font-mono tabular-nums shadow-sm">
-                  {hoverInfo.gene} · log2FC {hoverInfo.lfc.toFixed(2)} · padj{' '}
-                  {hoverInfo.padj.toExponential(1)}
+                  {hoverInfo.gene} · log2FC {hoverInfo.lfc.toFixed(2)} · p {hoverInfo.padj.toExponential(1)}
                 </div>
               )}
             </div>
@@ -333,57 +460,67 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
 
           {/* Click-to-Trace Point Provenance Inspector */}
           <div className="lg:col-span-4 bg-white border border-slate-200 rounded-lg p-5 flex flex-col justify-between gap-5">
-            {selectedGene ? (
+            {activeSelected ? (
               <div className="space-y-4">
                 <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-100">
                   <div>
                     <div className="text-xs text-slate-500 font-mono">
-                      {selectedGene.chromosome} · {selectedGene.pathway}
+                      {activeSelected.chromosome} · {activeSelected.pathway}
                     </div>
                     <h3 className="text-xl font-semibold font-mono text-slate-900 mt-0.5">
-                      {selectedGene.gene}
+                      {activeSelected.gene}
                     </h3>
                   </div>
-                  <span className="text-xs font-mono font-semibold text-slate-700">
-                    {selectedGene.regulation}
-                  </span>
+                  <div className="text-right">
+                    <div className="text-xs font-mono font-semibold text-slate-700">
+                      {getReg(activeSelected)}
+                    </div>
+                    <div
+                      className={`text-[10px] font-mono font-semibold ${
+                        activeSelected.robustness === 'Robust' ? 'text-[#0F766E]' : 'text-amber-700'
+                      }`}
+                    >
+                      {activeSelected.robustness ?? 'Robust'}
+                    </div>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3 text-xs">
                   <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
                     <div className="text-slate-500">log2 Fold Change</div>
                     <div className="font-mono text-base font-semibold tabular-nums text-slate-900 mt-0.5">
-                      {selectedGene.log2FoldChange > 0 ? '+' : ''}
-                      {selectedGene.log2FoldChange.toFixed(3)}
+                      {activeSelected.log2FoldChange > 0 ? '+' : ''}
+                      {activeSelected.log2FoldChange.toFixed(3)}
                     </div>
                   </div>
                   <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
-                    <div className="text-slate-500">Adjusted p-value</div>
+                    <div className="text-slate-500">
+                      {activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon p' : 'Welch padj'}
+                    </div>
                     <div className="font-mono text-base font-semibold tabular-nums text-slate-900 mt-0.5">
-                      {selectedGene.padj.toExponential(2)}
+                      {getPVal(activeSelected).toExponential(2)}
                     </div>
                   </div>
                   <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
                     <div className="text-slate-500">Control Mean CPM</div>
                     <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 mt-0.5">
-                      {selectedGene.controlMeanCpm.toFixed(1)}
+                      {activeSelected.controlMeanCpm.toFixed(1)}
                     </div>
                   </div>
                   <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
                     <div className="text-slate-500">Treated Mean CPM</div>
                     <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 mt-0.5">
-                      {selectedGene.treatedMeanCpm.toFixed(1)}
+                      {activeSelected.treatedMeanCpm.toFixed(1)}
                     </div>
                   </div>
                 </div>
 
-                <div className="space-y-1.5 text-xs pt-2 border-t border-slate-100">
-                  <div className="text-slate-500 font-medium">Raw Replicate Counts</div>
-                  <div className="font-mono tabular-nums text-slate-700">
-                    Control: [{selectedGene.controlCounts.join(', ')}]
-                  </div>
-                  <div className="font-mono tabular-nums text-slate-700">
-                    Treated: [{selectedGene.treatedCounts.join(', ')}]
+                <div className="space-y-1 text-xs pt-2 border-t border-slate-100 font-mono text-slate-600">
+                  <div>Welch padj: {activeSelected.padj.toExponential(2)} ({activeSelected.regulation})</div>
+                  <div>
+                    Wilcoxon U={activeSelected.wilcoxonU ?? '—'}, p=
+                    {(activeSelected.wilcoxonPValue ?? 1).toExponential(2)} (
+                    {activeSelected.wilcoxonRegulation ?? 'NS'})
                   </div>
                 </div>
 
@@ -392,30 +529,30 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                     <span className="text-slate-500">Source Dataset</span>
                     <button
                       type="button"
-                      onClick={() => onInspectNode(selectedGene.sourceDatasetId)}
+                      onClick={() => onInspectNode(activeSelected.sourceDatasetId)}
                       className="font-mono text-[#1D4ED8] hover:underline cursor-pointer"
                     >
-                      {selectedGene.sourceDatasetId}
+                      {activeSelected.sourceDatasetId}
                     </button>
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-slate-500">Generating Task</span>
                     <button
                       type="button"
-                      onClick={() => onInspectNode(selectedGene.taskNodeId)}
+                      onClick={() => onInspectNode(activeSelected.taskNodeId)}
                       className="font-mono text-[#1D4ED8] hover:underline cursor-pointer"
                     >
-                      {selectedGene.taskNodeId}
+                      {activeSelected.taskNodeId}
                     </button>
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-slate-500">Result Artifact</span>
                     <button
                       type="button"
-                      onClick={() => onInspectNode(selectedGene.resultNodeId)}
+                      onClick={() => onInspectNode(activeSelected.resultNodeId)}
                       className="font-mono text-[#1D4ED8] hover:underline cursor-pointer"
                     >
-                      {selectedGene.resultNodeId}
+                      {activeSelected.resultNodeId}
                     </button>
                   </div>
                 </div>
@@ -427,10 +564,10 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
               </div>
             )}
 
-            {selectedGene && (
+            {activeSelected && (
               <button
                 type="button"
-                onClick={() => onInspectNode(selectedGene.resultNodeId)}
+                onClick={() => onInspectNode(activeSelected.resultNodeId)}
                 className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
               >
                 Open Full Provenance Chain
@@ -443,7 +580,6 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
 
       {/* Secondary Scientific Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Per-Base Phred Quality Line Chart */}
         <div className="bg-white border border-slate-200 rounded-lg p-5">
           <div className="mb-3">
             <h2 className="text-sm font-semibold text-slate-900">
@@ -510,7 +646,6 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
           )}
         </div>
 
-        {/* Expression Comparison Bar Chart */}
         <div className="bg-white border border-slate-200 rounded-lg p-5">
           <div className="flex items-center justify-between mb-3">
             <div>
@@ -519,12 +654,15 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
               </h2>
               <p className="text-xs text-slate-500">Click any row to inspect gene evidence.</p>
             </div>
-            <div className="flex items-center gap-3 text-[11px] text-slate-600">
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
               <span className="inline-flex items-center gap-1">
                 <span className="w-2.5 h-2.5 bg-slate-300 rounded-xs" /> Control
               </span>
               <span className="inline-flex items-center gap-1">
-                <span className="w-2.5 h-2.5 bg-[#1D4ED8] rounded-xs" /> Treated
+                <span className="w-2.5 h-2.5 bg-[#1D4ED8] rounded-xs" /> Up (Treated)
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 bg-[#0F766E] rounded-xs" /> Down (Treated)
               </span>
             </div>
           </div>
@@ -536,11 +674,20 @@ export function VisualsView({ project, onInspectNode }: VisualsViewProps) {
                 type="button"
                 onClick={() => setSelectedGene(g)}
                 className={`w-full text-left p-1.5 rounded transition-colors cursor-pointer ${
-                  selectedGene?.gene === g.gene ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                  activeSelected?.gene === g.gene ? 'bg-blue-50/70' : 'hover:bg-slate-50'
                 }`}
               >
                 <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="font-mono font-semibold text-slate-900">{g.gene}</span>
+                  <span className="font-mono font-semibold text-slate-900">
+                    {g.gene}{' '}
+                    <span
+                      className={`text-[10px] font-normal ${
+                        g.robustness === 'Robust' ? 'text-[#0F766E]' : 'text-amber-700'
+                      }`}
+                    >
+                      ({g.robustness ?? 'Robust'})
+                    </span>
+                  </span>
                   <span className="font-mono tabular-nums text-slate-500">
                     {g.controlMeanCpm.toFixed(0)} → {g.treatedMeanCpm.toFixed(0)} CPM ({g.log2FoldChange > 0 ? '+' : ''}
                     {g.log2FoldChange.toFixed(2)})

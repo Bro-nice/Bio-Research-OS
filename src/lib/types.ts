@@ -10,14 +10,54 @@ export type GraphEdgeType = 'USED' | 'GENERATED' | 'CITED_BY' | 'DERIVED_FROM' |
 
 export type ActorType = 'user' | 'agent-suggested' | 'pipeline-runner';
 
+export type EpistemicStatus = 'VALID' | 'STALE' | 'INVALIDATED';
+
+export type StatisticalMethod = 'welch_log2cpm' | 'wilcoxon_ranksum';
+
+export type RobustnessLabel = 'Robust' | 'Method-Sensitive';
+
+export interface ClaimAssertion {
+  target: string; // e.g., "DUSP6", "EGFR", "QC"
+  metric: 'log2FC' | 'padj' | 'controlMeanCpm' | 'treatedMeanCpm' | 'meanPhred';
+  op: '<' | '<=' | '>' | '>=';
+  value: number;
+  maxPadj?: number;
+  direction?: 'Up' | 'Down';
+}
+
+export interface EpistemicEvaluation {
+  status: EpistemicStatus;
+  reason: string;
+  evaluatedAt: string;
+  previousValue?: number | string;
+  currentValue?: number | string;
+  delta?: number;
+  triggerNodeId?: string;
+}
+
+export interface NegativeResultEntry {
+  id: string;
+  projectId: string;
+  kind: 'failed_qc' | 'null_hypothesis' | 'rejected_branch';
+  title: string;
+  rationale: string;
+  parameters: Record<string, string | number | boolean>;
+  evidenceIds: string[];
+  archivedAt: string;
+  archivedBy: string;
+}
+
 export interface ProvenanceMeta {
   sourceFile?: string;
   parameters?: Record<string, string | number | boolean>;
   toolName?: string;
   toolVersion?: string;
   dockerImage?: string;
+  containerDigest?: string;
   codeSnippet?: string;
   checksumSha256?: string;
+  stdoutSha256?: string;
+  exitCode?: number;
   actor: ActorType;
   actorName: string;
   recordedAt: string;
@@ -36,6 +76,8 @@ export interface GraphNode {
   doi?: string;
   pmid?: string;
   metrics?: Record<string, string | number>;
+  assertion?: ClaimAssertion;
+  epistemic?: EpistemicEvaluation;
   provenance: ProvenanceMeta;
 }
 
@@ -72,6 +114,7 @@ export interface AlignmentMetrics {
     readId: string;
     gene: string;
     position: number;
+    strand: '+' | '-';
     mapq: number;
     cigar: string;
     kmerHits: number;
@@ -92,6 +135,12 @@ export interface DifferentialExpressionRow {
   pValue: number;
   padj: number;
   regulation: 'Up' | 'Down' | 'NS';
+  // Method-robustness multiverse fields
+  wilcoxonU?: number;
+  wilcoxonPValue?: number;
+  wilcoxonPadj?: number;
+  wilcoxonRegulation?: 'Up' | 'Down' | 'NS';
+  robustness?: RobustnessLabel;
   sourceDatasetId: string;
   resultNodeId: string;
   taskNodeId: string;
@@ -144,11 +193,13 @@ export interface PipelineRun {
   startedAt: string;
   completedAt?: string;
   inputDatasetId: string;
-  steps: PipelineStepRun[];
+  statMethod?: StatisticalMethod;
+  excludedReplicates?: string[];
   qcMetrics?: FastqQcMetrics;
   alignmentMetrics?: AlignmentMetrics;
   degRows?: DifferentialExpressionRow[];
   generatedNodeIds: string[];
+  steps: PipelineStepRun[];
 }
 
 export interface NotebookOutputTable {
@@ -160,12 +211,17 @@ export interface NotebookCell {
   id: string;
   title: string;
   language: 'python';
+  runtime?: 'pyodide-wasm';
   code: string;
+  codeHash?: string;
+  randomSeed?: number;
   status: 'idle' | 'ran' | 'error';
   lastRunAt?: string;
   lastRunBy?: string;
   stdout: string;
+  stderr?: string;
   table?: NotebookOutputTable;
+  figureDataUrl?: string;
   chartKind?: 'volcano' | 'expression' | 'qc' | 'none';
   generatedNodeId?: string;
 }
@@ -173,7 +229,7 @@ export interface NotebookCell {
 export interface DatasetFile {
   id: string;
   name: string;
-  format: 'fastq' | 'csv' | 'tsv' | 'fasta' | 'json';
+  format: 'fastq' | 'csv' | 'tsv' | 'fasta' | 'json' | 'bam';
   sizeBytes: number;
   uploadedAt: string;
   uploadedBy: string;
@@ -181,6 +237,7 @@ export interface DatasetFile {
   contentPreview: string;
   rawContent: string;
   description: string;
+  isSyntheticFixture?: boolean;
 }
 
 export interface Collaborator {
@@ -233,7 +290,7 @@ export interface ChatMessage {
   timestamp: string;
   authorName: string;
   citations?: CitationItem[];
-  confidence?: 'High' | 'Medium' | 'Low' | 'Speculation';
+  confidence?: 'Demo-Fixture' | 'Medium' | 'Low' | 'Speculation';
   verification?: ClaimVerificationResult;
   piiRedactions?: PiiRedaction[];
   scrubbedPrompt?: string;
@@ -247,6 +304,9 @@ export interface ResearchProject {
   researchQuestion: string;
   organism: string;
   assay: string;
+  isDemoFixture?: boolean;
+  statMethod?: StatisticalMethod;
+  excludedReplicates?: string[];
   goals: string[];
   tags: string[];
   createdAt: string;
@@ -261,6 +321,7 @@ export interface ResearchProject {
   edges: GraphEdge[];
   notebookCells: NotebookCell[];
   degResults: DifferentialExpressionRow[];
+  discardedBranches: NegativeResultEntry[];
   activityLog: ActivityEvent[];
   chatHistory: ChatMessage[];
 }

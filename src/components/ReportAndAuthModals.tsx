@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { CheckCircle2, Copy, Download, Printer, X } from 'lucide-react';
+import { CheckCircle2, Copy, Download, Package, Printer, X } from 'lucide-react';
 import { buildProjectReportMarkdown } from '../lib/reportGenerator';
+import { buildRoCrateZip } from '../lib/roCrateExport';
 import type { AuthUser, ResearchProject } from '../lib/types';
 
 export function ReportModal({
@@ -12,6 +13,8 @@ export function ReportModal({
   onClose: () => void;
   project: ResearchProject;
 }) {
+  const [exportingCrate, setExportingCrate] = useState(false);
+
   if (!open) return null;
   const { markdown, verification } = buildProjectReportMarkdown(project);
 
@@ -25,6 +28,23 @@ export function ReportModal({
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadRoCrate = async () => {
+    setExportingCrate(true);
+    try {
+      const zipBlob = await buildRoCrateZip(project);
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${project.shortCode.toLowerCase()}_rocrate_1_1.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExportingCrate(false);
+    }
   };
 
   return (
@@ -42,7 +62,7 @@ export function ReportModal({
         <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Evidence-Linked Scientific Report
+              Evidence-Linked Scientific Report &amp; RO-Crate 1.1
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 inline-flex items-center gap-1.5">
               <CheckCircle2 className="w-3.5 h-3.5 text-[#0F766E]" />
@@ -66,7 +86,7 @@ export function ReportModal({
           </pre>
         </div>
 
-        <div className="px-6 py-3.5 border-t border-slate-200 bg-white flex items-center justify-end gap-3">
+        <div className="px-6 py-3.5 border-t border-slate-200 bg-white flex flex-wrap items-center justify-end gap-3">
           <button
             type="button"
             onClick={() => window.print()}
@@ -74,6 +94,15 @@ export function ReportModal({
           >
             <Printer className="w-3.5 h-3.5" />
             Print
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadRoCrate}
+            disabled={exportingCrate}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded-md cursor-pointer"
+          >
+            <Package className="w-3.5 h-3.5" />
+            {exportingCrate ? 'Bundling RO-Crate…' : 'Download RO-Crate 1.1 (.zip)'}
           </button>
           <button
             type="button"

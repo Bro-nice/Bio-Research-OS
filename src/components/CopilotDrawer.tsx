@@ -6,6 +6,8 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { pluralize } from '../lib/format';
+import { selectProjectStats } from '../lib/selectors';
 import type { ChatMessage, ResearchProject } from '../lib/types';
 
 interface CopilotDrawerProps {
@@ -38,6 +40,9 @@ export function CopilotDrawer({
   const [errorMsg, setErrorMsg] = useState('');
 
   if (!open) return null;
+
+  const stats = selectProjectStats(project);
+  const resultNodes = project.nodes.filter((n) => n.type === 'result');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -117,9 +122,69 @@ export function CopilotDrawer({
 
       {/* Messages */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {/* Live Canonical Context Card (always derived from active project state) */}
+        <div className="rounded-lg p-3.5 text-xs bg-slate-50 border border-slate-200 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-slate-800">Live Workspace Context</span>
+            <button
+              type="button"
+              onClick={() => onInspectNode(project.id)}
+              className="font-mono text-[11px] text-[#1D4ED8] hover:underline cursor-pointer"
+            >
+              [{project.id}]
+            </button>
+          </div>
+          <p className="text-slate-600 leading-relaxed">
+            Grounded in{' '}
+            <strong className="font-medium text-slate-900">
+              {pluralize(stats.datasetCount, 'immutable dataset')}
+            </strong>
+            ,{' '}
+            <strong className="font-medium text-slate-900">
+              {pluralize(stats.resultCount, 'result node')}
+            </strong>
+            ,{' '}
+            <strong className="font-medium text-slate-900">
+              {pluralize(stats.claimCount, 'claim')}
+            </strong>{' '}
+            ({stats.validClaims} valid · {stats.staleClaims} stale · {stats.invalidatedClaims} invalid), and{' '}
+            <strong className="font-medium text-slate-900">
+              {pluralize(stats.publicationCount, 'publication')}
+            </strong>
+            {stats.testedGenes > 0
+              ? ` (${stats.sigTotalCount}/${stats.testedGenes} significant DEGs under ${stats.activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon' : 'Welch'}).`
+              : '.'}
+          </p>
+          {project.isDemoFixture && (
+            <p className="text-[11px] font-mono text-amber-800">
+              Confidence capped at Demo-Fixture (synthetic dataset).
+            </p>
+          )}
+          {resultNodes.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {resultNodes.slice(0, 6).map((rn) => (
+                <button
+                  key={rn.id}
+                  type="button"
+                  onClick={() => onInspectNode(rn.id)}
+                  title={rn.label}
+                  className="font-mono text-[11px] text-[#1D4ED8] bg-white border border-slate-200 px-1.5 py-0.5 rounded hover:bg-blue-50 cursor-pointer"
+                >
+                  {rn.id}
+                </button>
+              ))}
+              {resultNodes.length > 6 && (
+                <span className="text-[11px] font-mono text-slate-500 self-center">
+                  +{resultNodes.length - 6} more
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
         {project.chatHistory.length === 0 && (
-          <div className="text-xs text-slate-500 py-4 text-center">
-            Ask a project-specific question to verify grounded answers with live citations.
+          <div className="text-xs text-slate-500 py-3 text-center">
+            Ask a project-specific question to get cited answers verified against the live graph above.
           </div>
         )}
 
@@ -173,15 +238,16 @@ export function CopilotDrawer({
             )}
 
             {msg.citations && msg.citations.length > 0 && (
-              <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-600">
+              <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap gap-x-2.5 gap-y-1.5 text-[11px] text-slate-600">
                 {msg.citations.map((c) => (
                   <button
                     key={c.id}
                     type="button"
                     onClick={() => onInspectNode(c.id)}
-                    className="font-mono text-[#1D4ED8] hover:underline cursor-pointer"
+                    title={`${c.id} · ${c.label}`}
+                    className="font-mono text-[#1D4ED8] hover:underline text-left max-w-full break-words cursor-pointer"
                   >
-                    {c.id} · {c.label.slice(0, 22)}
+                    {c.id} · {c.label}
                   </button>
                 ))}
               </div>

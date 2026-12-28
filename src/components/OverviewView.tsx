@@ -1,5 +1,8 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
+  Check,
+  Copy,
   FileText,
   FlaskConical,
   GitBranch,
@@ -9,6 +12,8 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
+import { formatBytes, formatShortTime, pluralize } from '../lib/format';
+import { selectProjectStats } from '../lib/selectors';
 import type { DatasetFile, GraphNode, ResearchProject } from '../lib/types';
 
 interface OverviewViewProps {
@@ -29,30 +34,24 @@ export function OverviewView({
   onOpenCopilot,
 }: OverviewViewProps) {
   const [bannerError, setBannerError] = useState(false);
+  const [copiedHashId, setCopiedHashId] = useState<string | null>(null);
 
+  const handleCopyHash = async (datasetId: string, hash: string) => {
+    try {
+      await navigator.clipboard.writeText(hash);
+      setCopiedHashId(datasetId);
+      window.setTimeout(() => {
+        setCopiedHashId((prev) => (prev === datasetId ? null : prev));
+      }, 1800);
+    } catch {
+      // Clipboard API unavailable in restricted contexts
+    }
+  };
+
+  const stats = selectProjectStats(project);
   const latestRun = project.pipelineRuns[0];
   const qc = latestRun?.qcMetrics;
   const align = latestRun?.alignmentMetrics;
-  const sigUp = project.degResults.filter((r) => r.regulation === 'Up').length;
-  const sigDown = project.degResults.filter((r) => r.regulation === 'Down').length;
-  const claimsCount = project.nodes.filter((n) => n.type === 'claim').length;
-  const pubCount = project.nodes.filter((n) => n.type === 'publication').length;
-
-  const formatBytes = (bytes: number) =>
-    bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
-
-  const formatShortTime = (iso: string) => {
-    try {
-      return new Date(iso).toLocaleString(undefined, {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-    } catch {
-      return iso;
-    }
-  };
 
   return (
     <div className="space-y-8">
@@ -67,6 +66,13 @@ export function OverviewView({
               <span aria-hidden="true">·</span>
               <span>{project.assay}</span>
             </div>
+
+            {project.isDemoFixture && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                SYNTHETIC DEMO FIXTURE — For workflow verification only, not clinical evidence
+              </div>
+            )}
 
             <h1 className="text-2xl lg:text-3xl font-semibold tracking-tight text-slate-900 text-balance leading-tight">
               {project.title}
@@ -97,7 +103,11 @@ export function OverviewView({
             </button>
             <button
               type="button"
-              onClick={() => onOpenCopilot('Summarize the current differential expression results with exact citations.')}
+              onClick={() =>
+                onOpenCopilot(
+                  'Summarize the current differential expression results and epistemic claim status with exact citations.'
+                )
+              }
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Ask Co-Pilot
@@ -108,7 +118,7 @@ export function OverviewView({
               className="inline-flex items-center gap-2 px-3 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <GitBranch className="w-4 h-4" />
-              Trace Lineage
+              Living Evidence Graph
             </button>
           </div>
         </div>
@@ -132,7 +142,7 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* 4-Column Quantitative Strip */}
+      {/* 4-Column Quantitative Strip (strictly derived from canonical selectProjectStats) */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-5">
           <p className="text-xs font-medium text-slate-500">Sequencing Quality</p>
@@ -141,16 +151,16 @@ export function OverviewView({
               {qc ? `Q${qc.meanPhredQuality.toFixed(1)}` : '—'}
             </span>
             <span className="text-xs font-mono text-slate-500">
-              {qc ? `${qc.verdict}` : 'pending'}
+              {qc ? qc.verdict : 'pending'}
             </span>
           </div>
           <p className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums">
-            {qc ? `${qc.totalReads} reads · GC ${qc.gcPercent}%` : 'Run pipeline for QC'}
+            {qc ? `${qc.totalReads} reads · goal >= Q${stats.minPhredGoal}` : 'Run pipeline for QC'}
           </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-5">
-          <p className="text-xs font-medium text-slate-500">Transcript Alignment</p>
+          <p className="text-xs font-medium text-slate-500">Pseudo-Alignment (quant.sf)</p>
           <div className="mt-2 flex items-baseline gap-1.5">
             <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900">
               {align ? `${align.mappingRatePercent.toFixed(1)}` : '—'}
@@ -163,30 +173,38 @@ export function OverviewView({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-5">
-          <p className="text-xs font-medium text-slate-500">Significant DEGs</p>
+          <p className="text-xs font-medium text-slate-500">
+            Significant DEGs ({stats.activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon' : 'Welch'})
+          </p>
           <div className="mt-2 flex items-baseline gap-1.5">
             <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900">
-              {sigUp + sigDown}
+              {stats.sigTotalCount}
             </span>
-            <span className="text-xs font-mono text-slate-500">
-              / {project.degResults.length} tested
-            </span>
+            <span className="text-xs font-mono text-slate-500">/ {stats.testedGenes} tested</span>
           </div>
           <p className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums">
-            {sigUp} up · {sigDown} down (FDR 0.05)
+            {stats.sigUpCount} up · {stats.sigDownCount} down · {stats.robustCount} robust
           </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-5">
-          <p className="text-xs font-medium text-slate-500">Provenance Graph</p>
+          <p className="text-xs font-medium text-slate-500">Epistemic Evidence Graph</p>
           <div className="mt-2 flex items-baseline gap-1.5">
             <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900">
-              {project.nodes.length}
+              {stats.nodeCount}
             </span>
             <span className="text-xs font-mono text-slate-500">nodes</span>
           </div>
           <p className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums">
-            {claimsCount} claims · {pubCount} papers · {project.edges.length} edges
+            <span className="text-[#0F766E]">{stats.validClaims} valid</span>
+            {' · '}
+            <span className={stats.staleClaims > 0 ? 'text-amber-700 font-semibold' : ''}>
+              {stats.staleClaims} stale
+            </span>
+            {' · '}
+            <span className={stats.invalidatedClaims > 0 ? 'text-rose-700 font-semibold' : ''}>
+              {stats.invalidatedClaims} invalid
+            </span>
           </p>
         </div>
       </section>
@@ -198,7 +216,7 @@ export function OverviewView({
             <div>
               <h2 className="text-base font-semibold text-slate-900">Registered Datasets</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Immutable raw files checksummed at ingest and linked into the knowledge graph.
+                Immutable raw files checksummed at ingest · {pluralize(stats.discardedCount, 'discarded branch')} archived.
               </p>
             </div>
             <button
@@ -252,6 +270,7 @@ export function OverviewView({
                         </div>
                         <div className="text-xs text-slate-500 truncate max-w-[260px]">
                           {ds.uploadedBy} · {formatShortTime(ds.uploadedAt)}
+                          {ds.isSyntheticFixture ? ' · synthetic fixture' : ''}
                         </div>
                       </td>
                       <td className="py-3 px-4 font-mono text-xs text-slate-600 uppercase whitespace-nowrap">
@@ -261,9 +280,22 @@ export function OverviewView({
                         {formatBytes(ds.sizeBytes)}
                       </td>
                       <td className="py-3 px-4 font-mono text-xs text-slate-500 whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1">
+                        <span className="inline-flex items-center gap-1.5">
                           <Lock className="w-3 h-3 text-slate-400" />
-                          {ds.checksumSha256.slice(0, 12)}
+                          <span title={ds.checksumSha256}>{ds.checksumSha256.slice(0, 12)}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyHash(ds.id, ds.checksumSha256)}
+                            aria-label={`Copy SHA-256 checksum for ${ds.id}`}
+                            title={copiedHashId === ds.id ? 'Copied full SHA-256' : 'Copy full SHA-256'}
+                            className="p-0.5 text-slate-400 hover:text-[#1D4ED8] rounded transition-colors cursor-pointer"
+                          >
+                            {copiedHashId === ds.id ? (
+                              <Check className="w-3 h-3 text-[#0F766E]" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                          </button>
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
@@ -357,14 +389,19 @@ export function OverviewView({
                   ev.targetNodeId &&
                   project.nodes.some((n: GraphNode) => n.id === ev.targetNodeId);
                 return (
-                  <div key={ev.id} className="text-xs border-b border-slate-100 last:border-b-0 pb-2.5 last:pb-0">
+                  <div
+                    key={ev.id}
+                    className="text-xs border-b border-slate-100 last:border-b-0 pb-2.5 last:pb-0"
+                  >
                     <div className="text-slate-800 leading-snug">{ev.action}</div>
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-slate-500">
                       <span>{ev.actorName}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono">{ev.actorType}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">{formatShortTime(ev.timestamp)}</span>
+                      <span className="font-mono tabular-nums">
+                        {formatShortTime(ev.timestamp)}
+                      </span>
                       {targetExists && ev.targetNodeId && (
                         <>
                           <span aria-hidden="true">·</span>

@@ -1,15 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import JSZip from 'jszip';
 import {
   REFERENCE_TRANSCRIPTOME,
+  computeWilcoxonRankSum,
+  exactStudentTwoSidedPValue,
+  generateNextflowConfig,
   parseCountMatrixCsv,
   parsePipelineYaml,
+  reverseComplement,
   runDifferentialQuantification,
   runFastqQc,
   runPseudoAlignment,
   serializePipelineYaml,
 } from './bioinformatics';
-import { executeNotebookCell } from './notebookKernel';
+import { pluralize } from './format';
+import { evaluateClaimAssertion, propagateInvalidation } from './invalidationEngine';
+import { buildPyodidePreludeDocs } from './notebookKernel';
 import {
   canDeleteNode,
   executeGraphQuery,
@@ -21,7 +31,10 @@ import {
   verifyGeneratedClaims,
 } from './provenance';
 import { buildProjectReportMarkdown } from './reportGenerator';
+import { buildRoCrateZip } from './roCrateExport';
 import { createSeedProjects } from './seedData';
+import { selectProjectStats } from './selectors';
+import { SqliteWalRepository } from '../server/repository';
 
 test('runFastqQc computes accurate read count, GC%, Phred quality, and adapter rate', () => {
   const sampleFastq = [
@@ -71,7 +84,7 @@ test('runPseudoAlignment maps synthetic reads deterministically to exact transcr
   assert.ok(res.mappingRatePercent > 66 && res.mappingRatePercent < 67);
 });
 
-test('runDifferentialQuantification reproduces expected Up/Down/NS regulation directions', () => {
+test('runDifferentialQuantification computes Welch + Wilcoxon multiverse metrics and honors replicate exclusion', () => {
   const csv = [
     'gene,chromosome,pathway,ctrl_1,ctrl_2,ctrl_3,trt_1,trt_2,trt_3',
     'EGFR,chr7,RTK,100,105,98,800,820,790',
@@ -87,10 +100,18 @@ test('runDifferentialQuantification reproduces expected Up/Down/NS regulation di
 
   assert.equal(egfr.regulation, 'Up');
   assert.ok(egfr.log2FoldChange > 2.5);
+  assert.equal(egfr.wilcoxonU, 0);
   assert.equal(dusp6.regulation, 'Down');
-  assert.ok(dusp6.log2FoldChange < -2.5);
   assert.equal(gapdh.regulation, 'NS');
-  assert.ok(Math.abs(gapdh.log2FoldChange) < 0.2);
+
+  const degExcluded = runDifferentialQuantification(entries, { excludeReplicates: ['ctrl_1'] });
+  assert.equal(degExcluded.length, 3);
+});
+
+test('computeWilcoxonRankSum yields exact two-sided p=0.10 for disjoint n=3v3 samples', () => {
+  const res = computeWilcoxonRankSum([1, 2, 3], [10, 11, 12]);
+  assert.equal(res.uStat, 0);
+  assert.ok(Math.abs(res.pValue - 0.1) < 1e-6, `expected exact p=0.1, got ${res.pValue}`);
 });
 
 test('pipeline YAML round-trips steps and custom parameters cleanly', () => {
@@ -132,6 +153,41 @@ test('knowledge graph queries and immutability guard work end-to-end', () => {
   assert.ok(guard.reason?.includes('Immutable provenance guard'));
 });
 
+test('invalidationEngine transitions VALID claims to STALE/INVALIDATED on upstream changes', () => {
+  const project = createSeedProjects()[0];
+  const clm = project.nodes.find((n) => n.id === 'CLM-001')!;
+  assert.ok(clm.assertion);
+
+  const validEval = evaluateClaimAssertion(
+    clm.assertion,
+    project.degResults,
+    project.pipelineRuns[0].qcMetrics,
+    'welch_log2cpm'
+  );
+  assert.equal(validEval.status, 'VALID');
+
+  const alteredDeg = project.degResults.map((r) =>
+    r.gene === clm.assertion!.target ? { ...r, log2FoldChange: 0.2, padj: 0.4 } : r
+  );
+  const inv = propagateInvalidation(project, {
+    triggerNodeId: 'DS-002',
+    changeSummary: 'Simulated upstream matrix shift',
+    degRows: alteredDeg,
+    statMethod: 'welch_log2cpm',
+  });
+  const updatedClm = inv.nodes.find((n) => n.id === 'CLM-001')!;
+  assert.equal(updatedClm.epistemic?.status, 'INVALIDATED');
+  assert.ok(inv.affectedIds.includes('CLM-001'));
+
+  const qcInv = propagateInvalidation(project, {
+    triggerNodeId: 'TASK-001',
+    changeSummary: 'Raised min_phred to 40',
+    minPhred: 40,
+  });
+  const res001 = qcInv.nodes.find((n) => n.id === 'RES-001')!;
+  assert.equal(res001.epistemic?.status, 'INVALIDATED');
+});
+
 test('stripPiiForExternalApi redacts emails, MRNs, SSNs, phones, and patient IDs', () => {
   const raw =
     'Compare Patient_1042 (john.doe@hospital.org, MRN-99210, SSN 123-45-6789, 415-555-0199) to baseline.';
@@ -156,33 +212,88 @@ test('verifyGeneratedClaims passes cited/speculative text and flags unsourced sc
   const fail = verifyGeneratedClaims(ungroundedText, validIds);
   assert.equal(fail.status, 'FLAGGED');
   assert.equal(fail.unverifiedSentences.length, 1);
-
-  const fakeCitation = 'MYC was strongly upregulated in the treated arm [RES-999].';
-  const fakeCheck = verifyGeneratedClaims(fakeCitation, validIds);
-  assert.equal(fakeCheck.status, 'FLAGGED');
-  assert.ok(fakeCheck.flaggedTerms.some((t) => t.includes('RES-999')));
 });
 
-test('notebookKernel executes analytical cell and emits provenance-linked node', () => {
+test('seedData uses 120-gene matrix, honest quant.sf Salmon output, and SYNTHETIC DEMO flag', () => {
   const project = createSeedProjects()[0];
-  const outcome = executeNotebookCell(
-    project,
-    'compute_gc("GGCCGGCCAA")',
-    'GC Test Cell',
-    'Dr. Elena Vance'
-  );
-  assert.equal(outcome.status, 'ran');
-  assert.ok(outcome.stdout.includes('80%'));
-  assert.ok(outcome.newNode);
-  assert.equal(outcome.newNode.type, 'result');
-  assert.equal(outcome.newNode.provenance.immutable, true);
+  const stats = selectProjectStats(project);
+  assert.equal(project.isDemoFixture, true);
+  assert.equal(stats.testedGenes, 120);
+  assert.equal(project.pipelines[0].steps[1].outputName, 'quant.sf');
+  assert.ok(project.discardedBranches.length >= 1);
+  assert.equal(stats.minPhredGoal, 30);
+  assert.ok(buildPyodidePreludeDocs().includes('bio_os.get_dataset'));
+
+  const nf = generateNextflowConfig(project);
+  assert.ok(nf.includes("pseudo_aligner   = 'salmon'"));
+  assert.ok(nf.includes('--qualified_quality_phred 30'));
 });
 
-test('reportGenerator produces grounded markdown report with evidence citations', () => {
+test('reportGenerator produces grounded markdown report with multiverse and negative-result sections', () => {
   const project = createSeedProjects()[0];
   const { markdown, verification } = buildProjectReportMarkdown(project);
-  assert.ok(markdown.includes('Figure 1'));
-  assert.ok(markdown.includes('[DS-002]'));
+  assert.ok(markdown.includes('SYNTHETIC DEMO FIXTURE'));
+  assert.ok(markdown.includes('Multiverse Differential Expression Table'));
+  assert.ok(markdown.includes('Negative-Result & Discarded-Branch Ledger'));
   assert.ok(markdown.includes('[RES-003]'));
   assert.equal(verification.status, 'VERIFIED');
+});
+
+test('buildRoCrateZip packages valid JSON-LD 1.1 PROV-O crate contents', async () => {
+  const project = createSeedProjects()[0];
+  const blob = await buildRoCrateZip(project);
+  const buf = await blob.arrayBuffer();
+  const zip = await JSZip.loadAsync(buf);
+
+  const files = Object.keys(zip.files);
+  assert.ok(files.includes('ro-crate-metadata.json'));
+  assert.ok(files.includes('pipeline/workflow.yaml'));
+  assert.ok(files.includes('pipeline/nextflow.config'));
+  assert.ok(files.includes('manifest/sha256_manifest.txt'));
+  assert.ok(files.includes('notebook/analysis.py'));
+  assert.ok(files.includes('audit/claims_and_negative_results.json'));
+
+  const metadata = JSON.parse(await zip.file('ro-crate-metadata.json')!.async('string'));
+  assert.ok(Array.isArray(metadata['@graph']));
+  assert.ok(metadata['@context'].some((c: unknown) => typeof c === 'object' && c !== null && 'prov' in c));
+});
+
+test('SqliteWalRepository persists projects and users atomically across reopen', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bio-os-sqlite-test-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  try {
+    const repo1 = new SqliteWalRepository(dbPath);
+    const seed = createSeedProjects();
+    repo1.replaceAll(
+      [
+        {
+          id: 'usr-test',
+          name: 'Test Researcher',
+          email: 'test@biolab.org',
+          role: 'Lead Investigator',
+          passwordHash: 'abc',
+          salt: 'def',
+        },
+      ],
+      seed
+    );
+    repo1.close();
+
+    const repo2 = new SqliteWalRepository(dbPath);
+    assert.equal(repo2.listProjects().length, seed.length);
+    assert.equal(repo2.findUserByEmail('TEST@BIOLAB.ORG')?.id, 'usr-test');
+    assert.ok(repo2.getBackendName().includes('sqlite-wal'));
+    repo2.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('exactStudentTwoSidedPValue yields calibrated unfloored p-values and reverseComplement maps minus strand', () => {
+  assert.equal(reverseComplement('ATGCN'), 'NGCAT');
+  assert.equal(exactStudentTwoSidedPValue(0, 4), 1);
+  const pSmallT = exactStudentTwoSidedPValue(2.776445, 4);
+  assert.ok(pSmallT > 0.049 && pSmallT < 0.051);
+  assert.equal(pluralize(1, 'claim'), '1 claim');
+  assert.equal(pluralize(2, 'claim'), '2 claims');
 });

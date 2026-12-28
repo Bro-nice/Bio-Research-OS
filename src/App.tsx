@@ -19,7 +19,7 @@ import {
   UploadModal,
 } from './components/ReportAndAuthModals';
 import { VisualsView } from './components/VisualsView';
-import type { AuthUser, GraphQueryResult, ResearchProject } from './lib/types';
+import type { AuthUser, ClaimAssertion, GraphQueryResult, ResearchProject } from './lib/types';
 
 type TabId = 'overview' | 'pipelines' | 'graph' | 'notebook' | 'visuals';
 
@@ -51,7 +51,7 @@ export default function App() {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
 
-  const eventSourceRef = useRef<EventSource | null>(null);
+  const sseAbortRef = useRef<AbortController | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -144,30 +144,90 @@ export default function App() {
     };
   }, [loadWorkspace]);
 
-  // Real-time Server-Sent Events sync for active project collaboration
+  // Real-time Server-Sent Events sync via header-authenticated fetch streaming (no JWT in URL)
   useEffect(() => {
     if (!token || !activeProjectId) return;
-    eventSourceRef.current?.close();
-    setSyncState('connecting');
+    sseAbortRef.current?.abort();
 
-    const es = new EventSource(
-      `/api/projects/${encodeURIComponent(activeProjectId)}/events?token=${encodeURIComponent(token)}`
-    );
-    eventSourceRef.current = es;
+    const controller = new AbortController();
+    sseAbortRef.current = controller;
+    let reconnectTimer: number | undefined;
+    let cancelled = false;
 
-    es.addEventListener('connected', () => setSyncState('live'));
-    es.addEventListener('project_updated', (event) => {
+    const connectStream = async () => {
+      if (cancelled) return;
+      setSyncState('connecting');
       try {
-        const updated = JSON.parse((event as MessageEvent).data) as ResearchProject;
-        setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      } catch {
-        // Ignore malformed SSE payload
+        const res = await fetch(
+          `/api/projects/${encodeURIComponent(activeProjectId)}/events`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: 'text/event-stream',
+            },
+            signal: controller.signal,
+          }
+        );
+
+        if (!res.ok || !res.body) {
+          throw new Error(`SSE stream failed (${res.status})`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let sepIdx = buffer.indexOf('\n\n');
+          while (sepIdx !== -1) {
+            const rawBlock = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            sepIdx = buffer.indexOf('\n\n');
+
+            let eventType = 'message';
+            const dataLines: string[] = [];
+            for (const line of rawBlock.split('\n')) {
+              if (line.startsWith('event:')) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (eventType === 'connected') {
+              setSyncState('live');
+            } else if (eventType === 'project_updated' && dataLines.length > 0) {
+              try {
+                const updated = JSON.parse(dataLines.join('\n')) as ResearchProject;
+                setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+              } catch {
+                // Ignore malformed SSE payload
+              }
+            }
+          }
+        }
+        if (!cancelled) {
+          setSyncState('offline');
+          reconnectTimer = window.setTimeout(connectStream, 3000);
+        }
+      } catch (err) {
+        if (controller.signal.aborted || cancelled) return;
+        console.warn('SSE stream disconnected:', err);
+        setSyncState('offline');
+        reconnectTimer = window.setTimeout(connectStream, 3000);
       }
-    });
-    es.onerror = () => setSyncState('offline');
+    };
+
+    connectStream();
 
     return () => {
-      es.close();
+      cancelled = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      controller.abort();
     };
   }, [token, activeProjectId]);
 
@@ -205,22 +265,58 @@ export default function App() {
       body: JSON.stringify({ yaml }),
     });
     replaceProject(data.project);
+    if (data.invalidationSummary) showToast(data.invalidationSummary);
   };
 
-  const handleExecuteNotebook = async (cellId: string, title: string, code: string) => {
+  const handleMultiverseUpdate = async (payload: {
+    statMethod: 'welch_log2cpm' | 'wilcoxon_ranksum';
+    excludedReplicates: string[];
+  }) => {
     if (!activeProject) return;
     setBusy(true);
     try {
-      const data = await authFetch(`/api/projects/${activeProject.id}/notebook/execute`, {
+      const data = await authFetch(`/api/projects/${activeProject.id}/multiverse`, {
         method: 'POST',
-        body: JSON.stringify({ cellId, title, code }),
+        body: JSON.stringify(payload),
       });
       replaceProject(data.project);
-      if (data.outcome?.newNode?.id) {
-        showToast(`Executed cell and logged node [${data.outcome.newNode.id}]`);
+      if (data.invalidationSummary) showToast(data.invalidationSummary);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Multiverse re-analysis failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleArchiveNegativeResult = async (payload: {
+    kind: 'failed_qc' | 'null_hypothesis' | 'rejected_branch';
+    title: string;
+    rationale: string;
+    evidenceIds: string[];
+  }) => {
+    if (!activeProject) return;
+    const data = await authFetch(`/api/projects/${activeProject.id}/negative-results`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    replaceProject(data.project);
+    showToast(`Archived negative result [${data.entry.id}]`);
+  };
+
+  const handleIngestClientRun = async (payload: Record<string, unknown>) => {
+    if (!activeProject) return;
+    setBusy(true);
+    try {
+      const data = await authFetch(`/api/projects/${activeProject.id}/provenance/ingest-client-run`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      replaceProject(data.project);
+      if (data.nodeId) {
+        showToast(`Logged verified WASM provenance node [${data.nodeId}]`);
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Notebook cell error.');
+      showToast(err instanceof Error ? err.message : 'Failed to log client execution provenance.');
     } finally {
       setBusy(false);
     }
@@ -245,6 +341,7 @@ export default function App() {
     evidenceId?: string;
     doi?: string;
     pmid?: string;
+    assertion?: ClaimAssertion;
   }) => {
     if (!activeProject) return;
     const data = await authFetch(`/api/projects/${activeProject.id}/graph/nodes`, {
@@ -442,11 +539,12 @@ export default function App() {
               <select
                 aria-label="Switch active project"
                 value={activeProject.id}
+                title={`${activeProject.shortCode} · ${activeProject.title}`}
                 onChange={(e) => setActiveProjectId(e.target.value)}
-                className="px-2.5 py-1 text-xs font-medium bg-white border border-slate-200 rounded-md text-slate-900 max-w-[260px]"
+                className="px-2.5 py-1 text-xs font-medium bg-white border border-slate-200 rounded-md text-slate-900 max-w-[340px] truncate"
               >
                 {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
+                  <option key={p.id} value={p.id} title={p.title}>
                     {p.shortCode} · {p.title}
                   </option>
                 ))}
@@ -466,6 +564,11 @@ export default function App() {
             <span className="text-xs text-slate-500 hidden sm:inline">
               Sync: <span className="font-mono text-slate-700">{syncState}</span>
             </span>
+            {activeProject.isDemoFixture && (
+              <span className="font-mono text-[10px] font-semibold tracking-wide uppercase px-2 py-0.5 bg-amber-50 border border-amber-200 text-amber-900 rounded">
+                SYNTHETIC DEMO FIXTURE
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-3">
@@ -511,6 +614,7 @@ export default function App() {
                 project={activeProject}
                 onRunPipeline={handleRunPipeline}
                 onSaveYaml={handleSaveYaml}
+                onIngestClientRun={handleIngestClientRun}
                 onInspectNode={setInspectNodeId}
                 busy={busy}
               />
@@ -521,20 +625,26 @@ export default function App() {
                 onInspectNode={setInspectNodeId}
                 onRunQuery={handleRunGraphQuery}
                 onAddNode={handleAddGraphNode}
+                onArchiveNegativeResult={handleArchiveNegativeResult}
                 onAttemptDelete={handleAttemptDeleteNode}
               />
             )}
             {activeTab === 'notebook' && (
               <NotebookView
                 project={activeProject}
-                onExecuteCell={handleExecuteNotebook}
+                onIngestClientRun={handleIngestClientRun}
                 onInspectNode={setInspectNodeId}
                 onNavigateVisuals={() => setActiveTab('visuals')}
                 busy={busy}
               />
             )}
             {activeTab === 'visuals' && (
-              <VisualsView project={activeProject} onInspectNode={setInspectNodeId} />
+              <VisualsView
+                project={activeProject}
+                onInspectNode={setInspectNodeId}
+                onMultiverseUpdate={handleMultiverseUpdate}
+                busy={busy}
+              />
             )}
           </>
         ) : (
