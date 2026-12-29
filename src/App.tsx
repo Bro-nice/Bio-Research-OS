@@ -57,7 +57,7 @@ export default function App() {
     setToast(message);
     window.setTimeout(() => {
       setToast((prev) => (prev === message ? null : prev));
-    }, 3200);
+    }, 3400);
   }, []);
 
   const authFetch = useCallback(
@@ -85,7 +85,6 @@ export default function App() {
       };
       setProjects(data.projects);
 
-      // Handle invite query parameter if present
       const params = new URLSearchParams(window.location.search);
       const inviteToken = params.get('invite');
       if (inviteToken) {
@@ -101,7 +100,7 @@ export default function App() {
               : [joined.project, ...prev]
           );
           setActiveProjectId(joined.project.id);
-          showToast(`Joined shared project ${joined.project.shortCode}`);
+          showToast(`Joined shared study ${joined.project.shortCode}`);
           return;
         } catch {
           // Ignore invalid invite tokens cleanly
@@ -117,7 +116,6 @@ export default function App() {
     [authFetch, showToast]
   );
 
-  // Initialize authenticated researcher session (Bearer token kept in React memory only)
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
@@ -144,7 +142,7 @@ export default function App() {
     };
   }, [loadWorkspace]);
 
-  // Real-time Server-Sent Events sync via header-authenticated fetch streaming (no JWT in URL)
+  // Header-authenticated SSE live sync (no JWT in query string)
   useEffect(() => {
     if (!token || !activeProjectId) return;
     sseAbortRef.current?.abort();
@@ -405,7 +403,7 @@ export default function App() {
     setProjects((prev) => [data.project, ...prev]);
     setActiveProjectId(data.project.id);
     setActiveTab('overview');
-    showToast(`Created project ${data.project.id}`);
+    showToast(`Created study ${data.project.id}`);
   };
 
   const handleInvite = async (payload: { name: string; email: string; role: AuthUser['role'] }) => {
@@ -459,27 +457,30 @@ export default function App() {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-        <div className="text-sm text-slate-600 font-mono">Loading Bio-Research OS workspace…</div>
+      <div className="min-h-screen bg-[#F7F5F0] flex items-center justify-center p-6">
+        <div className="text-center space-y-2">
+          <div className="font-display text-2xl tracking-[-0.02em] text-[#141413]">Bio-Research OS</div>
+          <div className="text-xs text-[#6E6A62] font-mono">Opening archival workspace…</div>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A]">
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 h-14 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-8">
+    <div className="min-h-screen flex flex-col bg-[#F7F5F0] text-[#141413]">
+      {/* Strict 3-Zone Editorial Masthead */}
+      <header className="sticky top-0 z-30 h-16 bg-[#FFFEFC]/95 backdrop-blur-xs border-b border-[#DCD7CC] px-6 lg:px-10 flex items-center justify-between gap-8">
         <button
           type="button"
           onClick={() => setActiveTab('overview')}
-          className="text-base font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+          className="font-display text-[19px] font-semibold tracking-[-0.025em] text-[#141413] whitespace-nowrap shrink-0 cursor-pointer hover:text-[#1B3F6E] transition-colors monograph-ease"
         >
           Bio-Research OS
         </button>
 
         <nav
           aria-label="Primary workspace navigation"
-          className="hidden md:flex items-center gap-6 text-sm font-medium"
+          className="hidden md:flex items-center gap-8 text-[13.5px] font-medium h-full"
         >
           {NAV_TABS.map((tab) => {
             const active = activeTab === tab.id;
@@ -488,13 +489,19 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`relative h-full inline-flex items-center transition-colors monograph-ease whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? 'border-[#1D4ED8] text-slate-900'
-                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                    ? 'text-[#141413]'
+                    : 'text-[#6E6A62] hover:text-[#141413]'
                 }`}
               >
                 {tab.label}
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#141413]"
+                  />
+                )}
               </button>
             );
           })}
@@ -504,7 +511,7 @@ export default function App() {
           type="button"
           onClick={() => setReportOpen(true)}
           disabled={!activeProject}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:bg-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium tracking-[0.01em] text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] disabled:bg-[#C8C1B2] rounded-[2px] transition-colors monograph-ease whitespace-nowrap shrink-0 cursor-pointer"
         >
           <FileDown className="w-3.5 h-3.5" />
           Export Report
@@ -514,15 +521,17 @@ export default function App() {
       {/* Mobile Navigation Strip */}
       <nav
         aria-label="Mobile workspace navigation"
-        className="md:hidden bg-white border-b border-slate-200 px-4 py-2 flex items-center gap-2 overflow-x-auto"
+        className="md:hidden bg-[#FFFEFC] border-b border-[#DCD7CC] px-4 py-2 flex items-center gap-1 overflow-x-auto"
       >
         {NAV_TABS.map((tab) => (
           <button
             key={tab.id}
             type="button"
             onClick={() => setActiveTab(tab.id)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === tab.id ? 'bg-[#1D4ED8] text-white' : 'bg-slate-100 text-slate-700'
+            className={`px-3 py-1.5 text-xs font-medium rounded-[2px] whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              activeTab === tab.id
+                ? 'bg-[#141413] text-[#FFFEFC]'
+                : 'text-[#6E6A62] hover:text-[#141413]'
             }`}
           >
             {tab.label}
@@ -530,18 +539,18 @@ export default function App() {
         ))}
       </nav>
 
-      {/* Workspace Control Bar (outside strict header contract) */}
+      {/* Quiet Folio Index Strip (outside strict masthead contract) */}
       {activeProject && (
-        <div className="bg-slate-50 border-b border-slate-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="flex items-center gap-2 text-xs text-slate-600">
-              <span className="font-medium text-slate-700">Project:</span>
+        <div className="bg-[#F0EDE6] border-b border-[#DCD7CC] px-6 lg:px-10 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#6E6A62]">
+            <label className="flex items-center gap-2">
+              <span className="font-medium text-[#43413D]">Folio</span>
               <select
                 aria-label="Switch active project"
                 value={activeProject.id}
                 title={`${activeProject.shortCode} · ${activeProject.title}`}
                 onChange={(e) => setActiveProjectId(e.target.value)}
-                className="px-2.5 py-1 text-xs font-medium bg-white border border-slate-200 rounded-md text-slate-900 max-w-[340px] truncate"
+                className="px-2.5 py-1 text-xs font-medium bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] text-[#141413] max-w-[410px] truncate cursor-pointer hover:border-[#141413] transition-colors"
               >
                 {projects.map((p) => (
                   <option key={p.id} value={p.id} title={p.title}>
@@ -550,50 +559,59 @@ export default function App() {
                 ))}
               </select>
             </label>
+
             <button
               type="button"
               onClick={() => setNewProjectOpen(true)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 font-medium text-[#43413D] hover:text-[#141413] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               <FolderPlus className="w-3.5 h-3.5" />
-              New Project
+              New Study
             </button>
-            <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
-              |
+
+            <span className="text-[#C8C1B2] hidden sm:inline" aria-hidden="true">
+              /
             </span>
-            <span className="text-xs text-slate-500 hidden sm:inline">
-              Sync: <span className="font-mono text-slate-700">{syncState}</span>
+
+            <span className="hidden sm:inline text-[#6E6A62]">
+              Sync: <span className="font-mono text-[#141413]">{syncState}</span>
             </span>
+
             {activeProject.isDemoFixture && (
-              <span className="font-mono text-[10px] font-semibold tracking-wide uppercase px-2 py-0.5 bg-amber-50 border border-amber-200 text-amber-900 rounded">
-                SYNTHETIC DEMO FIXTURE
-              </span>
+              <>
+                <span className="text-[#C8C1B2] hidden md:inline" aria-hidden="true">
+                  /
+                </span>
+                <span className="font-mono text-[11px] font-medium text-[#8F5808]">
+                  Synthetic demo fixture
+                </span>
+              </>
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-4">
             <button
               type="button"
               onClick={() => setCopilotOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] transition-colors monograph-ease whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <MessageSquare className="w-3.5 h-3.5 text-[#1D4ED8]" />
-              AI Co-Pilot
+              <MessageSquare className="w-3.5 h-3.5 text-[#1B3F6E]" />
+              Co-Pilot
             </button>
             <button
               type="button"
               onClick={() => setAuthOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#43413D] hover:text-[#141413] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
-              <UserCheck className="w-3.5 h-3.5 text-slate-500" />
+              <UserCheck className="w-3.5 h-3.5 text-[#6E6A62]" />
               <span className="hidden sm:inline">{user?.name ?? 'Sign In'}</span>
             </button>
           </div>
         </div>
       )}
 
-      {/* Main Content */}
-      <main className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      {/* Main Archival Canvas */}
+      <main className="flex-1 w-full max-w-[1380px] mx-auto px-6 lg:px-10 py-6 lg:py-8">
         {activeProject ? (
           <>
             {activeTab === 'overview' && (
@@ -648,24 +666,35 @@ export default function App() {
             )}
           </>
         ) : (
-          <div className="bg-white border border-slate-200 rounded-lg p-12 text-center">
-            <p className="text-sm text-slate-700 font-medium">No research projects found.</p>
+          <div className="border-t border-b border-[#DCD7CC] py-16 text-center space-y-4">
+            <h2 className="font-display text-2xl text-[#141413]">No studies archived</h2>
+            <p className="text-sm text-[#6E6A62]">Initialize a research folio to begin provenance tracking.</p>
             <button
               type="button"
               onClick={() => setNewProjectOpen(true)}
-              className="mt-4 px-4 py-2 text-xs font-medium text-white bg-[#1D4ED8] rounded-md cursor-pointer"
+              className="mt-2 px-5 py-2.5 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] rounded-[2px] cursor-pointer transition-colors"
             >
-              Create First Project
+              Create First Study
             </button>
           </div>
         )}
       </main>
 
-      {/* Subtle Toast */}
+      {/* Quiet Archival Colophon Footer */}
+      <footer className="border-t border-[#DCD7CC] bg-[#F0EDE6]/60 px-6 lg:px-10 py-4 text-xs text-[#6E6A62] flex flex-wrap items-center justify-between gap-3">
+        <span className="font-display text-[#43413D]">Bio-Research OS</span>
+        <div className="flex items-center gap-4">
+          <span>Append-only provenance ledger</span>
+          <span aria-hidden="true">·</span>
+          <span>RO-Crate 1.1 compatible</span>
+        </div>
+      </footer>
+
+      {/* Crisp Archival Notification Toast */}
       {toast && (
         <div
           role="status"
-          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 bg-[#0F172A] text-white text-xs font-medium rounded-md shadow-lg"
+          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 bg-[#141413] text-[#FFFEFC] text-xs font-medium border border-[#43413D] rounded-[2px] shadow-md max-w-[92vw] text-center"
         >
           {toast}
         </div>

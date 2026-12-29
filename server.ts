@@ -165,7 +165,7 @@ if (repo.listProjects().length === 0) {
       role: 'Lead Investigator',
       passwordHash: '',
       salt: crypto.randomBytes(16).toString('hex'),
-      avatarUrl: '/src/assets/images/avatar_researcher_elena_1798361624664.jpg',
+      avatarUrl: '/src/assets/images/portrait_elena_archival_1798479798919.jpg',
     },
     {
       id: 'usr-marcus',
@@ -174,7 +174,7 @@ if (repo.listProjects().length === 0) {
       role: 'Computational Biologist',
       passwordHash: '',
       salt: crypto.randomBytes(16).toString('hex'),
-      avatarUrl: '/src/assets/images/avatar_researcher_marcus_1798361626508.jpg',
+      avatarUrl: '/src/assets/images/portrait_marcus_archival_1798479798333.jpg',
     },
   ];
   repo.replaceAll(demoUsers, createSeedProjects());

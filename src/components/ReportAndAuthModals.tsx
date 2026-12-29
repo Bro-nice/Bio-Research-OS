@@ -52,20 +52,20 @@ export function ReportModal({
       role="dialog"
       aria-modal="true"
       aria-label="Export Evidence-Linked Report"
-      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#141413]/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl bg-white border border-slate-200 rounded-lg shadow-xl overflow-hidden max-h-[88vh] flex flex-col"
+        className="w-full max-w-3xl bg-[#FFFEFC] border border-[#141413] rounded-[2px] shadow-2xl overflow-hidden max-h-[88vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-4">
+        <div className="px-6 py-4 border-b border-[#DCD7CC] bg-[#F0EDE6] flex items-center justify-between gap-4">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Evidence-Linked Scientific Report &amp; RO-Crate 1.1
+            <h2 className="font-display text-xl font-medium text-[#141413]">
+              Evidence-Linked Report &amp; RO-Crate 1.1
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5 inline-flex items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#0F766E]" />
+            <p className="text-xs text-[#6E6A62] mt-0.5 inline-flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 text-[#115E49]" />
               Claim audit: {verification.status} ({verification.coveragePercent}% sourced ·{' '}
               {verification.unverifiedSentences.length} unverified)
             </p>
@@ -74,23 +74,23 @@ export function ReportModal({
             type="button"
             onClick={onClose}
             aria-label="Close report modal"
-            className="p-1.5 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200 cursor-pointer"
+            className="p-1.5 text-[#6E6A62] hover:text-[#141413] rounded-[2px] hover:bg-[#DCD7CC]/50 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-6 overflow-y-auto flex-1 bg-[#FAFCFF]">
-          <pre className="font-mono text-xs leading-relaxed text-slate-800 whitespace-pre-wrap">
+        <div className="p-6 overflow-y-auto flex-1 bg-[#FCFBF8]">
+          <pre className="font-mono text-xs leading-[1.7] text-[#141413] whitespace-pre-wrap">
             {markdown}
           </pre>
         </div>
 
-        <div className="px-6 py-3.5 border-t border-slate-200 bg-white flex flex-wrap items-center justify-end gap-3">
+        <div className="px-6 py-4 border-t border-[#DCD7CC] bg-[#FFFEFC] flex flex-wrap items-center justify-end gap-3">
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#141413] bg-[#F7F5F0] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />
             Print
@@ -99,7 +99,7 @@ export function ReportModal({
             type="button"
             onClick={handleDownloadRoCrate}
             disabled={exportingCrate}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded-md cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] disabled:bg-[#C8C1B2] rounded-[2px] cursor-pointer"
           >
             <Package className="w-3.5 h-3.5" />
             {exportingCrate ? 'Bundling RO-Crate…' : 'Download RO-Crate 1.1 (.zip)'}
@@ -107,7 +107,7 @@ export function ReportModal({
           <button
             type="button"
             onClick={handleDownload}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFEFC] bg-[#1B3F6E] hover:bg-[#132F54] rounded-[2px] cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             Download Markdown
@@ -167,54 +167,54 @@ export function UploadModal({
       role="dialog"
       aria-modal="true"
       aria-label="Upload Genomic Dataset"
-      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#141413]/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-xl bg-white border border-slate-200 rounded-lg shadow-xl p-6 space-y-4"
+        className="w-full max-w-xl bg-[#FFFEFC] border border-[#141413] rounded-[2px] shadow-2xl p-6 space-y-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900">Upload Dataset File</h2>
-          <button type="button" onClick={onClose} aria-label="Close upload modal" className="text-slate-500 cursor-pointer">
+        <div className="flex items-center justify-between pb-3 border-b border-[#DCD7CC]">
+          <h2 className="font-display text-xl font-medium text-[#141413]">Register Dataset File</h2>
+          <button type="button" onClick={onClose} aria-label="Close upload modal" className="text-[#6E6A62] hover:text-[#141413] cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <label className="block text-xs text-slate-600">
+        <label className="block text-xs text-[#6E6A62]">
           Select local file (.fastq, .csv, .tsv, .fasta) or edit inline below
           <input
             type="file"
             accept=".fastq,.fq,.csv,.tsv,.fasta,.fa,.txt"
             onChange={handleFilePick}
-            className="mt-1.5 block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded file:border-0 file:text-xs file:font-medium file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
+            className="mt-1.5 block w-full text-xs text-[#43413D] file:mr-3 file:py-1.5 file:px-3 file:rounded-[2px] file:border file:border-[#C8C1B2] file:text-xs file:font-medium file:bg-[#F0EDE6] file:text-[#141413] hover:file:border-[#141413]"
           />
         </label>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Dataset Filename</span>
             <input
               type="text"
               required
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="px-3 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Description</span>
             <input
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
         </div>
 
-        <label className="flex flex-col gap-1 text-xs text-slate-600">
+        <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
           <span>File Content Preview / Inline Data</span>
           <textarea
             rows={5}
@@ -222,20 +222,20 @@ export function UploadModal({
             spellCheck={false}
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            className="p-3 font-mono text-xs bg-slate-50 border border-slate-200 rounded-md"
+            className="p-3 font-mono text-xs bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
           />
         </label>
 
-        {error && <p className="text-xs text-rose-700">{error}</p>}
+        {error && <p className="text-xs text-[#9B2C2C]">{error}</p>}
 
-        <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="px-4 py-2 text-xs text-slate-600 cursor-pointer">
+        <div className="flex justify-end gap-3 pt-2">
+          <button type="button" onClick={onClose} className="px-4 py-2 text-xs text-[#6E6A62] hover:text-[#141413] cursor-pointer">
             Cancel
           </button>
           <button
             type="submit"
             disabled={busy}
-            className="px-4 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer"
+            className="px-5 py-2 text-xs font-medium text-[#FFFEFC] bg-[#1B3F6E] hover:bg-[#132F54] rounded-[2px] cursor-pointer"
           >
             {busy ? 'Checksumming…' : 'Register Dataset'}
           </button>
@@ -296,34 +296,34 @@ export function NewProjectModal({
       role="dialog"
       aria-modal="true"
       aria-label="Create Research Project"
-      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#141413]/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-lg bg-white border border-slate-200 rounded-lg shadow-xl p-6 space-y-4"
+        className="w-full max-w-lg bg-[#FFFEFC] border border-[#141413] rounded-[2px] shadow-2xl p-6 space-y-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900">New Research Project</h2>
-          <button type="button" onClick={onClose} aria-label="Close new project modal" className="text-slate-500 cursor-pointer">
+        <div className="flex items-center justify-between pb-3 border-b border-[#DCD7CC]">
+          <h2 className="font-display text-xl font-medium text-[#141413]">New Research Folio</h2>
+          <button type="button" onClick={onClose} aria-label="Close new project modal" className="text-[#6E6A62] hover:text-[#141413] cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <label className="flex flex-col gap-1 text-xs text-slate-600">
-          <span>Project Title</span>
+        <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
+          <span>Study Title</span>
           <input
             type="text"
             required
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="e.g., Immunotherapy Response Signatures in Melanoma"
-            className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+            className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
           />
         </label>
 
-        <label className="flex flex-col gap-1 text-xs text-slate-600">
+        <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
           <span>Primary Research Question</span>
           <textarea
             rows={3}
@@ -331,52 +331,52 @@ export function NewProjectModal({
             value={researchQuestion}
             onChange={(e) => setResearchQuestion(e.target.value)}
             placeholder="Define the core hypothesis or analytical objective…"
-            className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+            className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
           />
         </label>
 
         <div className="grid grid-cols-2 gap-3">
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Organism / Build</span>
             <input
               type="text"
               value={organism}
               onChange={(e) => setOrganism(e.target.value)}
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Assay Type</span>
             <input
               type="text"
               value={assay}
               onChange={(e) => setAssay(e.target.value)}
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
         </div>
 
-        <label className="flex flex-col gap-1 text-xs text-slate-600">
-          <span>Tags (comma separated)</span>
+        <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
+          <span>Keywords (comma separated)</span>
           <input
             type="text"
             value={tagsText}
             onChange={(e) => setTagsText(e.target.value)}
-            className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+            className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
           />
         </label>
 
-        {error && <p className="text-xs text-rose-700">{error}</p>}
+        {error && <p className="text-xs text-[#9B2C2C]">{error}</p>}
 
-        <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="px-4 py-2 text-xs text-slate-600 cursor-pointer">
+        <div className="flex justify-end gap-3 pt-2">
+          <button type="button" onClick={onClose} className="px-4 py-2 text-xs text-[#6E6A62] hover:text-[#141413] cursor-pointer">
             Cancel
           </button>
           <button
             type="submit"
-            className="px-4 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer"
+            className="px-5 py-2 text-xs font-medium text-[#FFFEFC] bg-[#1B3F6E] hover:bg-[#132F54] rounded-[2px] cursor-pointer"
           >
-            Create Project
+            Create Folio
           </button>
         </div>
       </form>
@@ -428,23 +428,23 @@ export function InviteModal({
       role="dialog"
       aria-modal="true"
       aria-label="Invite Collaborator"
-      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#141413]/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-xl p-6 space-y-4"
+        className="w-full max-w-md bg-[#FFFEFC] border border-[#141413] rounded-[2px] shadow-2xl p-6 space-y-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900">Share &amp; Invite Collaborator</h2>
-          <button type="button" onClick={onClose} aria-label="Close invite modal" className="text-slate-500 cursor-pointer">
+        <div className="flex items-center justify-between pb-3 border-b border-[#DCD7CC]">
+          <h2 className="font-display text-xl font-medium text-[#141413]">Invite Investigator</h2>
+          <button type="button" onClick={onClose} aria-label="Close invite modal" className="text-[#6E6A62] hover:text-[#141413] cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <p className="text-xs text-slate-600">
+        <p className="text-xs text-[#6E6A62] leading-relaxed">
           Updates sync live via Server-Sent Events across all open collaborator sessions on{' '}
-          <span className="font-mono">{project.id}</span>.
+          <span className="font-mono text-[#141413]">{project.id}</span>.
         </p>
 
         <div className="flex items-center gap-2">
@@ -453,20 +453,20 @@ export function InviteModal({
             readOnly
             aria-label="Shareable invite link"
             value={inviteLink}
-            className="flex-1 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md text-slate-700"
+            className="flex-1 px-3 py-2 text-xs font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#43413D]"
           />
           <button
             type="button"
             onClick={handleCopy}
-            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium bg-slate-100 hover:bg-slate-200 rounded-md text-slate-800 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium bg-[#F0EDE6] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] text-[#141413] whitespace-nowrap cursor-pointer"
           >
             <Copy className="w-3.5 h-3.5" />
             {copied ? 'Copied' : 'Copy'}
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3 pt-3 border-t border-slate-100">
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+        <form onSubmit={handleSubmit} className="space-y-3 pt-3 border-t border-[#DCD7CC]">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Collaborator Name</span>
             <input
               type="text"
@@ -474,10 +474,10 @@ export function InviteModal({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Dr. Priya Nair"
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Email</span>
             <input
               type="email"
@@ -485,15 +485,15 @@ export function InviteModal({
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="priya.nair@biolab.org"
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Role</span>
             <select
               value={role}
               onChange={(e) => setRole(e.target.value as AuthUser['role'])}
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             >
               <option value="Computational Biologist">Computational Biologist</option>
               <option value="Lead Investigator">Lead Investigator</option>
@@ -502,7 +502,7 @@ export function InviteModal({
           </label>
           <button
             type="submit"
-            className="w-full py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+            className="w-full py-2.5 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] rounded-[2px] cursor-pointer"
           >
             Add Collaborator &amp; Generate Link
           </button>
@@ -556,32 +556,32 @@ export function AuthModal({
       role="dialog"
       aria-modal="true"
       aria-label="Researcher Authentication"
-      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#141413]/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-xl p-6 space-y-4"
+        className="w-full max-w-md bg-[#FFFEFC] border border-[#141413] rounded-[2px] shadow-2xl p-6 space-y-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900">Researcher Account</h2>
-          <button type="button" onClick={onClose} aria-label="Close auth modal" className="text-slate-500 cursor-pointer">
+        <div className="flex items-center justify-between pb-3 border-b border-[#DCD7CC]">
+          <h2 className="font-display text-xl font-medium text-[#141413]">Investigator Account</h2>
+          <button type="button" onClick={onClose} aria-label="Close auth modal" className="text-[#6E6A62] hover:text-[#141413] cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {user && (
-          <div className="p-3 bg-slate-50 border border-slate-200 rounded text-xs text-slate-700">
-            Signed in as <span className="font-semibold">{user.name}</span> ({user.role})
+          <div className="p-3 bg-[#F0EDE6] border border-[#DCD7CC] rounded-[2px] text-xs text-[#43413D]">
+            Signed in as <span className="font-semibold text-[#141413]">{user.name}</span> ({user.role})
           </div>
         )}
 
-        <div className="flex gap-1 p-1 bg-slate-100 rounded-md">
+        <div className="flex gap-0.5 p-0.5 bg-[#F0EDE6] border border-[#DCD7CC] rounded-[2px]">
           <button
             type="button"
             onClick={() => setMode('login')}
-            className={`flex-1 py-1.5 text-xs font-medium rounded cursor-pointer ${
-              mode === 'login' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            className={`flex-1 py-1.5 text-xs font-medium rounded-[1px] cursor-pointer ${
+              mode === 'login' ? 'bg-[#FFFEFC] text-[#141413] border border-[#C8C1B2]' : 'text-[#6E6A62]'
             }`}
           >
             Sign In
@@ -589,8 +589,8 @@ export function AuthModal({
           <button
             type="button"
             onClick={() => setMode('register')}
-            className={`flex-1 py-1.5 text-xs font-medium rounded cursor-pointer ${
-              mode === 'register' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            className={`flex-1 py-1.5 text-xs font-medium rounded-[1px] cursor-pointer ${
+              mode === 'register' ? 'bg-[#FFFEFC] text-[#141413] border border-[#C8C1B2]' : 'text-[#6E6A62]'
             }`}
           >
             Create Account
@@ -600,22 +600,22 @@ export function AuthModal({
         <form onSubmit={handleSubmit} className="space-y-3">
           {mode === 'register' && (
             <>
-              <label className="flex flex-col gap-1 text-xs text-slate-600">
+              <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
                 <span>Full Name</span>
                 <input
                   type="text"
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+                  className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
                 />
               </label>
-              <label className="flex flex-col gap-1 text-xs text-slate-600">
+              <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
                 <span>Role</span>
                 <select
                   value={role}
                   onChange={(e) => setRole(e.target.value as AuthUser['role'])}
-                  className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+                  className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
                 >
                   <option value="Lead Investigator">Lead Investigator</option>
                   <option value="Computational Biologist">Computational Biologist</option>
@@ -624,17 +624,17 @@ export function AuthModal({
               </label>
             </>
           )}
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Email</span>
             <input
               type="email"
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Password</span>
             <input
               type="password"
@@ -642,20 +642,20 @@ export function AuthModal({
               minLength={6}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
-          {error && <p className="text-xs text-rose-700">{error}</p>}
+          {error && <p className="text-xs text-[#9B2C2C]">{error}</p>}
           <button
             type="submit"
-            className="w-full py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer"
+            className="w-full py-2.5 text-xs font-medium text-[#FFFEFC] bg-[#1B3F6E] hover:bg-[#132F54] rounded-[2px] cursor-pointer"
           >
             {mode === 'login' ? 'Sign In' : 'Register Researcher Account'}
           </button>
         </form>
 
-        <div className="pt-3 border-t border-slate-100 space-y-2">
-          <p className="text-[11px] text-slate-500">Switch collaborator workspace session:</p>
+        <div className="pt-3 border-t border-[#DCD7CC] space-y-2">
+          <p className="text-[11px] text-[#6E6A62]">Switch collaborator workspace session:</p>
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
@@ -663,7 +663,7 @@ export function AuthModal({
                 await onSwitchDemo('elena');
                 onClose();
               }}
-              className="py-1.5 px-2 text-xs font-medium bg-slate-100 hover:bg-slate-200 rounded text-slate-800 cursor-pointer"
+              className="py-1.5 px-2 text-xs font-medium bg-[#F0EDE6] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] text-[#141413] cursor-pointer"
             >
               Dr. Elena Vance
             </button>
@@ -673,7 +673,7 @@ export function AuthModal({
                 await onSwitchDemo('marcus');
                 onClose();
               }}
-              className="py-1.5 px-2 text-xs font-medium bg-slate-100 hover:bg-slate-200 rounded text-slate-800 cursor-pointer"
+              className="py-1.5 px-2 text-xs font-medium bg-[#F0EDE6] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] text-[#141413] cursor-pointer"
             >
               Dr. Marcus Chen
             </button>

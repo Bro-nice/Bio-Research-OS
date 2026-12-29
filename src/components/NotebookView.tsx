@@ -32,8 +32,8 @@ const SNIPPET_PRESETS = [
       'import matplotlib.pyplot as plt',
       'df = bio_os.get_deg_table()',
       'fig, ax = plt.subplots(figsize=(6.4, 3.0))',
-      'ax.hist(df["log2FoldChange"], bins=18, color="#1D4ED8", edgecolor="white", alpha=0.88)',
-      'ax.axvline(0, color="#64748B", linestyle="--", linewidth=1)',
+      'ax.hist(df["log2FoldChange"], bins=18, color="#1B3F6E", edgecolor="#FFFEFC", alpha=0.9)',
+      'ax.axvline(0, color="#6E6A62", linestyle="--", linewidth=1)',
       'ax.set_title("Distribution of log2 Fold Changes (Pyodide matplotlib)")',
       'ax.set_xlabel("log2 Fold Change")',
       'ax.set_ylabel("Gene Count")',
@@ -187,79 +187,84 @@ export function NotebookView({
   const isWorking = busy || runningCellId !== null;
 
   return (
-    <div className="space-y-6">
-      <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-mono text-[#0F766E] mb-1">
+    <div className="space-y-8">
+      {/* Masthead */}
+      <header className="pb-6 border-b border-[#141413] flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
+        <div className="space-y-2 max-w-2xl">
+          <div className="flex items-center gap-2 text-xs font-mono text-[#115E49]">
             <Cpu className="w-3.5 h-3.5" />
             Pyodide CPython WASM v0.27.3 · Real numpy / pandas / scipy / matplotlib
           </div>
-          <h1 className="text-xl font-semibold text-slate-900">Executable Research Notebook</h1>
-          <p className="text-sm text-slate-600 mt-0.5">
-            Executes genuine Python inside an isolated WebWorker with deterministic seeding, SHA-256 code hashing, inline matplotlib PNG capture, and automatic provenance graph logging.
+          <h1 className="font-display text-[clamp(1.75rem,3vw,2.4rem)] font-medium tracking-[-0.02em] leading-[1.1] text-[#141413]">
+            Executable Research Manuscript
+          </h1>
+          <p className="text-sm text-[#43413D] leading-relaxed">
+            Genuine Python executed inside an isolated WebWorker with deterministic seeding, SHA-256 code digests, inline matplotlib PNG capture, and automatic provenance graph logging.
           </p>
         </div>
         <button
           type="button"
           onClick={() => setShowNew((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFEFC] bg-[#1B3F6E] hover:bg-[#132F54] rounded-[2px] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-3.5 h-3.5" />
           New Cell
         </button>
-      </div>
+      </header>
 
       {runtimeMessage && (
-        <div className="px-4 py-2.5 bg-blue-50 border border-blue-200 rounded-md text-xs font-mono text-[#1E3A8A]">
+        <div className="px-4 py-2.5 bg-[#F0EDE6] border border-[#C8C1B2] rounded-[2px] text-xs font-mono text-[#141413]">
           {runtimeMessage}
         </div>
       )}
 
-      {/* Quick Presets */}
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="text-slate-500 font-medium mr-1">Insert Python template:</span>
-        {SNIPPET_PRESETS.map((preset) => (
-          <button
-            key={preset.label}
-            type="button"
-            onClick={() => {
-              setNewCellTitle(preset.title);
-              setNewCellCode(preset.code);
-              setShowNew(true);
-            }}
-            className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-          >
-            {preset.label}
-          </button>
-        ))}
-      </div>
+      {/* Template Selector + Bridge Bindings */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-[#6E6A62] font-medium mr-1">Insert Python template</span>
+          {SNIPPET_PRESETS.map((preset) => (
+            <button
+              key={preset.label}
+              type="button"
+              onClick={() => {
+                setNewCellTitle(preset.title);
+                setNewCellCode(preset.code);
+                setShowNew(true);
+              }}
+              className="px-3 py-1.5 bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] text-[#141413] rounded-[2px] transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
 
-      <details className="bg-slate-50 border border-slate-200 rounded-md px-4 py-2.5 text-xs">
-        <summary className="font-mono font-medium text-slate-700 cursor-pointer">
-          View available bio_os Python bridge bindings
-        </summary>
-        <pre className="mt-2 font-mono text-[11px] text-slate-600 whitespace-pre-wrap leading-relaxed">
-          {buildPyodidePreludeDocs()}
-        </pre>
-      </details>
+        <details className="border-t border-b border-[#DCD7CC] py-2.5 text-xs">
+          <summary className="font-mono font-medium text-[#43413D] cursor-pointer hover:text-[#141413]">
+            View available bio_os Python bridge bindings
+          </summary>
+          <pre className="mt-2.5 font-mono text-[11px] text-[#43413D] whitespace-pre-wrap leading-relaxed bg-[#FFFEFC] border border-[#DCD7CC] p-4 rounded-[2px]">
+            {buildPyodidePreludeDocs()}
+          </pre>
+        </details>
+      </section>
 
       {showNew && (
-        <form onSubmit={handleAddAndRun} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+        <form onSubmit={handleAddAndRun} className="bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] p-5 space-y-3">
           <div className="flex flex-wrap items-center gap-3">
             <input
               type="text"
               aria-label="New cell title"
               value={newCellTitle}
               onChange={(e) => setNewCellTitle(e.target.value)}
-              className="flex-1 min-w-[220px] px-3 py-1.5 text-sm font-medium bg-slate-50 border border-slate-200 rounded-md"
+              className="flex-1 min-w-[220px] px-3 py-1.5 font-display text-base bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
-            <label className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-600">
-              seed:
+            <label className="inline-flex items-center gap-1.5 text-xs font-mono text-[#6E6A62]">
+              seed
               <input
                 type="number"
                 value={newCellSeed}
                 onChange={(e) => setNewCellSeed(Number(e.target.value) || 42)}
-                className="w-20 px-2 py-1 bg-slate-50 border border-slate-200 rounded"
+                className="w-20 px-2 py-1 bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
               />
             </label>
           </div>
@@ -269,20 +274,20 @@ export function NotebookView({
             spellCheck={false}
             value={newCellCode}
             onChange={(e) => setNewCellCode(e.target.value)}
-            className="w-full p-3.5 font-mono text-xs bg-[#0F172A] text-slate-100 rounded-md border border-slate-700"
+            className="w-full p-4 font-mono text-xs leading-[1.7] bg-[#141413] text-[#F7F5F0] rounded-[2px]"
           />
-          <div className="flex justify-end gap-2">
+          <div className="flex justify-end gap-3">
             <button
               type="button"
               onClick={() => setShowNew(false)}
-              className="px-3 py-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+              className="px-3 py-1.5 text-xs text-[#6E6A62] hover:text-[#141413] cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={isWorking}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded-md cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] disabled:bg-[#C8C1B2] rounded-[2px] cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
               Run in Pyodide &amp; Log
@@ -291,37 +296,39 @@ export function NotebookView({
         </form>
       )}
 
-      {/* Existing Cells */}
-      <div className="space-y-5">
+      {/* Literary Code Cells */}
+      <div className="space-y-8">
         {project.notebookCells.map((cell, idx) => {
           const draft = getDraft(cell);
           const isThisRunning = runningCellId === cell.id;
           return (
-            <div key={cell.id} className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <span className="font-mono text-xs text-slate-400 tabular-nums">In [{idx + 1}]</span>
+            <article key={cell.id} className="border-t border-[#DCD7CC] pt-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-baseline gap-3 min-w-0 flex-1">
+                  <span className="font-mono text-xs text-[#8F897D] tabular-nums shrink-0">
+                    In [{idx + 1}]
+                  </span>
                   <input
                     type="text"
                     aria-label={`Title for ${cell.id}`}
                     value={draft.title}
                     onChange={(e) => updateDraft(cell.id, 'title', e.target.value, cell)}
-                    className="bg-transparent text-sm font-semibold text-slate-900 focus:outline-none focus:underline min-w-[200px] flex-1"
+                    className="bg-transparent font-display text-[19px] font-medium text-[#141413] focus:outline-none focus:underline min-w-[220px] flex-1"
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
-                  <label className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-500">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-mono text-[#6E6A62]">
                     seed
                     <input
                       type="number"
                       aria-label={`Random seed for ${cell.id}`}
                       value={draft.seed}
                       onChange={(e) => updateDraft(cell.id, 'seed', Number(e.target.value) || 42, cell)}
-                      className="w-14 px-1.5 py-0.5 bg-white border border-slate-200 rounded text-slate-800"
+                      className="w-16 px-2 py-1 bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
                     />
                   </label>
                   {cell.codeHash && (
-                    <span className="text-[11px] font-mono text-slate-400" title={cell.codeHash}>
+                    <span className="text-[11px] font-mono text-[#8F897D]" title={cell.codeHash}>
                       sha:{cell.codeHash.slice(0, 8)}
                     </span>
                   )}
@@ -329,9 +336,9 @@ export function NotebookView({
                     <button
                       type="button"
                       onClick={() => onInspectNode(cell.generatedNodeId!)}
-                      className="inline-flex items-center gap-1 text-xs font-mono font-medium text-[#0F766E] hover:underline cursor-pointer"
+                      className="inline-flex items-center gap-1 text-xs font-mono font-medium text-[#115E49] hover:underline cursor-pointer"
                     >
-                      Logged [{cell.generatedNodeId}]
+                      [{cell.generatedNodeId}]
                       <ArrowRight className="w-3 h-3" />
                     </button>
                   )}
@@ -339,7 +346,7 @@ export function NotebookView({
                     type="button"
                     disabled={isWorking}
                     onClick={() => executeInPyodide(cell.id, draft.title, draft.code, draft.seed)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] disabled:bg-[#C8C1B2] rounded-[2px] transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <Play className="w-3 h-3" />
                     {isThisRunning ? 'Running…' : 'Run Cell'}
@@ -347,61 +354,63 @@ export function NotebookView({
                 </div>
               </div>
 
-              <div className="p-4 bg-[#0F172A]">
+              {/* Obsidian Ink Code Plate */}
+              <div className="p-5 bg-[#141413] rounded-[2px]">
                 <textarea
                   aria-label={`Code editor for ${cell.title}`}
                   rows={Math.max(4, draft.code.split('\n').length)}
                   spellCheck={false}
                   value={draft.code}
                   onChange={(e) => updateDraft(cell.id, 'code', e.target.value, cell)}
-                  className="w-full font-mono text-xs leading-relaxed bg-transparent text-slate-100 focus:outline-none resize-y"
+                  className="w-full font-mono text-xs leading-[1.7] bg-transparent text-[#F7F5F0] focus:outline-none resize-y"
                 />
               </div>
 
+              {/* Archival Vellum Output Plate */}
               {(cell.stdout || cell.stderr || cell.table || cell.figureDataUrl) && (
-                <div className="border-t border-slate-200 p-4 space-y-4 bg-white">
+                <div className="bg-[#FFFEFC] border border-[#DCD7CC] rounded-[2px] p-5 space-y-4">
                   {cell.stdout && (
-                    <div className="flex items-start gap-2">
-                      <Terminal className="w-3.5 h-3.5 text-slate-400 mt-0.5 shrink-0" />
-                      <pre className="font-mono text-xs whitespace-pre-wrap leading-relaxed text-slate-700">
+                    <div className="flex items-start gap-2.5">
+                      <Terminal className="w-3.5 h-3.5 text-[#8F897D] mt-0.5 shrink-0" />
+                      <pre className="font-mono text-xs whitespace-pre-wrap leading-relaxed text-[#43413D]">
                         {cell.stdout}
                       </pre>
                     </div>
                   )}
 
                   {cell.stderr && (
-                    <pre className="font-mono text-xs whitespace-pre-wrap leading-relaxed text-rose-700 bg-rose-50 border border-rose-200 rounded p-3">
+                    <pre className="font-mono text-xs whitespace-pre-wrap leading-relaxed text-[#9B2C2C] bg-[#FAEDED] border border-[#E0B4B4] rounded-[2px] p-3">
                       {cell.stderr}
                     </pre>
                   )}
 
                   {cell.figureDataUrl && (
-                    <div className="border border-slate-200 rounded-md p-3 bg-white inline-block max-w-full">
+                    <div className="border border-[#DCD7CC] rounded-[2px] p-3 bg-[#FFFEFC] inline-block max-w-full">
                       <img
                         src={cell.figureDataUrl}
                         alt={`Matplotlib figure output from ${cell.title}`}
-                        className="max-w-full h-auto rounded"
+                        className="max-w-full h-auto"
                       />
                     </div>
                   )}
 
                   {cell.table && (
-                    <div className="overflow-x-auto border border-slate-200 rounded-md">
+                    <div className="overflow-x-auto">
                       <table className="w-full text-left border-collapse text-xs">
                         <thead>
-                          <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                          <tr className="border-b border-[#141413] text-[#6E6A62]">
                             {cell.table.columns.map((col) => (
-                              <th key={col} className="py-2 px-3 font-medium">
+                              <th key={col} className="py-2 pr-4 font-normal">
                                 {col}
                               </th>
                             ))}
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                        <tbody className="divide-y divide-[#DCD7CC] font-mono tabular-nums">
                           {cell.table.rows.map((row, rIdx) => (
-                            <tr key={rIdx} className="hover:bg-slate-50">
+                            <tr key={rIdx} className="hover:bg-[#F7F5F0]/70">
                               {row.map((val, cIdx) => (
-                                <td key={cIdx} className="py-2 px-3 text-slate-800 whitespace-nowrap">
+                                <td key={cIdx} className="py-2 pr-4 text-[#141413] whitespace-nowrap">
                                   {String(val)}
                                 </td>
                               ))}
@@ -416,14 +425,14 @@ export function NotebookView({
                     <button
                       type="button"
                       onClick={onNavigateVisuals}
-                      className="text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                      className="text-xs font-medium text-[#1B3F6E] hover:underline cursor-pointer"
                     >
                       Open interactive {cell.chartKind} plot in Visuals →
                     </button>
                   )}
                 </div>
               )}
-            </div>
+            </article>
           );
         })}
       </div>

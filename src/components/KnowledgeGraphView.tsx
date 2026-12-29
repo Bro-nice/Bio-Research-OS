@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
-  GitBranch,
   Lock,
   Maximize2,
   Plus,
@@ -55,18 +54,18 @@ const NODE_META: Record<
   GraphNodeType,
   { title: string; fill: string; stroke: string; text: string }
 > = {
-  project: { title: 'Project', fill: '#EFF6FF', stroke: '#1D4ED8', text: '#1E3A8A' },
-  dataset: { title: 'Dataset', fill: '#F0FDFA', stroke: '#0F766E', text: '#134E4A' },
-  task: { title: 'Task', fill: '#F8FAFC', stroke: '#475569', text: '#0F172A' },
-  result: { title: 'Result', fill: '#EEF2FF', stroke: '#3730A3', text: '#312E81' },
-  claim: { title: 'Claim', fill: '#FFFBEB', stroke: '#B45309', text: '#78350F' },
-  publication: { title: 'Publication', fill: '#F1F5F9', stroke: '#334155', text: '#0F172A' },
+  project: { title: 'Project', fill: '#FFFEFC', stroke: '#1B3F6E', text: '#1B3F6E' },
+  dataset: { title: 'Dataset', fill: '#FFFEFC', stroke: '#115E49', text: '#115E49' },
+  task: { title: 'Task', fill: '#F7F5F0', stroke: '#6E6A62', text: '#43413D' },
+  result: { title: 'Result', fill: '#FFFEFC', stroke: '#141413', text: '#141413' },
+  claim: { title: 'Claim', fill: '#FAF6EC', stroke: '#8F5808', text: '#8F5808' },
+  publication: { title: 'Publication', fill: '#F0EDE6', stroke: '#43413D', text: '#43413D' },
 };
 
-const EPISTEMIC_STYLE: Record<EpistemicStatus, { label: string; stroke: string; fill: string; text: string }> = {
-  VALID: { label: 'VALID', stroke: '#0F766E', fill: '#CCFBF1', text: '#115E59' },
-  STALE: { label: 'STALE', stroke: '#B45309', fill: '#FEF3C7', text: '#92400E' },
-  INVALIDATED: { label: 'INVALID', stroke: '#BE123C', fill: '#FFE4E6', text: '#9F1239' },
+const EPISTEMIC_STYLE: Record<EpistemicStatus, { label: string; glyph: string; stroke: string; fill: string; text: string }> = {
+  VALID: { label: 'VALID', glyph: '✓', stroke: '#115E49', fill: '#EBF4F0', text: '#115E49' },
+  STALE: { label: 'STALE', glyph: '▲', stroke: '#8F5808', fill: '#FBF3E2', text: '#8F5808' },
+  INVALIDATED: { label: 'INVALID', glyph: '✕', stroke: '#9B2C2C', fill: '#FAEDED', text: '#9B2C2C' },
 };
 
 export function KnowledgeGraphView({
@@ -98,7 +97,6 @@ export function KnowledgeGraphView({
   const [assertionMaxPadj, setAssertionMaxPadj] = useState('0.05');
   const [showAddForm, setShowAddForm] = useState(false);
 
-  // Negative-result ledger form
   const [showArchiveForm, setShowArchiveForm] = useState(false);
   const [nrKind, setNrKind] = useState<NegativeResultEntry['kind']>('rejected_branch');
   const [nrTitle, setNrTitle] = useState('');
@@ -112,11 +110,11 @@ export function KnowledgeGraphView({
 
   const layout = useMemo(() => {
     const colWidth = 232;
-    const nodeWidth = 172;
-    const nodeHeight = 68;
+    const nodeWidth = 178;
+    const nodeHeight = 72;
     const padX = 24;
-    const padY = 44;
-    const rowGap = 94;
+    const padY = 48;
+    const rowGap = 98;
 
     const positions = new Map<string, { x: number; y: number }>();
     let maxRows = 1;
@@ -244,60 +242,62 @@ export function KnowledgeGraphView({
   const discarded = project.discardedBranches ?? [];
 
   return (
-    <div className="space-y-6">
-      {/* Query Bar */}
-      <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          <div>
-            <h1 className="text-xl font-semibold text-slate-900">
-              Living Causal Evidence Graph
-            </h1>
-            <p className="text-sm text-slate-600 mt-0.5">
-              Every claim binds a typed assertion to upstream hashes, parameters, and statistical lenses. Changes propagate <span className="font-mono text-xs text-[#0F766E]">VALID</span> / <span className="font-mono text-xs text-amber-700">STALE</span> / <span className="font-mono text-xs text-rose-700">INVALID</span> status automatically.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowAddForm((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              Add Claim / Paper
-            </button>
-          </div>
+    <div className="space-y-10">
+      {/* Masthead */}
+      <header className="pb-6 border-b border-[#141413] flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
+        <div className="space-y-2 max-w-2xl">
+          <h1 className="font-display text-[clamp(1.75rem,3vw,2.4rem)] font-medium tracking-[-0.02em] leading-[1.1] text-[#141413]">
+            Living Causal Evidence Graph
+          </h1>
+          <p className="text-sm text-[#43413D] leading-relaxed">
+            Every claim binds a typed assertion to upstream hashes, parameters, and statistical lenses. Changes propagate{' '}
+            <span className="font-mono text-xs text-[#115E49]">✓ VALID</span> /{' '}
+            <span className="font-mono text-xs text-[#8F5808]">▲ STALE</span> /{' '}
+            <span className="font-mono text-xs text-[#9B2C2C]">✕ INVALID</span> status automatically.
+          </p>
         </div>
+        <button
+          type="button"
+          onClick={() => setShowAddForm((prev) => !prev)}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFEFC] bg-[#1B3F6E] hover:bg-[#132F54] rounded-[2px] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          Add Claim / Paper
+        </button>
+      </header>
 
-        <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 mr-1">
-            <Search className="w-3.5 h-3.5" />
-            Graph Queries:
+      {/* Query Toolbar */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2 pb-4 border-b border-[#DCD7CC]">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#43413D] mr-2">
+            <Search className="w-3.5 h-3.5 text-[#6E6A62]" />
+            Lineage Queries
           </span>
           <button
             type="button"
             onClick={() => handleQuery('project_datasets')}
-            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            className="px-3 py-1.5 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] transition-colors whitespace-nowrap cursor-pointer"
           >
             All Datasets
           </button>
           <button
             type="button"
             onClick={() => handleQuery('parent_task')}
-            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            className="px-3 py-1.5 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] transition-colors whitespace-nowrap cursor-pointer"
           >
             Parent Task of Result
           </button>
           <button
             type="button"
             onClick={() => handleQuery('linked_publications')}
-            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            className="px-3 py-1.5 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] transition-colors whitespace-nowrap cursor-pointer"
           >
             Linked Publications
           </button>
           <button
             type="button"
             onClick={() => handleQuery('full_lineage')}
-            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            className="px-3 py-1.5 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] transition-colors whitespace-nowrap cursor-pointer"
           >
             Full Lineage Trace
           </button>
@@ -308,18 +308,18 @@ export function KnowledgeGraphView({
                 setQueryResult(null);
                 setFeedback(null);
               }}
-              className="px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+              className="px-2.5 py-1.5 text-xs font-medium text-[#6E6A62] hover:text-[#141413] underline cursor-pointer"
             >
               Clear Filter
             </button>
           )}
-          <div className="ml-auto flex items-center gap-2 text-xs text-slate-600">
-            <span>Target result:</span>
+          <div className="ml-auto flex items-center gap-2 text-xs text-[#6E6A62]">
+            <span>Target result</span>
             <select
               aria-label="Target result node for lineage query"
               value={targetNodeId}
               onChange={(e) => setTargetNodeId(e.target.value)}
-              className="px-2.5 py-1 font-mono text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-900"
+              className="px-2.5 py-1 font-mono text-xs bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             >
               {resultNodes.map((n) => (
                 <option key={n.id} value={n.id}>
@@ -332,41 +332,45 @@ export function KnowledgeGraphView({
 
         {feedback && (
           <div
-            className={`px-3.5 py-2.5 rounded-md text-xs border ${
+            className={`px-4 py-2.5 rounded-[2px] text-xs border ${
               feedback.tone === 'error'
-                ? 'bg-rose-50 border-rose-200 text-rose-800'
-                : 'bg-slate-50 border-slate-200 text-slate-700'
+                ? 'bg-[#FAEDED] border-[#E0B4B4] text-[#9B2C2C]'
+                : 'bg-[#F0EDE6] border-[#DCD7CC] text-[#141413]'
             }`}
           >
             {feedback.text}
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Add Claim / Publication Form (with optional Typed Claim Assertion) */}
+      {/* Add Claim / Publication Drawer Form */}
       {showAddForm && (
         <form
           onSubmit={handleCreateNode}
-          className="bg-white border border-slate-200 rounded-lg p-5 grid grid-cols-1 md:grid-cols-2 gap-4"
+          className="bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] p-6 grid grid-cols-1 md:grid-cols-2 gap-4"
         >
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <div className="md:col-span-2 pb-2 border-b border-[#DCD7CC]">
+            <h2 className="font-display text-lg font-medium text-[#141413]">Record Evidence Node</h2>
+          </div>
+
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Entity Type</span>
             <select
               value={newType}
               onChange={(e) => setNewType(e.target.value as 'claim' | 'publication')}
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             >
               <option value="claim">Scientific Claim (DERIVED_FROM)</option>
               <option value="publication">Publication / Literature (CITED_BY)</option>
             </select>
           </label>
 
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
             <span>Link Supporting Evidence Node</span>
             <select
               value={newEvidenceId}
               onChange={(e) => setNewEvidenceId(e.target.value)}
-              className="px-3 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             >
               {project.nodes.map((n) => (
                 <option key={n.id} value={n.id}>
@@ -376,7 +380,7 @@ export function KnowledgeGraphView({
             </select>
           </label>
 
-          <label className="flex flex-col gap-1 text-xs text-slate-600 md:col-span-2">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62] md:col-span-2">
             <span>{newType === 'claim' ? 'Claim Headline' : 'Citation Title'}</span>
             <input
               type="text"
@@ -387,25 +391,25 @@ export function KnowledgeGraphView({
                   ? 'e.g., EGFR upregulation exceeds 2-fold in treated replicates'
                   : 'e.g., Ryan et al., Cell Reports 2022 — KRAS G12C adaptation'
               }
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
 
-          <label className="flex flex-col gap-1 text-xs text-slate-600 md:col-span-2">
+          <label className="flex flex-col gap-1 text-xs text-[#6E6A62] md:col-span-2">
             <span>Evidence-Grounded Description</span>
             <textarea
               rows={2}
               value={newDescription}
               onChange={(e) => setNewDescription(e.target.value)}
               placeholder="Summarize the claim or paper relevance with explicit dataset/result references."
-              className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-md"
+              className="px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             />
           </label>
 
           {newType === 'claim' && (
-            <div className="md:col-span-2 p-3.5 bg-slate-50 border border-slate-200 rounded-md space-y-2.5">
-              <div className="text-xs font-semibold text-slate-700">
-                Optional Typed Claim Assertion (enables automatic invalidation)
+            <div className="md:col-span-2 pt-3 border-t border-[#DCD7CC] space-y-2.5">
+              <div className="text-xs font-medium text-[#141413]">
+                Optional Typed Assertion (enables automatic upstream invalidation)
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                 <input
@@ -413,12 +417,12 @@ export function KnowledgeGraphView({
                   value={assertionTarget}
                   onChange={(e) => setAssertionTarget(e.target.value)}
                   placeholder="Gene (e.g. DUSP6) or QC"
-                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px]"
                 />
                 <select
                   value={assertionMetric}
                   onChange={(e) => setAssertionMetric(e.target.value as ClaimAssertion['metric'])}
-                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px]"
                 >
                   <option value="log2FC">log2FC</option>
                   <option value="padj">padj</option>
@@ -429,7 +433,7 @@ export function KnowledgeGraphView({
                 <select
                   value={assertionOp}
                   onChange={(e) => setAssertionOp(e.target.value as ClaimAssertion['op'])}
-                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px]"
                 >
                   <option value=">">&gt;</option>
                   <option value=">=">&gt;=</option>
@@ -442,7 +446,7 @@ export function KnowledgeGraphView({
                   value={assertionValue}
                   onChange={(e) => setAssertionValue(e.target.value)}
                   placeholder="Threshold"
-                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px]"
                 />
                 <input
                   type="number"
@@ -450,7 +454,7 @@ export function KnowledgeGraphView({
                   value={assertionMaxPadj}
                   onChange={(e) => setAssertionMaxPadj(e.target.value)}
                   placeholder="max padj"
-                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px]"
                 />
               </div>
             </div>
@@ -458,40 +462,40 @@ export function KnowledgeGraphView({
 
           {newType === 'publication' && (
             <>
-              <label className="flex flex-col gap-1 text-xs text-slate-600">
+              <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
                 <span>DOI</span>
                 <input
                   type="text"
                   value={newDoi}
                   onChange={(e) => setNewDoi(e.target.value)}
                   placeholder="10.1038/..."
-                  className="px-3 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-md"
+                  className="px-3 py-2 text-sm font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px]"
                 />
               </label>
-              <label className="flex flex-col gap-1 text-xs text-slate-600">
+              <label className="flex flex-col gap-1 text-xs text-[#6E6A62]">
                 <span>PMID</span>
                 <input
                   type="text"
                   value={newPmid}
                   onChange={(e) => setNewPmid(e.target.value)}
                   placeholder="31915379"
-                  className="px-3 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-md"
+                  className="px-3 py-2 text-sm font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px]"
                 />
               </label>
             </>
           )}
 
-          <div className="md:col-span-2 flex items-center justify-end gap-3">
+          <div className="md:col-span-2 flex items-center justify-end gap-3 pt-2">
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
-              className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+              className="px-4 py-2 text-xs font-medium text-[#6E6A62] hover:text-[#141413] cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+              className="px-5 py-2 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] rounded-[2px] cursor-pointer"
             >
               Commit to Graph
             </button>
@@ -499,18 +503,17 @@ export function KnowledgeGraphView({
         </form>
       )}
 
-      {/* Interactive Layered SVG Graph */}
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-          <div className="flex items-center gap-2 font-medium text-slate-800">
-            <GitBranch className="w-4 h-4 text-slate-500" />
-            Provenance Directed Acyclic Graph
+      {/* Cartographic Causal Plate */}
+      <section className="border border-[#C8C1B2] rounded-[2px] overflow-hidden">
+        <div className="px-5 py-3 border-b border-[#DCD7CC] bg-[#F0EDE6] flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="font-display italic text-[14px] text-[#141413]">
+            Plate 02 — Directed Acyclic Provenance Cartography
           </div>
-          <div className="flex items-center gap-3">
-            <span className="font-mono tabular-nums">
-              {project.nodes.length} entities · {project.edges.length} relationships
+          <div className="flex items-center gap-4">
+            <span className="font-mono tabular-nums text-[#6E6A62]">
+              {project.nodes.length} entities · {project.edges.length} edges
             </span>
-            <div className="inline-flex items-center gap-1 border border-slate-200 bg-white rounded-md p-0.5">
+            <div className="inline-flex items-center gap-0.5 border border-[#C8C1B2] bg-[#FFFEFC] rounded-[2px] p-0.5">
               <button
                 type="button"
                 aria-label="Zoom out graph"
@@ -520,11 +523,11 @@ export function KnowledgeGraphView({
                     Math.max(0.5, Number(((zoomMode === 'fit' ? fitScale : prev) - 0.15).toFixed(2)))
                   );
                 }}
-                className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100 cursor-pointer"
+                className="p-1 text-[#43413D] hover:text-[#141413] hover:bg-[#F0EDE6] cursor-pointer"
               >
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
-              <span className="px-1.5 font-mono text-[11px] tabular-nums text-slate-700">
+              <span className="px-2 font-mono text-[11px] tabular-nums text-[#141413]">
                 {Math.round(effectiveScale * 100)}%
               </span>
               <button
@@ -536,7 +539,7 @@ export function KnowledgeGraphView({
                     Math.min(1.6, Number(((zoomMode === 'fit' ? fitScale : prev) + 0.15).toFixed(2)))
                   );
                 }}
-                className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100 cursor-pointer"
+                className="p-1 text-[#43413D] hover:text-[#141413] hover:bg-[#F0EDE6] cursor-pointer"
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
@@ -545,8 +548,8 @@ export function KnowledgeGraphView({
                 aria-label="Fit graph to view"
                 title="Fit entire DAG to container width"
                 onClick={() => setZoomMode('fit')}
-                className={`inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium rounded cursor-pointer ${
-                  zoomMode === 'fit' ? 'bg-blue-50 text-[#1D4ED8]' : 'text-slate-600 hover:bg-slate-100'
+                className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                  zoomMode === 'fit' ? 'bg-[#141413] text-[#FFFEFC]' : 'text-[#43413D] hover:bg-[#F0EDE6]'
                 }`}
               >
                 <Maximize2 className="w-3 h-3" />
@@ -556,7 +559,7 @@ export function KnowledgeGraphView({
           </div>
         </div>
 
-        <div ref={graphContainerRef} className="overflow-x-auto bg-[#FAFCFF] p-3">
+        <div ref={graphContainerRef} className="overflow-x-auto archival-draft-grid p-4">
           <svg
             width={Math.round(layout.width * effectiveScale)}
             height={Math.round(layout.height * effectiveScale)}
@@ -575,7 +578,7 @@ export function KnowledgeGraphView({
                 markerHeight="6"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="#94A3B8" />
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#6E6A62" />
               </marker>
             </defs>
 
@@ -585,7 +588,10 @@ export function KnowledgeGraphView({
                 x={layout.padX + idx * layout.colWidth + layout.nodeWidth / 2}
                 y={24}
                 textAnchor="middle"
-                className="fill-slate-500 text-[11px] font-semibold"
+                fill="#43413D"
+                fontSize={12}
+                fontFamily="Fraunces, Georgia, serif"
+                fontStyle="italic"
               >
                 {NODE_META[col].title}s
               </text>
@@ -605,31 +611,33 @@ export function KnowledgeGraphView({
                 !queryResult || (highlightedIds.has(edge.sourceId) && highlightedIds.has(edge.targetId));
 
               return (
-                <g key={edge.id} opacity={isHighlighted ? 1 : 0.16}>
+                <g key={edge.id} opacity={isHighlighted ? 1 : 0.14}>
                   <path
                     d={`M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`}
                     fill="none"
-                    stroke={isHighlighted ? '#64748B' : '#CBD5E1'}
-                    strokeWidth={queryResult && isHighlighted ? 2 : 1.25}
+                    stroke={isHighlighted ? '#6E6A62' : '#C8C1B2'}
+                    strokeWidth={queryResult && isHighlighted ? 1.8 : 1.1}
                     markerEnd="url(#kg-arrow)"
                   />
                   {queryResult && isHighlighted && (
                     <g transform={`translate(${midX}, ${(y1 + y2) / 2})`}>
                       <rect
-                        x={-28}
+                        x={-30}
                         y={-8}
-                        width={56}
-                        height={14}
-                        rx={3}
-                        fill="#FFFFFF"
-                        stroke="#E2E8F0"
-                        strokeWidth={0.75}
+                        width={60}
+                        height={15}
+                        rx={1}
+                        fill="#FFFEFC"
+                        stroke="#C8C1B2"
+                        strokeWidth={0.8}
                       />
                       <text
                         x={0}
-                        y={2}
+                        y={2.5}
                         textAnchor="middle"
-                        className="fill-slate-700 text-[8.5px] font-mono font-medium"
+                        fill="#141413"
+                        fontSize={8.5}
+                        fontFamily="IBM Plex Mono, monospace"
                       >
                         {edge.relation}
                       </text>
@@ -651,7 +659,7 @@ export function KnowledgeGraphView({
                 <g
                   key={node.id}
                   transform={`translate(${pos.x}, ${pos.y})`}
-                  opacity={active ? 1 : 0.25}
+                  opacity={active ? 1 : 0.22}
                   className="cursor-pointer"
                   onClick={() => onInspectNode(node.id)}
                   role="button"
@@ -667,36 +675,68 @@ export function KnowledgeGraphView({
                   <rect
                     width={layout.nodeWidth}
                     height={layout.nodeHeight}
-                    rx={6}
+                    rx={2}
                     fill={meta.fill}
                     stroke={ep ? ep.stroke : meta.stroke}
-                    strokeWidth={ep && node.epistemic?.status !== 'VALID' ? 2.2 : queryResult && active ? 2 : 1.2}
+                    strokeWidth={ep && node.epistemic?.status !== 'VALID' ? 2 : queryResult && active ? 1.8 : 1.05}
                   />
-                  <text x={10} y={20} className="font-mono text-[10px] font-semibold" fill={meta.text}>
+                  {/* Tiny archival corner registration tick */}
+                  <line x1={0} y1={0} x2={7} y2={0} stroke={ep ? ep.stroke : meta.stroke} strokeWidth={2.5} />
+                  <text
+                    x={11}
+                    y={21}
+                    fontFamily="IBM Plex Mono, monospace"
+                    fontSize={9.5}
+                    fontWeight={600}
+                    fill={meta.text}
+                  >
                     {node.id}
                   </text>
-                  <text x={10} y={39} className="text-[11px] font-medium" fill="#0F172A">
+                  <text
+                    x={11}
+                    y={41}
+                    fontFamily="DM Sans, sans-serif"
+                    fontSize={11.5}
+                    fontWeight={500}
+                    fill="#141413"
+                  >
                     {shortLabel}
                   </text>
                   {ep ? (
-                    <g transform={`translate(${layout.nodeWidth - 54}, 8)`}>
-                      <rect width={46} height={15} rx={3} fill={ep.fill} stroke={ep.stroke} strokeWidth={0.6} />
-                      <text x={23} y={10.5} textAnchor="middle" fontSize={8} fontFamily="monospace" fontWeight={700} fill={ep.text}>
-                        {ep.label}
+                    <g transform={`translate(${layout.nodeWidth - 62}, 8)`}>
+                      <rect width={54} height={16} rx={1} fill={ep.fill} stroke={ep.stroke} strokeWidth={0.6} />
+                      <text
+                        x={27}
+                        y={11}
+                        textAnchor="middle"
+                        fontSize={8}
+                        fontFamily="IBM Plex Mono, monospace"
+                        fontWeight={600}
+                        fill={ep.text}
+                      >
+                        {ep.glyph} {ep.label}
                       </text>
                     </g>
                   ) : node.provenance.immutable ? (
                     <text
                       x={layout.nodeWidth - 10}
-                      y={20}
+                      y={21}
                       textAnchor="end"
-                      className="text-[9px] font-mono fill-slate-500"
+                      fontFamily="IBM Plex Mono, monospace"
+                      fontSize={8.5}
+                      fill="#8F897D"
                     >
                       LOCK
                     </text>
                   ) : null}
                   {node.epistemic?.delta !== undefined && (
-                    <text x={10} y={56} className="font-mono text-[9px] fill-slate-600">
+                    <text
+                      x={11}
+                      y={59}
+                      fontFamily="IBM Plex Mono, monospace"
+                      fontSize={9}
+                      fill="#6E6A62"
+                    >
                       Δ {node.epistemic.delta >= 0 ? '+' : ''}{node.epistemic.delta}
                     </text>
                   )}
@@ -705,74 +745,75 @@ export function KnowledgeGraphView({
             })}
           </svg>
         </div>
-      </div>
+      </section>
 
-      {/* Queryable Entity Table with Epistemic Status & Immutability Guard */}
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-900">
-            {queryResult ? queryResult.label : 'All Knowledge Graph Entities'}
+      {/* Ruled Entity Accession Table */}
+      <section className="space-y-2">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 pb-3 border-b border-[#141413]">
+          <h2 className="font-display text-[22px] font-medium text-[#141413]">
+            {queryResult ? queryResult.label : 'Knowledge Graph Entities'}
           </h2>
-          <span className="text-xs font-mono text-slate-500">
+          <span className="text-xs font-mono text-[#6E6A62]">
             Results and tasks are append-only (immutable)
           </span>
         </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 text-xs font-medium text-slate-500">
-                <th className="py-2.5 px-4">ID</th>
-                <th className="py-2.5 px-4">Type</th>
-                <th className="py-2.5 px-4">Epistemic</th>
-                <th className="py-2.5 px-4">Entity</th>
-                <th className="py-2.5 px-4">Source / DOI</th>
-                <th className="py-2.5 px-4 text-right">Actions</th>
+              <tr className="border-b border-[#DCD7CC] text-xs text-[#6E6A62]">
+                <th className="py-2.5 pr-4 font-normal">ID</th>
+                <th className="py-2.5 pr-4 font-normal">Type</th>
+                <th className="py-2.5 pr-4 font-normal">Epistemic</th>
+                <th className="py-2.5 pr-4 font-normal">Entity</th>
+                <th className="py-2.5 pr-4 font-normal">Source / DOI</th>
+                <th className="py-2.5 text-right font-normal">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
+            <tbody className="divide-y divide-[#DCD7CC] text-xs">
               {(queryResult ? queryResult.nodes : project.nodes).map((node) => {
                 const ep = node.epistemic ? EPISTEMIC_STYLE[node.epistemic.status] : null;
                 return (
-                  <tr key={node.id} className="hover:bg-slate-50">
-                    <td className="py-2.5 px-4 font-mono font-medium text-slate-900 whitespace-nowrap">
+                  <tr key={node.id} className="hover:bg-[#FFFEFC]/70 transition-colors">
+                    <td className="py-3 pr-4 font-mono font-medium text-[#141413] whitespace-nowrap">
                       {node.id}
                     </td>
-                    <td className="py-2.5 px-4 capitalize text-slate-600 whitespace-nowrap">
+                    <td className="py-3 pr-4 capitalize text-[#43413D] whitespace-nowrap">
                       {node.type}
                     </td>
-                    <td className="py-2.5 px-4 whitespace-nowrap">
+                    <td className="py-3 pr-4 whitespace-nowrap">
                       {ep ? (
                         <span
                           title={node.epistemic?.reason}
                           className="font-mono text-[11px] font-semibold"
                           style={{ color: ep.text }}
                         >
-                          {ep.label}
+                          {ep.glyph} {ep.label}
                           {node.epistemic?.delta !== undefined && (
-                            <span className="text-slate-500 font-normal ml-1">
-                              (Δ{node.epistemic.delta >= 0 ? '+' : ''}{node.epistemic.delta})
+                            <span className="text-[#6E6A62] font-normal ml-1.5">
+                              Δ{node.epistemic.delta >= 0 ? '+' : ''}{node.epistemic.delta}
                             </span>
                           )}
                         </span>
                       ) : (
-                        <span className="text-slate-400 font-mono">—</span>
+                        <span className="text-[#8F897D] font-mono">—</span>
                       )}
                     </td>
-                    <td className="py-2.5 px-4">
-                      <div className="font-medium text-slate-900">{node.label}</div>
-                      <div className="text-slate-500 truncate max-w-[380px]">
+                    <td className="py-3 pr-4">
+                      <div className="font-medium text-[#141413]">{node.label}</div>
+                      <div className="text-[#6E6A62] truncate max-w-[380px] mt-0.5">
                         {node.epistemic?.reason || node.description}
                       </div>
                     </td>
-                    <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
+                    <td className="py-3 pr-4 font-mono text-[#6E6A62] whitespace-nowrap">
                       {node.doi ? `DOI:${node.doi}` : node.provenance.sourceFile ?? '—'}
                     </td>
-                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                    <td className="py-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-3">
                         <button
                           type="button"
                           onClick={() => onInspectNode(node.id)}
-                          className="font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                          className="font-medium text-[#1B3F6E] hover:underline cursor-pointer"
                         >
                           Trace
                         </button>
@@ -785,11 +826,7 @@ export function KnowledgeGraphView({
                               ? 'Protected by immutable provenance guard'
                               : 'Remove entity'
                           }
-                          className={`inline-flex items-center gap-1 cursor-pointer ${
-                            node.provenance.immutable
-                              ? 'text-slate-400 hover:text-rose-700'
-                              : 'text-slate-500 hover:text-rose-700'
-                          }`}
+                          className="text-[#8F897D] hover:text-[#9B2C2C] cursor-pointer transition-colors"
                         >
                           {node.provenance.immutable ? (
                             <Lock className="w-3.5 h-3.5" />
@@ -805,26 +842,24 @@ export function KnowledgeGraphView({
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
 
-      {/* Negative-Result & Discarded-Branch Ledger */}
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Archive className="w-4 h-4 text-slate-600" />
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900">
-                Negative-Result &amp; Discarded-Branch Ledger ({discarded.length})
-              </h2>
-              <p className="text-xs text-slate-500">
-                Permanently archives failed QC runs, null hypotheses, and rejected branches to combat publication bias.
-              </p>
-            </div>
+      {/* Negative-Result & Discarded-Branch Ledger Appendix */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-[#141413]">
+          <div className="space-y-1">
+            <h2 className="font-display text-[22px] font-medium text-[#141413] inline-flex items-center gap-2.5">
+              <Archive className="w-4 h-4 text-[#6E6A62]" />
+              Negative-Result &amp; Discarded-Branch Ledger ({discarded.length})
+            </h2>
+            <p className="text-xs text-[#6E6A62]">
+              Permanently archives failed QC runs, null hypotheses, and rejected branches to combat publication bias.
+            </p>
           </div>
           <button
             type="button"
             onClick={() => setShowArchiveForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-md cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] cursor-pointer transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
             Archive Entry
@@ -832,11 +867,11 @@ export function KnowledgeGraphView({
         </div>
 
         {showArchiveForm && (
-          <form onSubmit={handleArchiveSubmit} className="p-4 border-b border-slate-200 bg-slate-50/70 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <form onSubmit={handleArchiveSubmit} className="p-5 bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             <select
               value={nrKind}
               onChange={(e) => setNrKind(e.target.value as NegativeResultEntry['kind'])}
-              className="px-3 py-2 bg-white border border-slate-200 rounded-md"
+              className="px-3 py-2 bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] text-[#141413]"
             >
               <option value="rejected_branch">rejected_branch</option>
               <option value="null_hypothesis">null_hypothesis</option>
@@ -848,7 +883,7 @@ export function KnowledgeGraphView({
               value={nrTitle}
               onChange={(e) => setNrTitle(e.target.value)}
               placeholder="Title (e.g. Null response in BRCA1 locus)"
-              className="px-3 py-2 bg-white border border-slate-200 rounded-md md:col-span-2"
+              className="px-3 py-2 bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] md:col-span-2"
             />
             <textarea
               rows={2}
@@ -856,7 +891,7 @@ export function KnowledgeGraphView({
               value={nrRationale}
               onChange={(e) => setNrRationale(e.target.value)}
               placeholder="Document why this hypothesis/branch failed or was discarded..."
-              className="px-3 py-2 bg-white border border-slate-200 rounded-md md:col-span-2"
+              className="px-3 py-2 bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] md:col-span-2"
             />
             <div className="flex flex-col gap-2">
               <input
@@ -864,11 +899,11 @@ export function KnowledgeGraphView({
                 value={nrEvidence}
                 onChange={(e) => setNrEvidence(e.target.value)}
                 placeholder="Evidence IDs (comma sep, e.g. RES-003)"
-                className="px-3 py-2 font-mono bg-white border border-slate-200 rounded-md"
+                className="px-3 py-2 font-mono bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px]"
               />
               <button
                 type="submit"
-                className="px-3 py-2 font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+                className="px-3 py-2 font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] rounded-[2px] cursor-pointer"
               >
                 Commit to Ledger
               </button>
@@ -876,29 +911,27 @@ export function KnowledgeGraphView({
           </form>
         )}
 
-        <div className="divide-y divide-slate-100">
+        <div className="divide-y divide-[#DCD7CC] border-b border-[#DCD7CC]">
           {discarded.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500">
+            <div className="py-8 text-center text-xs text-[#6E6A62]">
               No discarded branches or null hypotheses archived yet.
             </div>
           ) : (
             discarded.map((entry) => (
-              <div key={entry.id} className="px-5 py-3.5 text-xs space-y-1">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono font-semibold text-slate-900">{entry.id}</span>
-                    <span className="font-mono text-[11px] text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
-                      {entry.kind}
-                    </span>
-                    <span className="font-medium text-slate-900">{entry.title}</span>
+              <div key={entry.id} className="py-4 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div className="flex flex-wrap items-baseline gap-2.5">
+                    <span className="font-mono font-semibold text-[#141413]">{entry.id}</span>
+                    <span className="font-mono text-[11px] text-[#6E6A62]">{entry.kind}</span>
+                    <span className="font-medium text-sm text-[#141413]">{entry.title}</span>
                   </div>
-                  <span className="text-slate-500">
+                  <span className="text-[#6E6A62] font-mono text-[11px]">
                     {entry.archivedBy} · {new Date(entry.archivedAt).toLocaleDateString()}
                   </span>
                 </div>
-                <p className="text-slate-600 leading-relaxed">{entry.rationale}</p>
+                <p className="text-[#43413D] leading-relaxed max-w-3xl">{entry.rationale}</p>
                 {entry.evidenceIds.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] font-mono text-[#1D4ED8]">
+                  <div className="flex flex-wrap items-center gap-3 pt-0.5 text-[11px] font-mono text-[#1B3F6E]">
                     {entry.evidenceIds.map((ev) => (
                       <button
                         key={ev}
@@ -915,7 +948,7 @@ export function KnowledgeGraphView({
             ))
           )}
         </div>
-      </div>
+      </section>
     </div>
   );
 }
