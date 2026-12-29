@@ -1,0 +1,21 @@
+[package]
+name = "bio_rust_core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Targeted Rust hot paths (FASTQ streaming parser, SHA-256 digest, count-matrix diff) for Bio-Research OS via PyO3 and WASM."
+
+[lib]
+name = "bio_rust_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+sha2 = "0.10"
+hex = "0.4"
+pyo3 = { version = "0.22", features = ["extension-module"], optional = true }
+wasm-bindgen = { version = "0.2", optional = true }

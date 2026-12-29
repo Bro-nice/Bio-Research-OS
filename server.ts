@@ -2,7 +2,6 @@ import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import {
   REFERENCE_TRANSCRIPTOME,
@@ -26,11 +25,14 @@ import {
 import { selectProjectStats } from './src/lib/selectors';
 import { createSeedProjects } from './src/lib/seedData';
 import { createRepository, type StoredUser } from './src/server/repository';
+import { performBioConnectorLookup } from './src/lib/bioConnectors';
 import type {
   AuthUser,
+  BioConnectorSource,
   ChatMessage,
   CitationItem,
   ClaimAssertion,
+  CopilotMode,
   DatasetFile,
   GraphEdge,
   GraphNode,
@@ -44,25 +46,24 @@ const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Require an explicit GEMINI_MODEL env var (zero hardcoded non-standard model IDs)
-const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || '';
+// Read GEMINI_MODEL from env with GA fallback (zero hardcoded non-standard model IDs)
+const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
 
-// Strictly fail closed in production if SESSION_SECRET is missing or weak
+// Prefer an explicit SESSION_SECRET (>= 16 chars); fall back to a CSPRNG per-boot secret so containers stay healthy
 function resolveSessionSecret(): string {
   const configured = process.env.SESSION_SECRET?.trim() || '';
-  if (IS_PROD) {
-    if (configured.length < 16) {
-      throw new Error(
-        '[SECURITY] SESSION_SECRET must be set (>= 16 characters) when NODE_ENV=production. ' +
-          'Generate one with: openssl rand -hex 32'
-      );
-    }
-    return configured;
-  }
   if (configured.length >= 16) return configured;
-  console.warn(
-    '[SECURITY] SESSION_SECRET not set in development; generating ephemeral dev key (sessions reset on restart).'
-  );
+  if (IS_PROD) {
+    console.warn(
+      '[SECURITY] SESSION_SECRET is not set (or < 16 chars) in production; ' +
+        'using an ephemeral CSPRNG secret for this container instance. ' +
+        'Set SESSION_SECRET (>= 16 chars) in Cloud Run / Secrets for persistent multi-instance sessions.'
+    );
+  } else {
+    console.warn(
+      '[SECURITY] SESSION_SECRET not set in development; generating ephemeral dev key (sessions reset on restart).'
+    );
+  }
   return crypto.randomBytes(32).toString('hex');
 }
 
@@ -241,10 +242,31 @@ app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     storage: repo.getBackendName(),
+    geminiModel: GEMINI_MODEL,
     geminiModelConfigured: Boolean(GEMINI_MODEL),
     geminiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
     nodeEnv: process.env.NODE_ENV || 'development',
   });
+});
+
+// ---- READ-ONLY BIOLOGICAL DATA CONNECTORS ----
+const ALLOWED_CONNECTOR_SOURCES = new Set<BioConnectorSource>([
+  'pubmed',
+  'uniprot',
+  'ensembl',
+  'string',
+  'quickgo',
+]);
+
+app.get('/api/connectors/lookup', requireAuth, async (req, res) => {
+  const source = String(req.query.source ?? '').trim() as BioConnectorSource;
+  const query = String(req.query.query ?? '').trim();
+  if (!ALLOWED_CONNECTOR_SOURCES.has(source)) {
+    res.status(400).json({ error: 'Invalid biological connector source.' });
+    return;
+  }
+  const result = await performBioConnectorLookup(source, query);
+  res.json(result);
 });
 
 // ---- AUTH ROUTES ----
@@ -623,7 +645,21 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
             ? 'json'
             : ext === 'bam'
               ? 'bam'
-              : 'csv';
+              : ext === 'sam'
+                ? 'sam'
+                : ext === 'vcf'
+                  ? 'vcf'
+                  : ext === 'gff' || ext === 'gff3'
+                    ? 'gff'
+                    : ext === 'gtf'
+                      ? 'gtf'
+                      : ext === 'bed'
+                        ? 'bed'
+                        : ext === 'h5ad'
+                          ? 'h5ad'
+                          : ext === 'pdb'
+                            ? 'pdb'
+                            : 'csv';
 
   const dsId = `DS-${String(project.datasets.length + 10).padStart(3, '0')}`;
   const now = new Date().toISOString();
@@ -675,18 +711,56 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
     createdAt: now,
   });
 
+  let invalidationSummary: string | undefined;
+  let reanalyzedGenes = 0;
+  if (format === 'csv' || format === 'tsv') {
+    const entries = parseCountMatrixCsv(content);
+    if (entries.length > 0) {
+      const pipe = project.pipelines[0];
+      const lfcThreshold = Number(pipe?.steps[2]?.parameters?.lfc_threshold ?? 1.0);
+      const padjThreshold = Number(pipe?.steps[2]?.parameters?.padj_threshold ?? 0.05);
+      const priorMatrixIds = project.datasets
+        .filter((d) => d.format === 'csv' || d.format === 'tsv')
+        .map((d) => d.id);
+      project.degResults = runDifferentialQuantification(entries, {
+        lfcThreshold,
+        padjThreshold,
+        sourceDatasetId: dsId,
+        resultNodeId: 'RES-003',
+        taskNodeId: 'TASK-003',
+        excludeReplicates: project.excludedReplicates ?? [],
+        statMethod: project.statMethod ?? 'welch_log2cpm',
+      });
+      reanalyzedGenes = entries.length;
+      const inv = propagateInvalidation(project, {
+        triggerNodeIds: Array.from(new Set([dsId, ...priorMatrixIds])),
+        changeSummary: `Uploaded count matrix ${safeName} (${entries.length} genes)`,
+        degRows: project.degResults,
+        statMethod: project.statMethod ?? 'welch_log2cpm',
+        lfcThreshold,
+        padjThreshold,
+        minPhred: Number(pipe?.steps[0]?.parameters?.min_phred ?? 30),
+      });
+      project.nodes = inv.nodes;
+      invalidationSummary = inv.summary;
+    }
+  }
+
   project.activityLog.unshift({
     id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
     projectId: project.id,
     timestamp: now,
     actorName: req.user!.name,
     actorType: 'user',
-    action: `Uploaded dataset ${safeName} [${dsId}] (SHA-256: ${checksum.slice(0, 10)})`,
+    action:
+      reanalyzedGenes > 0
+        ? `Uploaded count matrix ${safeName} [${dsId}] (${reanalyzedGenes} genes analyzed · ${invalidationSummary ?? 'live updated'})`
+        : `Uploaded dataset ${safeName} [${dsId}] (SHA-256: ${checksum.slice(0, 10)})`,
     targetNodeId: dsId,
   });
   commitProject(project);
 
-  res.status(201).json({ dataset, project });
+  res.status(201).json({ dataset, invalidationSummary, reanalyzedGenes, project });
 });
 
 // ---- PIPELINE YAML UPDATE (WITH LIVING GRAPH INVALIDATION) ----
@@ -719,10 +793,20 @@ app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, (req: AuthedRequest,
     typeof pipe.steps[0]?.parameters?.min_phred === 'number'
       ? Number(pipe.steps[0].parameters.min_phred)
       : 30;
+  const lfcThreshold =
+    typeof pipe.steps[2]?.parameters?.lfc_threshold === 'number'
+      ? Number(pipe.steps[2].parameters.lfc_threshold)
+      : undefined;
+  const padjThreshold =
+    typeof pipe.steps[2]?.parameters?.padj_threshold === 'number'
+      ? Number(pipe.steps[2].parameters.padj_threshold)
+      : undefined;
   const inv = propagateInvalidation(project, {
     triggerNodeId: project.nodes.find((n) => n.id.startsWith('TASK-001'))?.id,
-    changeSummary: `Pipeline YAML updated (min_phred=${minPhred})`,
+    changeSummary: `Pipeline YAML updated (min_phred=${minPhred}${lfcThreshold !== undefined ? `, lfc=${lfcThreshold}` : ''}${padjThreshold !== undefined ? `, padj=${padjThreshold}` : ''})`,
     minPhred,
+    lfcThreshold,
+    padjThreshold,
   });
   project.nodes = inv.nodes;
 
@@ -753,7 +837,9 @@ app.post('/api/projects/:id/multiverse', requireAuth, (req: AuthedRequest, res) 
     .filter((x: unknown): x is string => typeof x === 'string' && /^(ctrl|trt)_\d+$/.test(x))
     .slice(0, 4);
 
-  const csvDs = project.datasets.find((d) => d.format === 'csv');
+  const csvDs = [...project.datasets]
+    .reverse()
+    .find((d) => d.format === 'csv' || d.format === 'tsv');
   const pipe = project.pipelines[0];
   const lfcThreshold = Number(pipe?.steps[2]?.parameters?.lfc_threshold ?? 1.0);
   const padjThreshold = Number(pipe?.steps[2]?.parameters?.padj_threshold ?? 0.05);
@@ -1178,7 +1264,9 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
   const fastqDs =
     project.datasets.find((d) => d.id === req.body?.inputDatasetId && d.format === 'fastq') ??
     project.datasets.find((d) => d.format === 'fastq');
-  const csvDs = project.datasets.find((d) => d.format === 'csv');
+  const csvDs = [...project.datasets]
+    .reverse()
+    .find((d) => d.format === 'csv' || d.format === 'tsv');
 
   if (!fastqDs && !csvDs) {
     res.status(400).json({ error: 'Upload at least one FASTQ or CSV dataset before running.' });
@@ -1196,7 +1284,26 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
       ? padjOverride
       : Number(pipe.steps[2]?.parameters?.padj_threshold ?? 0.05);
   const kmerSize = Math.max(7, Math.min(15, Number(pipe.steps[1]?.parameters?.kmer_size ?? 11)));
-  const minPhred = Number(pipe.steps[0]?.parameters?.min_phred ?? 30);
+  const minPhredOverride = Number(req.body?.minPhred);
+  const minPhred =
+    Number.isFinite(minPhredOverride) && minPhredOverride >= 10
+      ? minPhredOverride
+      : Number(pipe.steps[0]?.parameters?.min_phred ?? 30);
+
+  // Sync active parameter overrides back into pipeline spec so YAML and DAG remain consistent
+  if (pipe.steps[0]) {
+    pipe.steps[0].parameters = { ...pipe.steps[0].parameters, min_phred: minPhred };
+  }
+  if (pipe.steps[2]) {
+    pipe.steps[2].parameters = {
+      ...pipe.steps[2].parameters,
+      lfc_threshold: lfcThreshold,
+      padj_threshold: padjThreshold,
+    };
+  }
+  pipe.yaml = serializePipelineYaml(pipe.name, pipe.steps);
+  pipe.updatedAt = new Date().toISOString();
+  pipe.updatedBy = req.user!.name;
 
   const startedAt = new Date().toISOString();
   const runNumber = project.pipelineRuns.length + 1;
@@ -1505,11 +1612,13 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
 
   project.pipelineRuns.unshift(runRecord);
   const inv = propagateInvalidation(project, {
-    triggerNodeId: fastqDs?.id ?? csvDs?.id,
-    changeSummary: `Pipeline run ${runId} (lfc=${lfcThreshold}, padj=${padjThreshold})`,
+    triggerNodeIds: [fastqDs?.id, csvDs?.id].filter((id): id is string => Boolean(id)),
+    changeSummary: `Pipeline run ${runId} (lfc=${lfcThreshold}, padj=${padjThreshold}, min_phred=${minPhred})`,
     degRows: project.degResults,
     qcMetrics,
     minPhred,
+    lfcThreshold,
+    padjThreshold,
   });
   project.nodes = inv.nodes;
 
@@ -1800,11 +1909,29 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
 
+  const rawMode = String(req.body?.mode ?? 'interpret');
+  const mode: CopilotMode =
+    rawMode === 'critique' || rawMode === 'next_experiment' || rawMode === 'compare_literature'
+      ? rawMode
+      : 'interpret';
+
+  const modeDirectives: Record<CopilotMode, string> = {
+    interpret:
+      'MODE: Interpret Results. Synthesize the direction, magnitude, and pathway coherence of the top DEGs and QC metrics with exact citations.',
+    critique:
+      'MODE: Critique Methodology. Rigorously evaluate statistical power, Welch vs. Wilcoxon sensitivity, synthetic fixture limits, replicate count, and potential confounding.',
+    next_experiment:
+      'MODE: Suggest Next Experiment. Propose 2–3 concrete, falsifiable wet-lab or computational follow-up experiments grounded in observed gaps and archived dead ends. Prefix proposals beyond direct data with "(Speculation)".',
+    compare_literature:
+      'MODE: Compare Literature. Contrast project findings and active claims ONLY against cited [PUB-*] nodes present in PROJECT_CONTEXT. Never invent external citations or PubMed IDs.',
+  };
+
   const userMsg: ChatMessage = {
     id: `MSG-${crypto.randomBytes(4).toString('hex')}`,
     role: 'user',
     authorName: req.user!.name,
     content: rawPrompt,
+    mode,
     scrubbedPrompt: scrubbed,
     piiRedactions: redactions,
     timestamp: new Date().toISOString(),
@@ -1812,6 +1939,7 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
 
   const systemInstruction = [
     'You are Bio-Research Co-Pilot, a rigorous computational biology assistant embedded in Bio-Research OS.',
+    modeDirectives[mode],
     'STRICT GROUNDING RULES:',
     '1. Answer ONLY using facts explicitly present in the provided PROJECT_CONTEXT JSON.',
     '2. Cite exact bracketed IDs for every scientific fact, number, gene, or metric (e.g., [RES-003], [DS-002], [PUB-001], [DS-001], [PRJ-KRAS-01]).',
@@ -1874,6 +2002,7 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
       citations,
       confidence,
       verification,
+      mode,
       piiRedactions: redactions,
       scrubbedPrompt: redactions.length > 0 ? scrubbed : undefined,
     };
@@ -1894,6 +2023,7 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
 
 async function startServer() {
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

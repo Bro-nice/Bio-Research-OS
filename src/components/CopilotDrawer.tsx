@@ -1,30 +1,40 @@
 import { useState } from 'react';
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Send,
-  ShieldCheck,
-  X,
-} from 'lucide-react';
+import { Send, ShieldCheck, X } from 'lucide-react';
 import { pluralize } from '../lib/format';
 import { selectProjectStats } from '../lib/selectors';
-import type { ChatMessage, ResearchProject } from '../lib/types';
+import type { ChatMessage, CopilotMode, ResearchProject } from '../lib/types';
 
 interface CopilotDrawerProps {
   open: boolean;
   onClose: () => void;
   project: ResearchProject;
-  onSendPrompt: (prompt: string) => Promise<void>;
+  onSendPrompt: (prompt: string, mode: CopilotMode) => Promise<void>;
   onInspectNode: (nodeId: string) => void;
   busy: boolean;
   draftSeed?: string;
 }
 
-const SUGGESTIONS = [
-  'Which genes had the highest fold-change?',
-  'Summarize the FASTQ quality control metrics.',
-  'Suggest next experimental steps based on our resistance findings.',
-  'What is the patient methylation status in this cohort?',
+const INTELLIGENCE_MODES: Array<{ id: CopilotMode; label: string; suggestion: string }> = [
+  {
+    id: 'interpret',
+    label: 'Interpret',
+    suggestion: 'Which genes had the highest fold-change and pathway impact?',
+  },
+  {
+    id: 'critique',
+    label: 'Critique',
+    suggestion: 'Critique the statistical power, Welch vs. Wilcoxon sensitivity, and fixture limits.',
+  },
+  {
+    id: 'next_experiment',
+    label: 'Next Step',
+    suggestion: 'Suggest next experimental validation steps given our findings and dead ends.',
+  },
+  {
+    id: 'compare_literature',
+    label: 'Literature',
+    suggestion: 'Compare our DUSP6 and EGFR findings against the cited publications.',
+  },
 ];
 
 export function CopilotDrawer({
@@ -36,13 +46,13 @@ export function CopilotDrawer({
   busy,
   draftSeed,
 }: CopilotDrawerProps) {
+  const [mode, setMode] = useState<CopilotMode>('interpret');
   const [input, setInput] = useState(draftSeed ?? '');
   const [errorMsg, setErrorMsg] = useState('');
 
   if (!open) return null;
 
   const stats = selectProjectStats(project);
-  const resultNodes = project.nodes.filter((n) => n.type === 'result');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,7 +61,7 @@ export function CopilotDrawer({
     setErrorMsg('');
     setInput('');
     try {
-      await onSendPrompt(prompt);
+      await onSendPrompt(prompt, mode);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to reach AI Co-Pilot.');
     }
@@ -70,210 +80,190 @@ export function CopilotDrawer({
             type="button"
             disabled={!exists}
             onClick={() => exists && onInspectNode(nodeId)}
-            className="inline font-mono text-[12px] font-medium text-[#1B3F6E] hover:underline mx-0.5 cursor-pointer disabled:text-[#8F897D] disabled:no-underline"
+            style={exists ? { color: 'var(--accent-focus)' } : undefined}
+            className="inline font-mono text-[12px] font-medium hover:underline mx-0.5 cursor-pointer disabled:text-[var(--ink-muted)] disabled:no-underline"
           >
             [{nodeId}]
           </button>
         );
       }
       const boldMatch = part.match(/^\*\*([^*]+)\*\*$/);
-      if (boldMatch) {
-        return (
-          <strong key={i} className="font-semibold text-[#141413]">
-            {boldMatch[1]}
-          </strong>
-        );
-      }
+      if (boldMatch) return <strong key={i} className="font-semibold">{boldMatch[1]}</strong>;
       return <span key={i}>{part}</span>;
     });
   };
 
+  const groundingLabel = (msg: ChatMessage): { word: string; pct: number; color: string } => {
+    const pct = msg.verification?.coveragePercent ?? 0;
+    if (project.isDemoFixture || msg.confidence === 'Demo-Fixture') {
+      return { word: 'Demo-Fixture', pct: Math.max(25, pct), color: 'var(--status-stale)' };
+    }
+    if (msg.confidence === 'Speculation') {
+      return { word: 'Speculation', pct: Math.max(18, pct), color: 'var(--status-stale)' };
+    }
+    if (msg.verification?.status === 'VERIFIED' && pct >= 70) {
+      return { word: 'Grounded', pct, color: 'var(--status-valid)' };
+    }
+    return { word: 'Low', pct: Math.max(20, pct), color: 'var(--status-invalid)' };
+  };
+
+  const activeMode = INTELLIGENCE_MODES.find((m) => m.id === mode) ?? INTELLIGENCE_MODES[0];
+
   return (
     <aside
-      aria-label="Bio-Research AI Co-Pilot"
-      className="fixed inset-y-0 right-0 z-40 w-full max-w-[430px] bg-[#F7F5F0] border-l border-[#C8C1B2] flex flex-col shadow-xl"
+      aria-label="Bio-Research Co-Pilot"
+      className="fixed inset-y-0 right-0 z-40 w-full max-w-[420px] bg-[var(--bg-elevated)] border-l border-[var(--border-hairline)] flex flex-col instrument-panel-ease"
     >
-      <div className="px-6 py-4 border-b border-[#DCD7CC] flex items-center justify-between gap-3 bg-[#FFFEFC]">
+      <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3">
         <div>
-          <h2 className="font-display text-lg font-medium text-[#141413]">Research Co-Pilot</h2>
-          <p className="text-xs text-[#6E6A62] mt-0.5">
-            Grounded in {project.shortCode} · Automatic PII redaction
-          </p>
+          <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">Research Co-Pilot</h2>
+          <p className="text-[12px] text-[var(--ink-muted)] font-mono">{project.shortCode} · live context</p>
         </div>
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close AI Co-Pilot"
-          className="p-1.5 text-[#6E6A62] hover:text-[#141413] hover:bg-[#F0EDE6] rounded-[2px] transition-colors cursor-pointer"
+          aria-label="Close Co-Pilot"
+          className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      <div className="px-6 py-2.5 bg-[#F0EDE6] border-b border-[#DCD7CC] flex items-center gap-2 text-[11px] text-[#43413D]">
-        <ShieldCheck className="w-3.5 h-3.5 text-[#115E49] shrink-0" />
-        <span>Identifiers are stripped before external API calls. Unsourced claims are flagged.</span>
+      {/* AI Research Intelligence Modes */}
+      <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] flex items-center gap-1 overflow-x-auto">
+        {INTELLIGENCE_MODES.map((item) => {
+          const active = item.id === mode;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setMode(item.id)}
+              className={`px-2.5 py-1 text-[12px] font-medium rounded-[2px] whitespace-nowrap shrink-0 cursor-pointer instrument-ease border ${
+                active
+                  ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)]'
+                  : 'text-[var(--ink-muted)] border-transparent hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-5 space-y-4">
-        <div className="bg-[#FFFEFC] border border-[#DCD7CC] rounded-[2px] p-4 text-xs space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-medium text-[#141413]">Live Workspace Context</span>
-            <button
-              type="button"
-              onClick={() => onInspectNode(project.id)}
-              className="font-mono text-[11px] text-[#1B3F6E] hover:underline cursor-pointer"
-            >
-              [{project.id}]
-            </button>
+      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        <div className="p-3.5 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] text-[12px] space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[var(--ink-primary)] font-medium">
+            <span>Canonical Workspace Context</span>
+            <span className="font-mono text-[var(--ink-muted)]">{project.id}</span>
           </div>
-          <p className="text-[#43413D] leading-relaxed">
-            Grounded in{' '}
-            <strong className="font-medium text-[#141413]">
-              {pluralize(stats.datasetCount, 'immutable dataset')}
-            </strong>
-            ,{' '}
-            <strong className="font-medium text-[#141413]">
-              {pluralize(stats.resultCount, 'result node')}
-            </strong>
-            ,{' '}
-            <strong className="font-medium text-[#141413]">
-              {pluralize(stats.claimCount, 'claim')}
-            </strong>{' '}
-            ({stats.validClaims} valid · {stats.staleClaims} stale · {stats.invalidatedClaims} invalid), and{' '}
-            <strong className="font-medium text-[#141413]">
-              {pluralize(stats.publicationCount, 'publication')}
-            </strong>
-            {stats.testedGenes > 0
-              ? ` (${stats.sigTotalCount}/${stats.testedGenes} significant DEGs under ${stats.activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon' : 'Welch'}).`
-              : '.'}
+          <p className="text-[var(--ink-secondary)] leading-relaxed">
+            {pluralize(stats.datasetCount, 'dataset')} · {pluralize(stats.resultCount, 'result')} ·{' '}
+            {pluralize(stats.claimCount, 'claim')} ({stats.validClaims} valid, {stats.staleClaims} drifted,{' '}
+            {stats.invalidatedClaims} broken) · {stats.sigTotalCount}/{stats.testedGenes} significant DEGs.
           </p>
-          {project.isDemoFixture && (
-            <p className="text-[11px] font-mono text-[#8F5808]">
-              Confidence capped at Demo-Fixture (synthetic dataset).
-            </p>
-          )}
-          {resultNodes.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 pt-1">
-              {resultNodes.slice(0, 6).map((rn) => (
-                <button
-                  key={rn.id}
-                  type="button"
-                  onClick={() => onInspectNode(rn.id)}
-                  title={rn.label}
-                  className="font-mono text-[11px] text-[#1B3F6E] bg-[#F7F5F0] border border-[#DCD7CC] px-1.5 py-0.5 rounded-[2px] hover:border-[#1B3F6E] cursor-pointer"
-                >
-                  {rn.id}
-                </button>
-              ))}
-              {resultNodes.length > 6 && (
-                <span className="text-[11px] font-mono text-[#6E6A62] self-center">
-                  +{resultNodes.length - 6} more
-                </span>
-              )}
-            </div>
-          )}
         </div>
 
         {project.chatHistory.length === 0 && (
-          <div className="text-xs text-[#6E6A62] py-4 text-center">
-            Ask a study-specific question to receive cited answers verified against the live graph.
-          </div>
+          <p className="text-[13px] text-[var(--ink-muted)] py-6 text-center">
+            Select a mode above and ask a question to receive cited answers verified against live provenance.
+          </p>
         )}
 
-        {project.chatHistory.map((msg) => (
-          <div
-            key={msg.id}
-            className={`rounded-[2px] p-4 text-sm leading-relaxed border ${
-              msg.role === 'user'
-                ? 'bg-[#F0EDE6] border-[#C8C1B2] ml-6'
-                : 'bg-[#FFFEFC] border-[#DCD7CC] mr-2'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2 text-[11px] text-[#6E6A62] mb-1.5">
-              <span className="font-medium text-[#141413]">{msg.authorName}</span>
-              {msg.confidence && (
-                <span className="font-mono">Confidence: {msg.confidence}</span>
-              )}
-            </div>
-
-            <div className="text-[#141413] whitespace-pre-wrap text-[13px]">
-              {renderMessageContent(msg)}
-            </div>
-
-            {msg.piiRedactions && msg.piiRedactions.length > 0 && (
-              <div className="mt-2.5 pt-2 border-t border-[#DCD7CC] text-[11px] text-[#8F5808] bg-[#FBF3E2] px-2 py-1.5 rounded-[2px]">
-                Scrubbed before API call:{' '}
-                {msg.piiRedactions.map((r) => `${r.count}× ${r.kind}`).join(', ')}
-              </div>
-            )}
-
-            {msg.verification && (
-              <div className="mt-2.5 pt-2 border-t border-[#DCD7CC] flex items-center justify-between text-[11px]">
-                <span
-                  className={`inline-flex items-center gap-1 font-medium ${
-                    msg.verification.status === 'VERIFIED' ? 'text-[#115E49]' : 'text-[#8F5808]'
-                  }`}
-                >
-                  {msg.verification.status === 'VERIFIED' ? (
-                    <CheckCircle2 className="w-3 h-3" />
-                  ) : (
-                    <AlertTriangle className="w-3 h-3" />
+        {project.chatHistory.map((msg) => {
+          const g = msg.role === 'assistant' ? groundingLabel(msg) : null;
+          return (
+            <div
+              key={msg.id}
+              className={`p-3.5 rounded-[2px] border text-[13px] leading-relaxed ${
+                msg.role === 'user'
+                  ? 'bg-[var(--bg-panel)] border-[var(--border-hairline)] ml-6'
+                  : 'bg-[var(--bg-canvas)] border-[var(--border-hairline)]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--ink-muted)] mb-1.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-medium text-[var(--ink-primary)] truncate">{msg.authorName}</span>
+                  {msg.mode && (
+                    <span className="font-mono text-[11px] px-1.5 py-0.25 border border-[var(--border-hairline)] rounded-[2px] text-[var(--ink-muted)]">
+                      {msg.mode.replace('_', ' ')}
+                    </span>
                   )}
-                  {msg.verification.status} · {msg.verification.coveragePercent}% sourced
-                </span>
-                {msg.verification.unverifiedSentences.length > 0 && (
-                  <span className="text-[#8F5808]">
-                    {msg.verification.unverifiedSentences.length} flagged
+                </div>
+                {g && (
+                  <span className="inline-flex items-center gap-2 font-mono shrink-0">
+                    <span className="w-10 h-[3px] bg-[var(--bg-panel)] overflow-hidden inline-block">
+                      <span
+                        className="block h-full"
+                        style={{ width: `${Math.min(100, g.pct)}%`, backgroundColor: g.color }}
+                      />
+                    </span>
+                    <span style={{ color: g.color }}>{g.word}</span>
                   </span>
                 )}
               </div>
-            )}
 
-            {msg.citations && msg.citations.length > 0 && (
-              <div className="mt-2 pt-2 border-t border-[#DCD7CC] flex flex-wrap gap-x-2.5 gap-y-1.5 text-[11px] text-[#6E6A62]">
-                {msg.citations.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => onInspectNode(c.id)}
-                    title={`${c.id} · ${c.label}`}
-                    className="font-mono text-[#1B3F6E] hover:underline text-left max-w-full break-words cursor-pointer"
-                  >
-                    {c.id} · {c.label}
-                  </button>
-                ))}
+              <div className="text-[var(--ink-primary)] whitespace-pre-wrap">
+                {renderMessageContent(msg)}
               </div>
-            )}
-          </div>
-        ))}
+
+              {msg.piiRedactions && msg.piiRedactions.length > 0 && (
+                <div
+                  className="mt-2.5 px-2 py-1 rounded-[2px] text-[12px] font-mono"
+                  style={{ color: 'var(--status-stale)', backgroundColor: 'var(--status-stale-bg)' }}
+                >
+                  Scrubbed: {msg.piiRedactions.map((r) => `${r.count}× ${r.kind}`).join(', ')}
+                </div>
+              )}
+
+              {msg.citations && msg.citations.length > 0 && (
+                <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)] flex flex-col gap-1 text-[12px]">
+                  {msg.citations.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => onInspectNode(c.id)}
+                      title={`${c.id} · ${c.label}`}
+                      style={{ color: 'var(--accent-focus)' }}
+                      className="text-left font-mono hover:underline whitespace-normal break-words leading-snug cursor-pointer"
+                    >
+                      {c.id} · {c.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
 
         {busy && (
-          <div className="text-xs text-[#6E6A62] font-mono px-2">
-            Verifying context &amp; querying assistant…
+          <div className="space-y-2 px-1">
+            <div className="h-2.5 w-3/4 skeleton-line rounded-[1px]" />
+            <div className="h-2.5 w-1/2 skeleton-line rounded-[1px]" />
           </div>
         )}
 
         {errorMsg && (
-          <div className="p-3 text-xs text-[#9B2C2C] bg-[#FAEDED] border border-[#E0B4B4] rounded-[2px]">
+          <div
+            className="p-3 text-[12px] border rounded-[2px]"
+            style={{
+              color: 'var(--status-invalid)',
+              backgroundColor: 'var(--status-invalid-bg)',
+              borderColor: 'var(--status-invalid)',
+            }}
+          >
             {errorMsg}
           </div>
         )}
       </div>
 
-      <div className="p-4 border-t border-[#DCD7CC] bg-[#FFFEFC] space-y-3">
-        <div className="flex flex-wrap gap-1.5">
-          {SUGGESTIONS.map((s) => (
-            <button
-              key={s}
-              type="button"
-              onClick={() => setInput(s)}
-              className="text-left text-[11px] px-2.5 py-1 bg-[#F7F5F0] border border-[#DCD7CC] hover:border-[#141413] text-[#43413D] rounded-[2px] transition-colors cursor-pointer"
-            >
-              {s}
-            </button>
-          ))}
-        </div>
+      <div className="p-4 border-t border-[var(--border-hairline)] space-y-3">
+        <button
+          type="button"
+          onClick={() => setInput(activeMode.suggestion)}
+          className="w-full text-left text-[12px] px-2.5 py-1.5 bg-[var(--bg-panel)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] text-[var(--ink-secondary)] rounded-[2px] cursor-pointer instrument-ease"
+        >
+          Prompt idea ({activeMode.label}): {activeMode.suggestion}
+        </button>
 
         <form onSubmit={handleSubmit} className="flex items-center gap-2">
           <input
@@ -281,18 +271,23 @@ export function CopilotDrawer({
             aria-label="Ask the Bio-Research Co-Pilot"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask about DEGs, QC, literature, or next steps…"
-            className="flex-1 px-3 py-2 text-sm bg-[#F7F5F0] border border-[#C8C1B2] rounded-[2px] focus:outline-none focus:ring-2 focus:ring-[#1B3F6E]"
+            placeholder={`Ask in ${activeMode.label} mode…`}
+            className="flex-1 px-3 py-2 text-[13px] bg-[var(--bg-canvas)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus)]"
           />
           <button
             type="submit"
             disabled={busy || !input.trim()}
             aria-label="Send message to Co-Pilot"
-            className="p-2.5 text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] disabled:bg-[#C8C1B2] rounded-[2px] transition-colors shrink-0 cursor-pointer"
+            className="p-2 text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-40 rounded-[2px] cursor-pointer shrink-0"
           >
             <Send className="w-4 h-4" />
           </button>
         </form>
+
+        <div className="flex items-center gap-1.5 text-[12px] text-[var(--ink-muted)]">
+          <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-valid)' }} />
+          <span>Identifiers scrubbed before external API calls</span>
+        </div>
       </div>
     </aside>
   );

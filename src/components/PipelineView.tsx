@@ -1,19 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, Check, Copy, Cpu, Play, Save, Terminal, Upload } from 'lucide-react';
 import {
-  ArrowRight,
-  Check,
-  Code2,
-  Copy,
-  Cpu,
-  Play,
-  Save,
-  SlidersHorizontal,
-  Terminal,
-  Upload,
-} from 'lucide-react';
-import { generateNextflowConfig } from '../lib/bioinformatics';
+  generateNextflowConfig,
+  generateNextflowRunCommand,
+  generateNextflowSamplesheet,
+  type NextflowTargetProfile,
+} from '../lib/bioinformatics';
+import { selectProjectStats } from '../lib/selectors';
 import type { PipelineRun, ResearchProject } from '../lib/types';
-import type { BiowasmRunResponse } from '../workers/biowasmWorker';
+import type { BiowasmRunResponse, BiowasmTool, WasmCapabilities } from '../workers/biowasmWorker';
 
 interface PipelineViewProps {
   project: ResearchProject;
@@ -21,12 +16,28 @@ interface PipelineViewProps {
     inputDatasetId?: string;
     lfcThreshold: number;
     padjThreshold: number;
+    minPhred?: number;
   }) => Promise<void>;
   onSaveYaml: (pipeId: string, yaml: string) => Promise<void>;
   onIngestClientRun: (payload: Record<string, unknown>) => Promise<void>;
   onInspectNode: (nodeId: string) => void;
   busy: boolean;
 }
+
+const BIOWASM_TOOLS: Array<{ id: BiowasmTool; label: string; hint: string }> = [
+  { id: 'seqtk', label: 'seqtk', hint: 'fqchk' },
+  { id: 'samtools', label: 'samtools', hint: 'flagstat' },
+  { id: 'fastp', label: 'fastp', hint: 'filter' },
+  { id: 'bcftools', label: 'bcftools', hint: 'stats' },
+  { id: 'minimap2', label: 'minimap2', hint: 'check' },
+];
+
+const NF_PROFILES: Array<{ id: NextflowTargetProfile; label: string }> = [
+  { id: 'all', label: 'All Profiles' },
+  { id: 'docker', label: 'Docker' },
+  { id: 'slurm', label: 'SLURM' },
+  { id: 'cloud', label: 'Batch' },
+];
 
 export function PipelineView({
   project,
@@ -37,27 +48,37 @@ export function PipelineView({
   busy,
 }: PipelineViewProps) {
   const pipe = project.pipelines[0];
+  const stats = selectProjectStats(project);
+
   const [editorMode, setEditorMode] = useState<'dag' | 'yaml' | 'nextflow'>('dag');
+  const [nfProfile, setNfProfile] = useState<NextflowTargetProfile>('all');
   const [yamlDraft, setYamlDraft] = useState(pipe?.yaml ?? '');
   const [selectedRunId, setSelectedRunId] = useState<string>(project.pipelineRuns[0]?.id ?? '');
-  const [lfcThreshold, setLfcThreshold] = useState<number>(1.0);
-  const [padjThreshold, setPadjThreshold] = useState<number>(0.05);
+  const [lfcThreshold, setLfcThreshold] = useState<number>(
+    Number(pipe?.steps[2]?.parameters?.lfc_threshold ?? 1.0)
+  );
+  const [padjThreshold, setPadjThreshold] = useState<number>(
+    Number(pipe?.steps[2]?.parameters?.padj_threshold ?? 0.05)
+  );
+  const [minPhred, setMinPhred] = useState<number>(stats.minPhredGoal);
   const [selectedFastq, setSelectedFastq] = useState<string>(
     project.datasets.find((d) => d.format === 'fastq')?.id ?? ''
   );
-  const [saveMessage, setSaveMessage] = useState<string>('');
-  const [yamlError, setYamlError] = useState<string>('');
-  const [copiedNf, setCopiedNf] = useState(false);
+  const [saveMessage, setSaveMessage] = useState('');
+  const [yamlError, setYamlError] = useState('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
+  const [selectedTool, setSelectedTool] = useState<BiowasmTool>('seqtk');
+  const [wasmCaps, setWasmCaps] = useState<WasmCapabilities | null>(null);
   const [wasmBusy, setWasmBusy] = useState(false);
   const [wasmProgress, setWasmProgress] = useState('');
   const [wasmResult, setWasmResult] = useState<BiowasmRunResponse | null>(null);
-  const [wasmFileName, setWasmFileName] = useState('');
 
   useEffect(() => {
     setYamlDraft(pipe?.yaml ?? '');
-  }, [pipe?.yaml, project.id]);
+    setMinPhred(stats.minPhredGoal);
+  }, [pipe?.yaml, project.id, stats.minPhredGoal]);
 
   useEffect(() => {
     if (project.pipelineRuns.length > 0 && !project.pipelineRuns.some((r) => r.id === selectedRunId)) {
@@ -66,15 +87,46 @@ export function PipelineView({
   }, [project.pipelineRuns, selectedRunId]);
 
   useEffect(() => {
-    return () => {
-      workerRef.current?.terminate();
-    };
+    let mounted = true;
+    try {
+      const worker = new Worker(new URL('../workers/biowasmWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      workerRef.current = worker;
+      const onProbe = (event: MessageEvent<{ type?: string; capabilities?: WasmCapabilities }>) => {
+        if (mounted && event.data?.type === 'capabilities' && event.data.capabilities) {
+          setWasmCaps(event.data.capabilities);
+        }
+      };
+      worker.addEventListener('message', onProbe);
+      worker.postMessage({ type: 'probe' });
+      return () => {
+        mounted = false;
+        worker.removeEventListener('message', onProbe);
+        worker.terminate();
+        workerRef.current = null;
+      };
+    } catch {
+      return undefined;
+    }
   }, []);
 
   const activeRun: PipelineRun | undefined =
     project.pipelineRuns.find((r) => r.id === selectedRunId) ?? project.pipelineRuns[0];
   const fastqFiles = project.datasets.filter((d) => d.format === 'fastq');
-  const nextflowText = generateNextflowConfig(project);
+  const nextflowText = generateNextflowConfig(project, nfProfile);
+  const nextflowCommand = generateNextflowRunCommand(project, nfProfile === 'all' ? 'docker' : nfProfile);
+  const samplesheetText = generateNextflowSamplesheet(project);
+
+  const handleCopy = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1600);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
 
   const handleSaveYaml = async () => {
     if (!pipe) return;
@@ -82,47 +134,57 @@ export function PipelineView({
     setSaveMessage('');
     try {
       await onSaveYaml(pipe.id, yamlDraft);
-      setSaveMessage('Pipeline YAML saved, synced to DAG, and propagated across downstream claims.');
+      setSaveMessage('YAML saved and propagated to Living Evidence Graph.');
     } catch (err) {
-      setYamlError(err instanceof Error ? err.message : 'Failed to parse pipeline YAML.');
+      setYamlError(err instanceof Error ? err.message : 'Invalid YAML specification.');
     }
   };
 
-  const handleRun = async () => {
-    await onRunPipeline({
-      inputDatasetId: selectedFastq || undefined,
-      lfcThreshold,
-      padjThreshold,
-    });
+  const handleSyncMinPhred = async (nextVal: number) => {
+    setMinPhred(nextVal);
+    if (!pipe) return;
+    const updated = yamlDraft.replace(/min_phred:\s*\d+/g, `min_phred: ${nextVal}`);
+    setYamlDraft(updated);
+    try {
+      await onSaveYaml(pipe.id, updated);
+    } catch {
+      // Keep draft editable if save fails
+    }
   };
 
-  const runBiowasmOnPayload = (fileName: string, fileFormat: 'fastq' | 'fasta' | 'bam', content: string | ArrayBuffer) => {
+  const runBiowasm = (
+    fileName: string,
+    fileFormat: 'fastq' | 'fasta' | 'bam' | 'vcf',
+    content: string | ArrayBuffer,
+    toolOverride?: BiowasmTool
+  ) => {
     setWasmBusy(true);
     setWasmProgress('Starting isolated Biowasm WebWorker…');
-    setWasmFileName(fileName);
     setWasmResult(null);
-
     if (!workerRef.current) {
       workerRef.current = new Worker(new URL('../workers/biowasmWorker.ts', import.meta.url), {
         type: 'module',
       });
     }
-
     const worker = workerRef.current;
     const reqId = `wasm-${Date.now()}`;
-
-    const handleMsg = async (event: MessageEvent<BiowasmRunResponse | { id: string; status: 'progress'; message: string }>) => {
-      if (event.data.id !== reqId) return;
+    const tool = toolOverride ?? selectedTool;
+    const onMsg = async (
+      event: MessageEvent<
+        BiowasmRunResponse | { id: string; status: 'progress'; message: string } | { type?: string }
+      >
+    ) => {
+      if (!('id' in event.data) || event.data.id !== reqId) return;
       if (event.data.status === 'progress') {
-        setWasmProgress((event.data as { message: string }).message);
+        setWasmProgress(event.data.message);
         return;
       }
-      worker.removeEventListener('message', handleMsg);
+      worker.removeEventListener('message', onMsg);
       const res = event.data as BiowasmRunResponse;
       setWasmResult(res);
+      setWasmCaps(res.capabilities);
       setWasmBusy(false);
       setWasmProgress('');
-
       if (res.status === 'completed') {
         await onIngestClientRun({
           engine: 'biowasm',
@@ -137,133 +199,101 @@ export function PipelineView({
         });
       }
     };
-
-    worker.addEventListener('message', handleMsg);
-    worker.postMessage({ id: reqId, fileName, fileFormat, content });
+    worker.addEventListener('message', onMsg);
+    worker.postMessage({ id: reqId, fileName, fileFormat, tool, content });
   };
 
-  const handleLocalWasmFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLocalFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const lower = file.name.toLowerCase();
-    const fmt: 'fastq' | 'fasta' | 'bam' = lower.endsWith('.bam')
+    const fmt: 'fastq' | 'fasta' | 'bam' | 'vcf' = lower.endsWith('.bam')
       ? 'bam'
-      : lower.endsWith('.fa') || lower.endsWith('.fasta')
-        ? 'fasta'
-        : 'fastq';
-
+      : lower.endsWith('.vcf') || lower.endsWith('.bcf')
+        ? 'vcf'
+        : lower.endsWith('.fa') || lower.endsWith('.fasta')
+          ? 'fasta'
+          : 'fastq';
+    const inferred: BiowasmTool = fmt === 'bam' ? 'samtools' : fmt === 'vcf' ? 'bcftools' : selectedTool;
+    setSelectedTool(inferred);
     const reader = new FileReader();
-    reader.onload = () => {
-      if (reader.result) {
-        runBiowasmOnPayload(file.name, fmt, reader.result);
-      }
-    };
+    reader.onload = () => reader.result && runBiowasm(file.name, fmt, reader.result, inferred);
     if (fmt === 'bam') reader.readAsArrayBuffer(file);
     else reader.readAsText(file);
   };
 
-  const handleRunBiowasmOnFixture = () => {
-    const ds = project.datasets.find((d) => d.id === selectedFastq) ?? fastqFiles[0];
-    if (!ds) return;
-    runBiowasmOnPayload(ds.name, 'fastq', ds.rawContent);
-  };
-
-  const handleCopyNextflow = async () => {
-    try {
-      await navigator.clipboard.writeText(nextflowText);
-      setCopiedNf(true);
-      window.setTimeout(() => setCopiedNf(false), 1800);
-    } catch {
-      // Clipboard unavailable
-    }
-  };
-
   if (!pipe) {
     return (
-      <div className="border-t border-b border-[#DCD7CC] py-16 text-center">
-        <p className="font-display text-lg text-[#43413D]">No pipeline configured for this folio.</p>
+      <div className="p-12 text-center text-[13px] text-[var(--ink-muted)]">
+        No pipeline configured for this project.
       </div>
     );
   }
 
   return (
-    <div className="space-y-10">
-      {/* Editorial Section Masthead */}
-      <header className="pb-6 border-b border-[#141413] flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
-        <div className="space-y-2 max-w-2xl">
-          <div className="flex flex-wrap items-center gap-x-3 text-xs text-[#6E6A62]">
-            <span className="font-mono text-[#141413]">{pipe.id}</span>
-            <span aria-hidden="true">·</span>
-            <span>{pipe.steps.length} sequential stages</span>
-            <span aria-hidden="true">·</span>
-            <span>Curated by {pipe.updatedBy}</span>
-          </div>
-          <h1 className="font-display text-[clamp(1.75rem,3vw,2.4rem)] font-medium tracking-[-0.02em] leading-[1.1] text-[#141413]">
+    <div className="h-full overflow-y-auto px-6 lg:px-10 py-8 space-y-7 bg-[var(--bg-canvas)]">
+      {/* Header */}
+      <header className="flex flex-wrap items-end justify-between gap-4 pb-5 border-b border-[var(--border-hairline)]">
+        <div className="space-y-1">
+          <div className="font-mono text-[12px] text-[var(--ink-muted)]">{pipe.id} · {pipe.steps.length} stages</div>
+          <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]">
             {pipe.name}
           </h1>
-          <p className="text-sm text-[#43413D] leading-relaxed">{pipe.description}</p>
         </div>
 
-        <div className="flex flex-wrap lg:flex-nowrap items-center gap-3 shrink-0">
-          <div className="inline-flex items-center p-0.5 bg-[#F0EDE6] border border-[#DCD7CC] rounded-[2px]">
-            <button
-              type="button"
-              onClick={() => setEditorMode('dag')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-[1px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                editorMode === 'dag' ? 'bg-[#FFFEFC] text-[#141413] border border-[#C8C1B2]' : 'text-[#6E6A62] hover:text-[#141413] border border-transparent'
-              }`}
-            >
-              Visual Workflow
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditorMode('yaml')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-[1px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                editorMode === 'yaml' ? 'bg-[#FFFEFC] text-[#141413] border border-[#C8C1B2]' : 'text-[#6E6A62] hover:text-[#141413] border border-transparent'
-              }`}
-            >
-              <Code2 className="w-3.5 h-3.5" />
-              YAML Spec
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditorMode('nextflow')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-[1px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                editorMode === 'nextflow' ? 'bg-[#FFFEFC] text-[#141413] border border-[#C8C1B2]' : 'text-[#6E6A62] hover:text-[#141413] border border-transparent'
-              }`}
-            >
-              nf-core Config
-            </button>
+        <div className="flex items-center gap-2">
+          <div className="inline-flex border border-[var(--border-hairline)] bg-[var(--bg-panel)] rounded-[2px] p-0.5 text-[12px]">
+            {(
+              [
+                ['dag', 'Stage Rail'],
+                ['yaml', 'YAML Spec'],
+                ['nextflow', 'nf-core'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setEditorMode(id)}
+                className={`px-3 py-1 rounded-[2px] font-medium cursor-pointer instrument-ease ${
+                  editorMode === id
+                    ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border border-[var(--border-strong)]'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)] border border-transparent'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
-
           <button
             type="button"
-            onClick={handleRun}
             disabled={busy || project.datasets.length === 0}
-            className="inline-flex items-center gap-2 px-5 py-2 text-xs font-medium tracking-[0.01em] text-[#FFFEFC] bg-[#1B3F6E] hover:bg-[#132F54] disabled:bg-[#C8C1B2] rounded-[2px] transition-colors monograph-ease whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() =>
+              onRunPipeline({
+                inputDatasetId: selectedFastq || undefined,
+                lfcThreshold,
+                padjThreshold,
+                minPhred,
+              })
+            }
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-40 rounded-[2px] cursor-pointer"
           >
             <Play className="w-3.5 h-3.5" />
-            {busy ? 'Executing…' : 'Run Pipeline'}
+            {busy ? 'Running…' : 'Run'}
           </button>
         </div>
       </header>
 
-      {/* Parameter Calibration Strip */}
-      <section className="flex flex-wrap items-end gap-x-8 gap-y-4 pb-6 border-b border-[#DCD7CC]">
-        <div className="flex items-center gap-2 text-xs font-medium text-[#141413] pb-2">
-          <SlidersHorizontal className="w-3.5 h-3.5 text-[#6E6A62]" />
-          Calibration Parameters
-        </div>
-
-        <label className="flex flex-col gap-1.5 text-xs text-[#6E6A62]">
-          <span>Input FASTQ Dataset</span>
+      {/* Single-Line Sleek Parameter Toolbar */}
+      <section className="flex flex-wrap items-center gap-x-5 gap-y-2.5 pb-5 border-b border-[var(--border-hairline)] text-[12px]">
+        <label className="flex items-center gap-2 text-[var(--ink-muted)]">
+          <span>Input</span>
           <select
             value={selectedFastq}
             onChange={(e) => setSelectedFastq(e.target.value)}
-            className="px-3 py-1.5 text-xs font-mono bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] text-[#141413] min-w-[230px]"
+            className="px-2.5 py-1 font-mono bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
           >
             {fastqFiles.length === 0 ? (
-              <option value="">No FASTQ uploaded</option>
+              <option value="">None</option>
             ) : (
               fastqFiles.map((f) => (
                 <option key={f.id} value={f.id}>
@@ -273,9 +303,18 @@ export function PipelineView({
             )}
           </select>
         </label>
-
-        <label className="flex flex-col gap-1.5 text-xs text-[#6E6A62]">
-          <span>|log2FC| Threshold</span>
+        <label className="flex items-center gap-2 text-[var(--ink-muted)]">
+          <span>|log2FC|</span>
+          <input
+            type="range"
+            aria-label="log2FC threshold slider"
+            step="0.1"
+            min="0.2"
+            max="4"
+            value={lfcThreshold}
+            onChange={(e) => setLfcThreshold(Math.max(0.2, Number(e.target.value) || 1.0))}
+            className="w-16 accent-[var(--accent-focus)]"
+          />
           <input
             type="number"
             step="0.1"
@@ -283,12 +322,21 @@ export function PipelineView({
             max="5"
             value={lfcThreshold}
             onChange={(e) => setLfcThreshold(Math.max(0.2, Number(e.target.value) || 1.0))}
-            className="px-3 py-1.5 text-xs font-mono tabular-nums bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] text-[#141413] w-28"
+            className="w-20 px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
           />
         </label>
-
-        <label className="flex flex-col gap-1.5 text-xs text-[#6E6A62]">
-          <span>Adjusted p-value (FDR)</span>
+        <label className="flex items-center gap-2 text-[var(--ink-muted)]">
+          <span>FDR</span>
+          <input
+            type="range"
+            aria-label="FDR threshold slider"
+            step="0.001"
+            min="0.001"
+            max="0.2"
+            value={Math.min(0.2, padjThreshold)}
+            onChange={(e) => setPadjThreshold(Math.max(0.001, Number(e.target.value) || 0.05))}
+            className="w-16 accent-[var(--accent-focus)]"
+          />
           <input
             type="number"
             step="0.01"
@@ -296,167 +344,149 @@ export function PipelineView({
             max="0.5"
             value={padjThreshold}
             onChange={(e) => setPadjThreshold(Math.max(0.001, Number(e.target.value) || 0.05))}
-            className="px-3 py-1.5 text-xs font-mono tabular-nums bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] text-[#141413] w-28"
+            className="w-20 px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
+          />
+        </label>
+        <label className="flex items-center gap-2 text-[var(--ink-muted)]">
+          <span>min_phred</span>
+          <input
+            type="number"
+            min="10"
+            max="42"
+            value={minPhred}
+            onChange={(e) => handleSyncMinPhred(Math.max(10, Math.min(42, Number(e.target.value) || 30)))}
+            className="w-20 px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
           />
         </label>
       </section>
 
-      {/* Biowasm Browser-Native Runner Instrument Bar */}
-      <section className="bg-[#F0EDE6] border border-[#DCD7CC] rounded-[2px] p-5 lg:p-6 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          <div className="space-y-1 max-w-2xl">
-            <div className="flex items-center gap-2 text-xs font-mono text-[#115E49]">
-              <Cpu className="w-3.5 h-3.5" />
-              <span>Local WebAssembly Compute · Zero cloud upload</span>
-            </div>
-            <h2 className="font-display text-lg font-medium text-[#141413]">
-              Biowasm Runner (<span className="font-mono text-sm">seqtk fqchk</span> / <span className="font-mono text-sm">samtools flagstat</span>)
-            </h2>
-            <p className="text-xs text-[#43413D] leading-relaxed">
-              Executes compiled C bioinformatics binaries inside an isolated WebWorker via <code className="font-mono text-[#141413]">@biowasm/aioli</code>, committing tool version, command, exit code, and SHA-256 digests directly to the provenance graph.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] cursor-pointer whitespace-nowrap transition-colors">
-              <Upload className="w-3.5 h-3.5" />
-              Run Local FASTQ/FASTA/BAM
-              <input
-                type="file"
-                accept=".fastq,.fq,.fasta,.fa,.bam"
-                onChange={handleLocalWasmFile}
-                disabled={wasmBusy}
-                className="hidden"
-              />
-            </label>
-            <button
-              type="button"
-              onClick={handleRunBiowasmOnFixture}
-              disabled={wasmBusy || fastqFiles.length === 0}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] disabled:bg-[#C8C1B2] rounded-[2px] cursor-pointer whitespace-nowrap transition-colors"
-            >
-              <Play className="w-3.5 h-3.5" />
-              {wasmBusy ? 'Running WASM…' : 'Run seqtk on Active FASTQ'}
-            </button>
-          </div>
-        </div>
-
-        {wasmProgress && (
-          <div className="text-xs font-mono text-[#43413D] bg-[#FFFEFC] border border-[#DCD7CC] rounded-[2px] px-3.5 py-2">
-            {wasmProgress}
-          </div>
-        )}
-
-        {wasmResult && (
-          <div className="border border-[#141413] rounded-[2px] overflow-hidden">
-            <div className="px-4 py-2 bg-[#FFFEFC] border-b border-[#DCD7CC] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-              <span className={wasmResult.status === 'completed' ? 'text-[#115E49] font-semibold' : 'text-[#9B2C2C] font-semibold'}>
-                {wasmResult.toolName} v{wasmResult.toolVersion} · exit {wasmResult.exitCode} · {wasmResult.durationMs}ms
-              </span>
-              <span className="text-[#6E6A62]">
-                file: {wasmFileName} · in:{wasmResult.inputSha256.slice(0, 10)} · out:{wasmResult.stdoutSha256.slice(0, 10)}
-              </span>
-            </div>
-            <pre className="p-4 bg-[#141413] text-[#F0EDE6] font-mono text-[11.5px] leading-relaxed overflow-x-auto max-h-[220px] whitespace-pre-wrap">
-              $ {wasmResult.command}
-              {'\n'}
-              {wasmResult.status === 'completed' ? wasmResult.stdout : wasmResult.stderr}
-            </pre>
-          </div>
-        )}
-      </section>
-
-      {/* Primary Stage Sheet / YAML Spec / nf-core Config */}
+      {/* Primary View: Horizontal Stage Rail / YAML Spec / nf-core */}
       {editorMode === 'dag' ? (
-        <section className="space-y-4">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="font-display text-[22px] font-medium text-[#141413]">
-              Workflow Stage Architecture
-            </h2>
-            <span className="text-xs text-[#6E6A62] font-mono">
-              Salmon emits transcript abundance <code className="text-[#141413]">quant.sf</code> (not BAM)
-            </span>
-          </div>
-
-          <div className="bg-[#FFFEFC] border-t border-b border-[#DCD7CC] grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-[#DCD7CC]">
+        <section className="space-y-6">
+          <div className="flex flex-col lg:flex-row lg:items-stretch gap-3">
             {pipe.steps.map((step, idx) => {
-              const stepRun = activeRun?.steps.find((s) => s.stepId === step.id);
+              const run = activeRun?.steps.find((s) => s.stepId === step.id);
               return (
-                <article key={step.id} className="p-6 flex flex-col justify-between gap-6">
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-display italic text-[#6E6A62]">Stage 0{idx + 1}</span>
-                      {stepRun ? (
-                        <span className="font-mono text-[11px] font-medium text-[#115E49]">
-                          ✓ {stepRun.status}
+                <div key={step.id} className="flex-1 flex items-center gap-3 min-w-0">
+                  <div className="flex-1 h-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] rounded-[2px] p-4 flex flex-col justify-between gap-4 min-w-0">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between font-mono text-[12px]">
+                        <span className="text-[var(--ink-muted)]">0{idx + 1}</span>
+                        <span style={{ color: run ? 'var(--status-valid)' : 'var(--ink-muted)' }}>
+                          {run ? run.status : 'ready'}
                         </span>
-                      ) : (
-                        <span className="font-mono text-[11px] text-[#8F897D]">ready</span>
-                      )}
-                    </div>
-
-                    <div>
-                      <h3 className="font-display text-lg font-medium text-[#141413] leading-snug">
+                      </div>
+                      <h2 className="text-[14px] font-semibold text-[var(--ink-primary)] leading-snug">
                         {step.name}
-                      </h3>
-                      <p className="text-xs font-mono text-[#43413D] mt-1.5">
-                        {step.tool} · v{step.version}
-                      </p>
-                      <p className="text-[11px] font-mono text-[#6E6A62] truncate mt-0.5" title={step.dockerImage}>
-                        {step.dockerImage}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="space-y-4 pt-4 border-t border-[#DCD7CC]">
-                    <div className="text-xs font-mono text-[#6E6A62]">
-                      output → <span className="text-[#141413]">{step.outputName}</span>
+                      </h2>
+                      <div className="font-mono text-[12px] text-[var(--ink-secondary)]">
+                        {step.tool} v{step.version}
+                      </div>
+                      <div className="font-mono text-[12px] text-[var(--ink-muted)] truncate">
+                        → {step.outputName}
+                      </div>
                     </div>
 
-                    {stepRun && (
-                      <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
-                        {Object.entries(stepRun.metricsSummary).map(([k, v]) => (
-                          <div key={k} className="border-t border-[#DCD7CC]/80 pt-1.5">
-                            <dt className="text-[11px] text-[#6E6A62]">{k}</dt>
-                            <dd className="font-mono text-[13px] font-medium tabular-nums text-[#141413] truncate mt-0.5">
-                              {String(v)}
-                            </dd>
-                          </div>
-                        ))}
-                      </dl>
-                    )}
-
-                    {stepRun?.outputNodeId && (
+                    {run?.outputNodeId && (
                       <button
                         type="button"
-                        onClick={() => onInspectNode(stepRun.outputNodeId!)}
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1B3F6E] hover:underline cursor-pointer pt-1"
+                        onClick={() => onInspectNode(run.outputNodeId!)}
+                        style={{ color: 'var(--accent-focus)' }}
+                        className="inline-flex items-center gap-1 text-[12px] font-mono hover:underline cursor-pointer w-fit"
                       >
-                        Trace {stepRun.outputNodeId}
+                        {run.outputNodeId}
                         <ArrowRight className="w-3 h-3" />
                       </button>
                     )}
                   </div>
-                </article>
+                  {idx < pipe.steps.length - 1 && (
+                    <ArrowRight className="hidden lg:block w-4 h-4 text-[var(--border-strong)] shrink-0" />
+                  )}
+                </div>
               );
             })}
+          </div>
+
+          {/* Local Biowasm SIMD Instrument Bar */}
+          <div className="p-4 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-[12px] font-mono">
+                <Cpu className="w-3.5 h-3.5" style={{ color: 'var(--status-valid)' }} />
+                <span className="text-[var(--ink-primary)] font-medium">Biowasm / Aioli</span>
+                <span className="text-[var(--ink-muted)]">
+                  · SIMD v128: {wasmCaps ? (wasmCaps.simdSupported ? 'enabled' : 'scalar') : 'probing'} · {wasmCaps?.hardwareConcurrency ?? '—'} cores
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] cursor-pointer">
+                  <Upload className="w-3 h-3" />
+                  Local File
+                  <input
+                    type="file"
+                    accept=".fastq,.fq,.fasta,.fa,.bam,.vcf,.bcf"
+                    onChange={handleLocalFile}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={wasmBusy || fastqFiles.length === 0}
+                  onClick={() => {
+                    const ds = project.datasets.find((d) => d.id === selectedFastq) ?? fastqFiles[0];
+                    if (ds) runBiowasm(ds.name, 'fastq', ds.rawContent, selectedTool);
+                  }}
+                  className="px-2.5 py-1 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] rounded-[2px] cursor-pointer disabled:opacity-40"
+                >
+                  {wasmBusy ? 'Running…' : `Run ${selectedTool}`}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {BIOWASM_TOOLS.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setSelectedTool(t.id)}
+                  className={`px-2 py-1 text-[12px] font-mono rounded-[2px] border cursor-pointer instrument-ease ${
+                    selectedTool === t.id
+                      ? 'bg-[var(--bg-elevated)] border-[var(--accent-focus)] text-[var(--ink-primary)]'
+                      : 'border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {wasmProgress && (
+              <div className="text-[12px] font-mono text-[var(--ink-secondary)]">{wasmProgress}</div>
+            )}
+            {wasmResult && (
+              <pre
+                className="p-3 rounded-[2px] text-[12px] font-mono overflow-x-auto max-h-[180px]"
+                style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
+              >
+                $ {wasmResult.command}
+                {'\n'}
+                {wasmResult.status === 'completed' ? wasmResult.stdout : wasmResult.stderr}
+              </pre>
+            )}
           </div>
         </section>
       ) : editorMode === 'yaml' ? (
         <section className="space-y-3">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div className="space-y-1 max-w-2xl">
-              <h2 className="font-display text-[22px] font-medium text-[#141413]">Editable Workflow YAML</h2>
-              <p className="text-xs text-[#6E6A62] leading-relaxed">
-                Modify <code className="font-mono text-[#141413]">min_phred</code>,{' '}
-                <code className="font-mono text-[#141413]">kmer_size</code>,{' '}
-                <code className="font-mono text-[#141413]">lfc_threshold</code>, or{' '}
-                <code className="font-mono text-[#141413]">padj_threshold</code>. Saving re-evaluates downstream claims in the Living Graph.
-              </p>
-            </div>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <p className="text-[13px] text-[var(--ink-secondary)]">
+              Edit <code className="px-1 py-0.5 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] text-[12px]">min_phred</code>,{' '}
+              <code className="px-1 py-0.5 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] text-[12px]">kmer_size</code>,{' '}
+              <code className="px-1 py-0.5 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] text-[12px]">lfc_threshold</code>, or{' '}
+              <code className="px-1 py-0.5 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] text-[12px]">padj_threshold</code>. Saving re-evaluates linked claims.
+            </p>
             <button
               type="button"
               onClick={handleSaveYaml}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] rounded-[2px] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] rounded-[2px] cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
               Save &amp; Propagate
@@ -468,110 +498,112 @@ export function PipelineView({
             onChange={(e) => setYamlDraft(e.target.value)}
             rows={16}
             spellCheck={false}
-            className="w-full p-5 font-mono text-xs leading-[1.7] bg-[#141413] text-[#F7F5F0] rounded-[2px] border border-[#141413] focus:outline-none focus:ring-2 focus:ring-[#1B3F6E]"
+            style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
+            className="w-full p-4 font-mono text-[12px] leading-relaxed rounded-[2px] border border-[var(--border-hairline)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus)]"
           />
-          {yamlError && <p className="text-xs text-[#9B2C2C] font-medium">{yamlError}</p>}
-          {saveMessage && <p className="text-xs text-[#115E49] font-medium">{saveMessage}</p>}
+          {yamlError && <p className="text-[12px]" style={{ color: 'var(--status-invalid)' }}>{yamlError}</p>}
+          {saveMessage && <p className="text-[12px]" style={{ color: 'var(--status-valid)' }}>{saveMessage}</p>}
         </section>
       ) : (
         <section className="space-y-3">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div className="space-y-1 max-w-2xl">
-              <h2 className="font-display text-[22px] font-medium text-[#141413]">
-                Generated <span className="font-mono text-base">nf-core/rnaseq</span> Configuration
-              </h2>
-              <p className="text-xs text-[#6E6A62]">
-                Parameterized Nextflow config ready for HPC, Docker, or Singularity execution alongside <code className="font-mono text-[#141413]">services/bio-engine/</code>.
-              </p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex border border-[var(--border-hairline)] bg-[var(--bg-panel)] rounded-[2px] p-0.5 text-[12px]">
+              {NF_PROFILES.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setNfProfile(p.id)}
+                  className={`px-2.5 py-1 rounded-[2px] cursor-pointer ${
+                    nfProfile === p.id
+                      ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border border-[var(--border-strong)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)] border border-transparent'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
             </div>
             <button
               type="button"
-              onClick={handleCopyNextflow}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] cursor-pointer whitespace-nowrap transition-colors"
+              onClick={() => handleCopy(nextflowText, 'nf')}
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-[12px] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)] cursor-pointer"
             >
-              {copiedNf ? <Check className="w-3.5 h-3.5 text-[#115E49]" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedNf ? 'Copied Config' : 'Copy Config'}
+              {copiedKey === 'nf' ? <Check className="w-3.5 h-3.5" style={{ color: 'var(--status-valid)' }} /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey === 'nf' ? 'Copied' : 'Copy Config'}
             </button>
           </div>
-          <pre className="w-full p-5 font-mono text-xs leading-[1.7] bg-[#141413] text-[#F7F5F0] rounded-[2px] overflow-x-auto">
+          <div className="flex items-center justify-between gap-3 px-3 py-2 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] font-mono text-[12px]">
+            <code className="overflow-x-auto text-[var(--ink-primary)]">{nextflowCommand}</code>
+            <button
+              type="button"
+              onClick={() => handleCopy(nextflowCommand, 'cmd')}
+              style={{ color: 'var(--accent-focus)' }}
+              className="shrink-0 cursor-pointer hover:underline"
+            >
+              {copiedKey === 'cmd' ? 'Copied' : 'Copy CLI'}
+            </button>
+          </div>
+          <pre
+            style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
+            className="p-4 rounded-[2px] font-mono text-[12px] leading-relaxed overflow-x-auto"
+          >
             {nextflowText}
+          </pre>
+          <pre className="p-3 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] font-mono text-[12px] text-[var(--ink-primary)] overflow-x-auto">
+            {samplesheetText}
           </pre>
         </section>
       )}
 
-      {/* Execution History & Stage Logs */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 pt-4 border-t border-[#DCD7CC]">
-        <div className="lg:col-span-4 space-y-3">
-          <h2 className="font-display text-lg font-medium text-[#141413] pb-2 border-b border-[#141413]">
-            Execution Runs ({project.pipelineRuns.length})
-          </h2>
-          {project.pipelineRuns.length === 0 ? (
-            <p className="py-6 text-xs text-[#6E6A62]">
-              No pipeline runs yet. Execute the workflow above to generate verifiable stage logs.
-            </p>
-          ) : (
-            <div className="divide-y divide-[#DCD7CC]">
-              {project.pipelineRuns.map((run) => {
-                const selected = activeRun?.id === run.id;
-                return (
-                  <button
-                    key={run.id}
-                    type="button"
-                    onClick={() => setSelectedRunId(run.id)}
-                    className={`w-full text-left py-3.5 px-3 transition-colors cursor-pointer rounded-[2px] ${
-                      selected ? 'bg-[#FFFEFC] border border-[#C8C1B2]' : 'hover:bg-[#F0EDE6]/70 border border-transparent'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-mono font-semibold text-[#141413]">{run.id}</span>
-                      <span className="font-mono text-[11px] text-[#115E49]">✓ {run.status}</span>
-                    </div>
-                    <div className="text-xs text-[#6E6A62] mt-1">
-                      {run.triggeredBy} · {run.steps.length} stages
-                    </div>
-                    <div className="text-[11px] font-mono text-[#8F897D] mt-0.5 tabular-nums">
-                      {new Date(run.startedAt).toLocaleString()}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+      {/* Quiet Monospace Execution Logs Drawer */}
+      <section className="space-y-3 pt-4 border-t border-[var(--border-hairline)]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--ink-primary)]">
+            <Terminal className="w-4 h-4 text-[var(--ink-muted)]" />
+            <span>Execution Logs</span>
+            {project.pipelineRuns.length > 0 && (
+              <select
+                value={activeRun?.id ?? ''}
+                onChange={(e) => setSelectedRunId(e.target.value)}
+                className="ml-2 px-2 py-0.5 text-[12px] font-mono font-normal bg-[var(--bg-elevated)] border border-[var(--border-hairline)] rounded-[2px] text-[var(--ink-primary)]"
+              >
+                {project.pipelineRuns.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.id} · {r.status}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          {activeRun && (
+            <button
+              type="button"
+              onClick={() =>
+                handleCopy(
+                  activeRun.steps.flatMap((s) => [`[${s.name}]`, ...s.logs]).join('\n'),
+                  'logs'
+                )
+              }
+              className="inline-flex items-center gap-1 text-[12px] font-mono text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              {copiedKey === 'logs' ? <Check className="w-3.5 h-3.5" style={{ color: 'var(--status-valid)' }} /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey === 'logs' ? 'Copied' : 'Copy logs'}
+            </button>
           )}
         </div>
 
-        <div className="lg:col-span-8 space-y-3">
-          <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2 border-b border-[#141413]">
-            <h2 className="font-display text-lg font-medium text-[#141413] inline-flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-[#6E6A62]" />
-              Stage Execution Logs {activeRun ? `· ${activeRun.id}` : ''}
-            </h2>
-            {activeRun && (
-              <span className="text-xs font-mono text-[#6E6A62]">
-                Emitted: {activeRun.generatedNodeIds.join(', ')}
-              </span>
-            )}
+        {!activeRun ? (
+          <div className="p-6 border border-[var(--border-hairline)] rounded-[2px] text-center text-[13px] text-[var(--ink-muted)]">
+            Run the pipeline to inspect execution stdout logs.
           </div>
-          {!activeRun ? (
-            <div className="py-12 border border-[#DCD7CC] bg-[#FFFEFC] text-center text-xs text-[#6E6A62] rounded-[2px]">
-              Run the pipeline to inspect stdout logs from FastQC, Salmon-KmerAlign (quant.sf), and Exact-WelchT-BH.
-            </div>
-          ) : (
-            <div className="p-5 bg-[#141413] text-[#F0EDE6] font-mono text-xs space-y-5 overflow-x-auto max-h-[360px] overflow-y-auto rounded-[2px]">
-              {activeRun.steps.map((step) => (
-                <div key={step.stepId} className="space-y-1.5">
-                  <div className="text-[#93C5FD] font-medium">
-                    — {step.name} ({step.tool} {step.version}) · {step.durationMs ?? 0}ms —
-                  </div>
-                  {step.logs.map((line, i) => (
-                    <div key={i} className="text-[#E6E2D8] leading-relaxed whitespace-pre-wrap">
-                      {line}
-                    </div>
-                  ))}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        ) : (
+          <pre
+            style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
+            className="p-4 rounded-[2px] font-mono text-[12px] leading-relaxed overflow-x-auto max-h-[260px]"
+          >
+            {activeRun.steps.map((s) => `— ${s.name} (${s.tool} v${s.version}) · ${s.durationMs ?? 0}ms —\n${s.logs.join('\n')}`).join('\n\n')}
+          </pre>
+        )}
       </section>
     </div>
   );

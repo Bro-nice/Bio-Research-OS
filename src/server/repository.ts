@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ResearchProject } from '../lib/types';
@@ -163,5 +164,17 @@ export function createRepository(dataDir: string): ProjectRepository {
     databaseUrl && databaseUrl.startsWith('file:')
       ? path.resolve(databaseUrl.slice(5))
       : path.join(dataDir, 'bio_research_os.sqlite');
-  return new SqliteWalRepository(dbPath);
+  try {
+    return new SqliteWalRepository(dbPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+      const fallbackPath = path.join(os.tmpdir(), 'bio-research-os', 'bio_research_os.sqlite');
+      console.warn(
+        `[STORAGE] Cannot write SQLite DB at ${dbPath} (${code}); falling back to ${fallbackPath}.`
+      );
+      return new SqliteWalRepository(fallbackPath);
+    }
+    throw err;
+  }
 }

@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import { generateNextflowConfig } from './bioinformatics';
+import { generateNextflowConfig, generateNextflowSamplesheet } from './bioinformatics';
 import type { ResearchProject } from './types';
 
 function buildRoCrateMetadata(project: ResearchProject) {
@@ -24,6 +24,7 @@ function buildRoCrateMetadata(project: ResearchProject) {
       hasPart: [
         { '@id': 'pipeline/workflow.yaml' },
         { '@id': 'pipeline/nextflow.config' },
+        { '@id': 'pipeline/samplesheet.csv' },
         { '@id': 'manifest/sha256_manifest.txt' },
         { '@id': 'notebook/analysis.py' },
         { '@id': 'audit/claims_and_negative_results.json' },
@@ -38,8 +39,14 @@ function buildRoCrateMetadata(project: ResearchProject) {
     {
       '@id': 'pipeline/nextflow.config',
       '@type': ['File', 'SoftwareSourceCode', 'prov:Entity'],
-      name: 'Parameterized nf-core/rnaseq configuration',
+      name: 'Parameterized nf-core/rnaseq configuration (Docker, SLURM, Cloud Batch)',
       encodingFormat: 'text/plain',
+    },
+    {
+      '@id': 'pipeline/samplesheet.csv',
+      '@type': ['File', 'prov:Entity'],
+      name: 'nf-core/rnaseq samplesheet',
+      encodingFormat: 'text/csv',
     },
     {
       '@id': 'manifest/sha256_manifest.txt',
@@ -113,7 +120,8 @@ export async function buildRoCrateZip(project: ResearchProject): Promise<Blob> {
   zip.file('ro-crate-metadata.json', JSON.stringify(buildRoCrateMetadata(project), null, 2));
 
   zip.file('pipeline/workflow.yaml', project.pipelines[0]?.yaml ?? '# No pipeline YAML defined\n');
-  zip.file('pipeline/nextflow.config', generateNextflowConfig(project));
+  zip.file('pipeline/nextflow.config', generateNextflowConfig(project, 'all'));
+  zip.file('pipeline/samplesheet.csv', generateNextflowSamplesheet(project));
 
   const manifestLines = [
     `# Bio-Research OS SHA-256 Manifest — ${project.id} (${project.shortCode})`,

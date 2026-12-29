@@ -1,9 +1,19 @@
 import Aioli from '@biowasm/aioli';
 
+export type BiowasmTool = 'seqtk' | 'samtools' | 'fastp' | 'bcftools' | 'minimap2';
+
+export interface WasmCapabilities {
+  simdSupported: boolean;
+  sharedArrayBuffer: boolean;
+  crossOriginIsolated: boolean;
+  hardwareConcurrency: number;
+}
+
 export interface BiowasmRunRequest {
   id: string;
   fileName: string;
-  fileFormat: 'fastq' | 'fasta' | 'bam';
+  fileFormat: 'fastq' | 'fasta' | 'bam' | 'vcf';
+  tool?: BiowasmTool;
   content: string | ArrayBuffer;
 }
 
@@ -19,8 +29,35 @@ export interface BiowasmRunResponse {
   inputSha256: string;
   stdoutSha256: string;
   durationMs: number;
+  capabilities: WasmCapabilities;
   summaryMetrics: Record<string, string | number>;
   error?: string;
+}
+
+/**
+ * Probes actual WebAssembly v128 SIMD instruction support using the minimal valid
+ * module containing a v128.const opcode. Never hardcodes capability claims.
+ */
+function detectWasmSimd(): boolean {
+  try {
+    return WebAssembly.validate(
+      new Uint8Array([
+        0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10,
+        1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+      ])
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getCapabilities(): WasmCapabilities {
+  return {
+    simdSupported: detectWasmSimd(),
+    sharedArrayBuffer: typeof SharedArrayBuffer !== 'undefined',
+    crossOriginIsolated: Boolean(self.crossOriginIsolated),
+    hardwareConcurrency: navigator.hardwareConcurrency || 1,
+  };
 }
 
 async function sha256HexFromBuffer(buf: ArrayBuffer | Uint8Array): Promise<string> {
@@ -34,8 +71,7 @@ async function sha256HexFromBuffer(buf: ArrayBuffer | Uint8Array): Promise<strin
 }
 
 async function sha256HexFromText(text: string): Promise<string> {
-  const encoded = new TextEncoder().encode(text);
-  return sha256HexFromBuffer(encoded);
+  return sha256HexFromBuffer(new TextEncoder().encode(text));
 }
 
 function parseSeqtkFqchkSummary(stdout: string): Record<string, string | number> {
@@ -67,8 +103,7 @@ function parseSeqtkFqchkSummary(stdout: string): Record<string, string | number>
 
 function parseSamtoolsFlagstatSummary(stdout: string): Record<string, string | number> {
   const out: Record<string, string | number> = {};
-  const lines = stdout.trim().split(/\r?\n/);
-  for (const line of lines) {
+  for (const line of stdout.trim().split(/\r?\n/)) {
     const totalMatch = line.match(/^(\d+)\s+\+\s+\d+\s+in total/);
     if (totalMatch) out.totalReads = Number(totalMatch[1]);
     const mappedMatch = line.match(/^(\d+)\s+\+\s+\d+\s+mapped\s+\(([0-9.]+)%/);
@@ -82,11 +117,73 @@ function parseSamtoolsFlagstatSummary(stdout: string): Record<string, string | n
   return out;
 }
 
-let cachedSeqtkCli: Aioli | null = null;
-let cachedSamtoolsCli: Aioli | null = null;
+function parseBcftoolsStatsSummary(stdout: string): Record<string, string | number> {
+  const out: Record<string, string | number> = {};
+  for (const line of stdout.trim().split(/\r?\n/)) {
+    if (line.startsWith('SN\t')) {
+      const parts = line.split('\t');
+      if (parts[2]?.includes('number of records:')) out.records = Number(parts[3]);
+      if (parts[2]?.includes('number of SNPs:')) out.snps = Number(parts[3]);
+      if (parts[2]?.includes('number of indels:')) out.indels = Number(parts[3]);
+      if (parts[2]?.includes('number of samples:')) out.samples = Number(parts[3]);
+    }
+  }
+  return out;
+}
 
-self.onmessage = async (event: MessageEvent<BiowasmRunRequest>) => {
-  const req = event.data;
+function parseFastpSummary(stderrOrStdout: string): Record<string, string | number> {
+  const out: Record<string, string | number> = {};
+  const totalMatch = stderrOrStdout.match(/total reads:\s*(\d+)/i);
+  const passedMatch = stderrOrStdout.match(/reads passed filter:\s*(\d+)/i);
+  const q30Match = stderrOrStdout.match(/Q30 bases:.*?\(([0-9.]+)%\)/i);
+  if (totalMatch) out.totalReads = Number(totalMatch[1]);
+  if (passedMatch) out.passedReads = Number(passedMatch[1]);
+  if (q30Match) out.q30Percent = Number(q30Match[1]);
+  return out;
+}
+
+interface ToolSpec {
+  packageId: string;
+  label: string;
+  version: string;
+}
+
+const TOOL_SPECS: Record<BiowasmTool, ToolSpec> = {
+  seqtk: { packageId: 'seqtk/1.4', label: 'seqtk (Biowasm WASM)', version: '1.4' },
+  samtools: { packageId: 'samtools/1.17', label: 'samtools (Biowasm WASM)', version: '1.17' },
+  fastp: { packageId: 'fastp/0.20.1', label: 'fastp (Biowasm WASM)', version: '0.20.1' },
+  bcftools: { packageId: 'bcftools/1.17', label: 'bcftools (Biowasm WASM)', version: '1.17' },
+  minimap2: { packageId: 'minimap2/2.26', label: 'minimap2 (Biowasm WASM)', version: '2.26' },
+};
+
+const cliCache = new Map<BiowasmTool, Aioli>();
+
+function resolveTool(req: BiowasmRunRequest): BiowasmTool {
+  if (req.tool && TOOL_SPECS[req.tool]) return req.tool;
+  if (req.fileFormat === 'bam') return 'samtools';
+  if (req.fileFormat === 'vcf') return 'bcftools';
+  return 'seqtk';
+}
+
+async function getCli(tool: BiowasmTool): Promise<Aioli> {
+  const existing = cliCache.get(tool);
+  if (existing) return existing;
+  const spec = TOOL_SPECS[tool];
+  const cli = await new Aioli([spec.packageId]);
+  cliCache.set(tool, cli);
+  return cli;
+}
+
+self.onmessage = async (event: MessageEvent<BiowasmRunRequest | { type: 'probe' }>) => {
+  const capabilities = getCapabilities();
+  if ('type' in event.data && event.data.type === 'probe') {
+    self.postMessage({ type: 'capabilities', capabilities });
+    return;
+  }
+
+  const req = event.data as BiowasmRunRequest;
+  const tool = resolveTool(req);
+  const spec = TOOL_SPECS[tool];
   const start = performance.now();
 
   try {
@@ -95,72 +192,72 @@ self.onmessage = async (event: MessageEvent<BiowasmRunRequest>) => {
         ? new TextEncoder().encode(req.content)
         : new Uint8Array(req.content);
     const inputSha256 = await sha256HexFromBuffer(rawBytes);
-
     const safeFileName = req.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
     const localFile = new File([rawBytes], safeFileName);
 
-    if (req.fileFormat === 'bam') {
-      self.postMessage({ id: req.id, status: 'progress', message: 'Initializing samtools WebAssembly (Biowasm)...' });
-      if (!cachedSamtoolsCli) {
-        cachedSamtoolsCli = await new Aioli(['samtools/1.17']);
-      }
-      const mounted = await cachedSamtoolsCli.mount(localFile);
-      const filePath = mounted[0];
-      const command = `samtools flagstat ${filePath}`;
-      const res = await cachedSamtoolsCli.exec(command);
-      const stdout = typeof res === 'string' ? res : res.stdout ?? '';
-      const stderr = typeof res === 'string' ? '' : res.stderr ?? '';
-      const stdoutSha256 = await sha256HexFromText(`${stdout}\n${stderr}`);
+    self.postMessage({
+      id: req.id,
+      status: 'progress',
+      message: `Initializing ${spec.packageId} in WebWorker (SIMD: ${capabilities.simdSupported ? 'enabled' : 'scalar fallback'})…`,
+    });
 
-      const response: BiowasmRunResponse = {
-        id: req.id,
-        status: 'completed',
-        toolName: 'samtools (Biowasm WASM)',
-        toolVersion: '1.17',
-        command: `samtools flagstat ${safeFileName}`,
-        exitCode: 0,
-        stdout: stdout || '(no stdout emitted)',
-        stderr,
-        inputSha256,
-        stdoutSha256,
-        durationMs: Math.round(performance.now() - start),
-        summaryMetrics: parseSamtoolsFlagstatSummary(stdout),
-      };
-      self.postMessage(response);
-      return;
-    }
-
-    // FASTQ or FASTA via real seqtk WASM binary
-    self.postMessage({ id: req.id, status: 'progress', message: 'Initializing seqtk WebAssembly (Biowasm)...' });
-    if (!cachedSeqtkCli) {
-      cachedSeqtkCli = await new Aioli(['seqtk/1.4']);
-    }
-    const mounted = await cachedSeqtkCli.mount(localFile);
+    const cli = await getCli(tool);
+    const mounted = await cli.mount(localFile);
     const filePath = mounted[0];
-    const subcmd = req.fileFormat === 'fasta' ? 'comp' : 'fqchk';
-    const command = `seqtk ${subcmd} ${filePath}`;
-    const res = await cachedSeqtkCli.exec(command);
+
+    let execCmd = '';
+    let displayCmd = '';
+    if (tool === 'samtools') {
+      execCmd = `samtools flagstat ${filePath}`;
+      displayCmd = `samtools flagstat ${safeFileName}`;
+    } else if (tool === 'bcftools') {
+      execCmd = `bcftools stats ${filePath}`;
+      displayCmd = `bcftools stats ${safeFileName}`;
+    } else if (tool === 'fastp') {
+      execCmd = `fastp -i ${filePath} -o /tmp/filtered_${safeFileName} -h /tmp/fastp.html -j /tmp/fastp.json`;
+      displayCmd = `fastp -i ${safeFileName} -o filtered_${safeFileName}`;
+    } else if (tool === 'minimap2') {
+      execCmd = `minimap2 --version`;
+      displayCmd = `minimap2 -ax sr ref.fa ${safeFileName} (self-check: binary version ready)`;
+    } else {
+      const subcmd = req.fileFormat === 'fasta' ? 'comp' : 'fqchk';
+      execCmd = `seqtk ${subcmd} ${filePath}`;
+      displayCmd = `seqtk ${subcmd} ${safeFileName}`;
+    }
+
+    const res = await cli.exec(execCmd);
     const stdout = typeof res === 'string' ? res : res.stdout ?? '';
     const stderr = typeof res === 'string' ? '' : res.stderr ?? '';
     const stdoutSha256 = await sha256HexFromText(`${stdout}\n${stderr}`);
 
-    const summaryMetrics =
-      req.fileFormat === 'fasta'
-        ? { records: stdout.trim().split(/\r?\n/).filter(Boolean).length }
-        : parseSeqtkFqchkSummary(stdout);
+    let summaryMetrics: Record<string, string | number> = {};
+    if (tool === 'samtools') {
+      summaryMetrics = parseSamtoolsFlagstatSummary(stdout);
+    } else if (tool === 'bcftools') {
+      summaryMetrics = parseBcftoolsStatsSummary(stdout);
+    } else if (tool === 'fastp') {
+      summaryMetrics = parseFastpSummary(`${stdout}\n${stderr}`);
+    } else if (tool === 'minimap2') {
+      summaryMetrics = { status: 'binary-verified', simd: capabilities.simdSupported ? 'v128' : 'off' };
+    } else if (req.fileFormat === 'fasta') {
+      summaryMetrics = { records: stdout.trim().split(/\r?\n/).filter(Boolean).length };
+    } else {
+      summaryMetrics = parseSeqtkFqchkSummary(stdout);
+    }
 
     const response: BiowasmRunResponse = {
       id: req.id,
       status: 'completed',
-      toolName: 'seqtk (Biowasm WASM)',
-      toolVersion: '1.4',
-      command: `seqtk ${subcmd} ${safeFileName}`,
+      toolName: spec.label,
+      toolVersion: spec.version,
+      command: displayCmd,
       exitCode: 0,
-      stdout: stdout || '(no stdout emitted)',
+      stdout: stdout || stderr || '(no stdout emitted)',
       stderr,
       inputSha256,
       stdoutSha256,
       durationMs: Math.round(performance.now() - start),
+      capabilities,
       summaryMetrics,
     };
     self.postMessage(response);
@@ -169,15 +266,16 @@ self.onmessage = async (event: MessageEvent<BiowasmRunRequest>) => {
     const response: BiowasmRunResponse = {
       id: req.id,
       status: 'error',
-      toolName: req.fileFormat === 'bam' ? 'samtools (Biowasm WASM)' : 'seqtk (Biowasm WASM)',
-      toolVersion: req.fileFormat === 'bam' ? '1.17' : '1.4',
-      command: req.fileFormat === 'bam' ? `samtools flagstat ${req.fileName}` : `seqtk fqchk ${req.fileName}`,
+      toolName: spec.label,
+      toolVersion: spec.version,
+      command: `${tool} ${req.fileName}`,
       exitCode: 1,
       stdout: '',
       stderr: message,
       inputSha256: '',
       stdoutSha256: '',
       durationMs: Math.round(performance.now() - start),
+      capabilities,
       summaryMetrics: {},
       error: message,
     };

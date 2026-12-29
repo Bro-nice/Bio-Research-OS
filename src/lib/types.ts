@@ -12,6 +12,32 @@ export type ActorType = 'user' | 'agent-suggested' | 'pipeline-runner';
 
 export type EpistemicStatus = 'VALID' | 'STALE' | 'INVALIDATED';
 
+export type EpistemicClass = 'ESTABLISHED' | 'COMPUTED' | 'PREDICTION' | 'AI_HYPOTHESIS';
+
+export type CopilotMode = 'interpret' | 'critique' | 'next_experiment' | 'compare_literature';
+
+export type BioConnectorSource = 'pubmed' | 'uniprot' | 'ensembl' | 'string' | 'quickgo';
+
+export interface BioConnectorRecord {
+  id: string;
+  title: string;
+  subtitle?: string;
+  detail?: string;
+  url: string;
+}
+
+export interface BioConnectorResponse {
+  source: BioConnectorSource;
+  sourceLabel: string;
+  query: string;
+  url: string;
+  retrievedAt: string;
+  version: string;
+  status: 'live' | 'empty' | 'offline' | 'error';
+  notice: string;
+  records: BioConnectorRecord[];
+}
+
 export type StatisticalMethod = 'welch_log2cpm' | 'wilcoxon_ranksum';
 
 export type RobustnessLabel = 'Robust' | 'Method-Sensitive';
@@ -78,6 +104,7 @@ export interface GraphNode {
   metrics?: Record<string, string | number>;
   assertion?: ClaimAssertion;
   epistemic?: EpistemicEvaluation;
+  epistemicClass?: EpistemicClass;
   provenance: ProvenanceMeta;
 }
 
@@ -229,7 +256,20 @@ export interface NotebookCell {
 export interface DatasetFile {
   id: string;
   name: string;
-  format: 'fastq' | 'csv' | 'tsv' | 'fasta' | 'json' | 'bam';
+  format:
+    | 'fastq'
+    | 'csv'
+    | 'tsv'
+    | 'fasta'
+    | 'json'
+    | 'bam'
+    | 'sam'
+    | 'vcf'
+    | 'gff'
+    | 'gtf'
+    | 'bed'
+    | 'h5ad'
+    | 'pdb';
   sizeBytes: number;
   uploadedAt: string;
   uploadedBy: string;
@@ -292,6 +332,7 @@ export interface ChatMessage {
   citations?: CitationItem[];
   confidence?: 'Demo-Fixture' | 'Medium' | 'Low' | 'Speculation';
   verification?: ClaimVerificationResult;
+  mode?: CopilotMode;
   piiRedactions?: PiiRedaction[];
   scrubbedPrompt?: string;
   error?: boolean;

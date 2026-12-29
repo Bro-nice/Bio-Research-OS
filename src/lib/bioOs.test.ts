@@ -9,6 +9,8 @@ import {
   computeWilcoxonRankSum,
   exactStudentTwoSidedPValue,
   generateNextflowConfig,
+  generateNextflowRunCommand,
+  generateNextflowSamplesheet,
   parseCountMatrixCsv,
   parsePipelineYaml,
   reverseComplement,
@@ -17,6 +19,7 @@ import {
   runPseudoAlignment,
   serializePipelineYaml,
 } from './bioinformatics';
+import { buildConnectorLookupUrl, sanitizeConnectorQuery } from './bioConnectors';
 import { pluralize } from './format';
 import { evaluateClaimAssertion, propagateInvalidation } from './invalidationEngine';
 import { buildPyodidePreludeDocs } from './notebookKernel';
@@ -224,9 +227,25 @@ test('seedData uses 120-gene matrix, honest quant.sf Salmon output, and SYNTHETI
   assert.equal(stats.minPhredGoal, 30);
   assert.ok(buildPyodidePreludeDocs().includes('bio_os.get_dataset'));
 
-  const nf = generateNextflowConfig(project);
-  assert.ok(nf.includes("pseudo_aligner   = 'salmon'"));
+  const nf = generateNextflowConfig(project, 'all');
+  assert.ok(nf.includes("pseudo_aligner    = 'salmon'"));
   assert.ok(nf.includes('--qualified_quality_phred 30'));
+  assert.ok(nf.includes('docker {'));
+  assert.ok(nf.includes('singularity {'));
+  assert.ok(nf.includes('slurm {'));
+  assert.ok(nf.includes('awsbatch {'));
+  assert.ok(nf.includes('googlebatch {'));
+
+  const slurmOnly = generateNextflowConfig(project, 'slurm');
+  assert.ok(slurmOnly.includes('slurm {'));
+  assert.ok(!slurmOnly.includes('awsbatch {'));
+
+  const sheet = generateNextflowSamplesheet(project);
+  assert.ok(sheet.startsWith('sample,fastq_1,fastq_2,strandedness\n'));
+  assert.ok(sheet.includes('DS-001_nsclc_treated_R1.fastq'));
+
+  const cli = generateNextflowRunCommand(project, 'slurm');
+  assert.ok(cli.includes('-profile slurm,singularity'));
 });
 
 test('reportGenerator produces grounded markdown report with multiverse and negative-result sections', () => {
@@ -249,6 +268,7 @@ test('buildRoCrateZip packages valid JSON-LD 1.1 PROV-O crate contents', async (
   assert.ok(files.includes('ro-crate-metadata.json'));
   assert.ok(files.includes('pipeline/workflow.yaml'));
   assert.ok(files.includes('pipeline/nextflow.config'));
+  assert.ok(files.includes('pipeline/samplesheet.csv'));
   assert.ok(files.includes('manifest/sha256_manifest.txt'));
   assert.ok(files.includes('notebook/analysis.py'));
   assert.ok(files.includes('audit/claims_and_negative_results.json'));
@@ -296,4 +316,44 @@ test('exactStudentTwoSidedPValue yields calibrated unfloored p-values and revers
   assert.ok(pSmallT > 0.049 && pSmallT < 0.051);
   assert.equal(pluralize(1, 'claim'), '1 claim');
   assert.equal(pluralize(2, 'claim'), '2 claims');
+});
+
+test('propagateInvalidation flips claims to STALE and INVALIDATED on stricter pipeline cutoffs', () => {
+  const project = createSeedProjects()[0];
+  const strictFdr = propagateInvalidation(project, {
+    changeSummary: 'Stricter FDR=0.001',
+    lfcThreshold: 1.0,
+    padjThreshold: 0.001,
+    minPhred: 30,
+  });
+  const clm1Fdr = strictFdr.nodes.find((n) => n.id === 'CLM-001');
+  assert.equal(clm1Fdr?.epistemic?.status, 'STALE');
+
+  const strictLfc = propagateInvalidation(project, {
+    changeSummary: 'Stricter |log2FC|=2.8',
+    lfcThreshold: 2.8,
+    padjThreshold: 0.05,
+    minPhred: 30,
+  });
+  const clm1Lfc = strictLfc.nodes.find((n) => n.id === 'CLM-001');
+  assert.equal(clm1Lfc?.epistemic?.status, 'INVALIDATED');
+});
+
+test('bioConnectors sanitizes queries and constructs valid read-only API URLs', () => {
+  assert.equal(sanitizeConnectorQuery('EGFR; DROP TABLE--<script>'), 'EGFR DROP TABLE-- script');
+  assert.ok(buildConnectorLookupUrl('pubmed', 'KRAS G12C').includes('eutils.ncbi.nlm.nih.gov'));
+  assert.ok(buildConnectorLookupUrl('uniprot', 'EGFR').includes('rest.uniprot.org'));
+  assert.ok(buildConnectorLookupUrl('ensembl', 'DUSP6').includes('rest.ensembl.org'));
+  assert.ok(buildConnectorLookupUrl('string', 'KRAS').includes('string-db.org'));
+  assert.ok(buildConnectorLookupUrl('quickgo', 'MAPK').includes('ebi.ac.uk/QuickGO'));
+});
+
+test('parseCountMatrixCsv parses both CSV and tab-delimited TSV count matrices', () => {
+  const csv = 'gene,ctrl_1,ctrl_2,trt_1,trt_2\nEGFR,100,110,500,520\nDUSP6,800,790,120,130';
+  const tsv = '"gene"\t"ctrl_1"\t"ctrl_2"\t"trt_1"\t"trt_2"\n"EGFR"\t100\t110\t500\t520\n"DUSP6"\t800\t790\t120\t130';
+  const fromCsv = parseCountMatrixCsv(csv);
+  const fromTsv = parseCountMatrixCsv(tsv);
+  assert.equal(fromCsv.length, 2);
+  assert.equal(fromTsv.length, 2);
+  assert.deepEqual(fromTsv, fromCsv);
 });

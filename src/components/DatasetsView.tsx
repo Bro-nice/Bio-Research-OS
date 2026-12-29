@@ -1,0 +1,323 @@
+import { useState } from 'react';
+import { Check, Copy, ExternalLink, Search, Upload } from 'lucide-react';
+import { BIO_CONNECTORS } from '../lib/bioConnectors';
+import { formatBytes, formatShortTime, truncateHashMiddle } from '../lib/format';
+import type { BioConnectorResponse, BioConnectorSource, ResearchProject } from '../lib/types';
+
+interface DatasetsViewProps {
+  project: ResearchProject;
+  onUploadClick: () => void;
+  onInspectNode: (nodeId: string) => void;
+  onLookupConnector: (source: BioConnectorSource, query: string) => Promise<BioConnectorResponse>;
+}
+
+const SUPPORTED_FORMATS = ['FASTQ', 'FASTA', 'BAM/SAM', 'VCF', 'GFF/GTF', 'BED', 'CSV/TSV', 'H5AD', 'PDB'];
+
+export function DatasetsView({
+  project,
+  onUploadClick,
+  onInspectNode,
+  onLookupConnector,
+}: DatasetsViewProps) {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [connectorSource, setConnectorSource] = useState<BioConnectorSource>('pubmed');
+  const [connectorQuery, setConnectorQuery] = useState('KRAS G12C DUSP6 resistance');
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [lookupResult, setLookupResult] = useState<BioConnectorResponse | null>(null);
+  const [lookupError, setLookupError] = useState('');
+
+  const activeDescriptor = BIO_CONNECTORS.find((c) => c.id === connectorSource) ?? BIO_CONNECTORS[0];
+
+  const handleCopy = async (id: string, hash: string) => {
+    try {
+      await navigator.clipboard.writeText(hash);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!connectorQuery.trim()) return;
+    setLookupBusy(true);
+    setLookupError('');
+    try {
+      const res = await onLookupConnector(connectorSource, connectorQuery.trim());
+      setLookupResult(res);
+    } catch (err) {
+      setLookupError(err instanceof Error ? err.message : 'Unable to execute biological DB lookup.');
+      setLookupResult(null);
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 lg:px-10 py-8 space-y-8">
+      <header className="flex flex-wrap items-end justify-between gap-4 pb-5 border-b border-[var(--border-hairline)]">
+        <div className="space-y-1.5">
+          <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]">
+            Datasets Manifest
+          </h1>
+          <p className="text-[13px] text-[var(--ink-muted)]">
+            Immutable raw files checksummed with SHA-256 at ingest. Supported formats:
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            {SUPPORTED_FORMATS.map((fmt) => (
+              <span
+                key={fmt}
+                className="font-mono text-[11px] px-1.5 py-0.5 border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--ink-secondary)] rounded-[2px]"
+              >
+                {fmt}
+              </span>
+            ))}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onUploadClick}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[13px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 rounded-[2px] instrument-ease cursor-pointer shrink-0"
+        >
+          <Upload className="w-3.5 h-3.5" />
+          Register File
+        </button>
+      </header>
+
+      {project.datasets.length === 0 ? (
+        <div className="py-16 border border-[var(--border-hairline)] rounded-[2px] text-center space-y-3">
+          <p className="text-[13px] text-[var(--ink-muted)]">
+            No datasets registered in this project yet.
+          </p>
+          <button
+            type="button"
+            onClick={onUploadClick}
+            className="px-3.5 py-1.5 text-[13px] font-medium border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            Upload First Dataset
+          </button>
+        </div>
+      ) : (
+        <div className="overflow-x-auto border border-[var(--border-hairline)] rounded-[2px]">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="bg-[var(--bg-panel)] border-b border-[var(--border-hairline)] text-[12px] text-[var(--ink-muted)]">
+                <th className="py-2.5 px-3.5 font-medium">ID</th>
+                <th className="py-2.5 px-3.5 font-medium">File</th>
+                <th className="py-2.5 px-3.5 font-medium">Format</th>
+                <th className="py-2.5 px-3.5 font-medium text-right">Size</th>
+                <th className="py-2.5 px-3.5 font-medium">SHA-256</th>
+                <th className="py-2.5 px-3.5 font-medium">Uploaded</th>
+                <th className="py-2.5 px-3.5 font-medium text-right">Inspect</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-hairline)] text-[13px]">
+              {project.datasets.map((ds) => (
+                <tr
+                  key={ds.id}
+                  onClick={() => onInspectNode(ds.id)}
+                  className="hover:bg-[var(--bg-hover)] instrument-ease cursor-pointer"
+                >
+                  <td className="py-2.5 px-3.5 font-mono text-[12px] font-medium text-[var(--ink-primary)] whitespace-nowrap">
+                    {ds.id}
+                  </td>
+                  <td className="py-2.5 px-3.5 min-w-[220px]">
+                    <div className="text-[var(--ink-primary)] font-medium">{ds.name}</div>
+                    <div className="text-[12px] text-[var(--ink-muted)]">
+                      {ds.description}
+                      {ds.isSyntheticFixture ? ' · synthetic demo fixture' : ''}
+                    </div>
+                  </td>
+                  <td className="py-2.5 px-3.5 font-mono text-[12px] uppercase text-[var(--ink-secondary)]">
+                    {ds.format}
+                  </td>
+                  <td className="py-2.5 px-3.5 font-mono text-[12px] tabular-nums text-right text-[var(--ink-primary)] whitespace-nowrap">
+                    {formatBytes(ds.sizeBytes)}
+                  </td>
+                  <td
+                    className="py-2.5 px-3.5 whitespace-nowrap"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(ds.id, ds.checksumSha256)}
+                      title={`Copy SHA-256 for ${ds.id}: ${ds.checksumSha256}`}
+                      className="inline-flex items-center gap-1.5 font-mono text-[12px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <span>{truncateHashMiddle(ds.checksumSha256, 6, 4)}</span>
+                      {copiedId === ds.id ? (
+                        <Check className="w-3.5 h-3.5" style={{ color: 'var(--status-valid)' }} />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
+                      )}
+                    </button>
+                  </td>
+                  <td className="py-2.5 px-3.5 font-mono text-[12px] tabular-nums text-[var(--ink-muted)] whitespace-nowrap">
+                    {formatShortTime(ds.uploadedAt)}
+                  </td>
+                  <td className="py-2.5 px-3.5 text-right whitespace-nowrap">
+                    <span className="text-[12px] font-medium" style={{ color: 'var(--accent-focus)' }}>
+                      Inspect
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Read-Only External Biological Data Connectors */}
+      <section className="pt-4 border-t border-[var(--border-hairline)] space-y-4">
+        <div className="space-y-1">
+          <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+            Biological Database Lookups
+          </h2>
+          <p className="text-[12px] text-[var(--ink-muted)]">
+            Read-only live queries reporting source, version, retrieval timestamp, and offline status. Never fabricates records.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {BIO_CONNECTORS.map((c) => {
+            const active = c.id === connectorSource;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => {
+                  setConnectorSource(c.id);
+                  setLookupResult(null);
+                  setLookupError('');
+                  setConnectorQuery(
+                    c.id === 'pubmed'
+                      ? 'KRAS G12C DUSP6 resistance'
+                      : c.id === 'uniprot'
+                        ? 'EGFR'
+                        : c.id === 'ensembl'
+                          ? 'DUSP6'
+                          : c.id === 'string'
+                            ? 'KRAS'
+                            : 'MAPK cascade'
+                  );
+                }}
+                className={`px-2.5 py-1 text-[12px] font-medium rounded-[2px] border cursor-pointer instrument-ease ${
+                  active
+                    ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)]'
+                    : 'bg-[var(--bg-panel)] text-[var(--ink-muted)] border-[var(--border-hairline)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                {c.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <form onSubmit={handleLookup} className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            aria-label={`Search ${activeDescriptor.label}`}
+            value={connectorQuery}
+            onChange={(e) => setConnectorQuery(e.target.value)}
+            placeholder={activeDescriptor.placeholder}
+            className="flex-1 min-w-[240px] px-3 py-1.5 text-[13px] font-mono bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent-focus)]"
+          />
+          <button
+            type="submit"
+            disabled={lookupBusy || !connectorQuery.trim()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-40 rounded-[2px] cursor-pointer instrument-ease"
+          >
+            <Search className="w-3.5 h-3.5" />
+            {lookupBusy ? 'Querying…' : `Query ${activeDescriptor.label}`}
+          </button>
+        </form>
+
+        {lookupError && (
+          <div
+            className="px-3.5 py-2.5 text-[12px] font-mono border rounded-[2px]"
+            style={{
+              color: 'var(--status-invalid)',
+              backgroundColor: 'var(--status-invalid-bg)',
+              borderColor: 'var(--status-invalid)',
+            }}
+          >
+            {lookupError}
+          </div>
+        )}
+
+        {lookupResult && (
+          <div className="border border-[var(--border-hairline)] bg-[var(--bg-elevated)] rounded-[2px] overflow-hidden">
+            <div className="px-3.5 py-2.5 bg-[var(--bg-panel)] border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] font-mono">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="px-1.5 py-0.5 rounded-[2px] uppercase"
+                  style={{
+                    color:
+                      lookupResult.status === 'live'
+                        ? 'var(--status-valid)'
+                        : lookupResult.status === 'offline'
+                          ? 'var(--status-stale)'
+                          : 'var(--ink-secondary)',
+                    backgroundColor:
+                      lookupResult.status === 'live'
+                        ? 'var(--status-valid-bg)'
+                        : lookupResult.status === 'offline'
+                          ? 'var(--status-stale-bg)'
+                          : 'var(--bg-hover)',
+                  }}
+                >
+                  {lookupResult.status}
+                </span>
+                <span className="text-[var(--ink-primary)]">{lookupResult.sourceLabel}</span>
+                <span className="text-[var(--ink-muted)]">· {lookupResult.version}</span>
+              </div>
+              <span className="text-[var(--ink-muted)] tabular-nums">
+                Retrieved {formatShortTime(lookupResult.retrievedAt)}
+              </span>
+            </div>
+
+            <div className="px-3.5 py-2.5 text-[12px] text-[var(--ink-secondary)] border-b border-[var(--border-hairline)]">
+              {lookupResult.notice}
+            </div>
+
+            {lookupResult.records.length > 0 && (
+              <ul className="divide-y divide-[var(--border-hairline)]">
+                {lookupResult.records.map((rec) => (
+                  <li key={rec.id} className="px-3.5 py-3 flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[12px] font-medium text-[var(--ink-primary)]">
+                          {rec.id}
+                        </span>
+                        {rec.subtitle && (
+                          <span className="text-[12px] text-[var(--ink-muted)]">{rec.subtitle}</span>
+                        )}
+                      </div>
+                      <div className="text-[13px] text-[var(--ink-primary)] leading-snug">
+                        {rec.title}
+                      </div>
+                      {rec.detail && (
+                        <div className="text-[12px] text-[var(--ink-muted)]">{rec.detail}</div>
+                      )}
+                    </div>
+                    <a
+                      href={rec.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-[12px] font-mono shrink-0 hover:underline"
+                      style={{ color: 'var(--accent-focus)' }}
+                    >
+                      Source
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

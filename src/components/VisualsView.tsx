@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, Crosshair, Layers, SlidersHorizontal } from 'lucide-react';
 import { selectProjectStats } from '../lib/selectors';
 import type { DifferentialExpressionRow, ResearchProject, StatisticalMethod } from '../lib/types';
 
 interface VisualsViewProps {
   project: ResearchProject;
-  onInspectNode: (nodeId: string) => void;
+  selectedGene?: string | null;
+  onInspectGene: (gene: string) => void;
+  onInspectNode?: (nodeId: string) => void;
   onMultiverseUpdate: (payload: {
     statMethod: StatisticalMethod;
     excludedReplicates: string[];
@@ -17,20 +18,20 @@ const REPLICATE_IDS = ['ctrl_1', 'ctrl_2', 'ctrl_3', 'trt_1', 'trt_2', 'trt_3'];
 
 export function VisualsView({
   project,
-  onInspectNode,
+  selectedGene,
+  onInspectGene,
   onMultiverseUpdate,
   busy,
 }: VisualsViewProps) {
-  const [selectedGene, setSelectedGene] = useState<DifferentialExpressionRow | null>(
-    project.degResults[0] ?? null
-  );
   const [lfcLine, setLfcLine] = useState(1.0);
-  const [hoverInfo, setHoverInfo] = useState<{
+  const [hoverPt, setHoverPt] = useState<{
     gene: string;
-    x: number;
-    y: number;
+    cx: number;
+    cy: number;
     lfc: number;
     padj: number;
+    ctrl: number;
+    trt: number;
   } | null>(null);
 
   const stats = selectProjectStats(project);
@@ -47,36 +48,24 @@ export function VisualsView({
       ? row.wilcoxonRegulation
       : row.regulation;
 
-  const activeSelected =
-    selectedGene ? deg.find((r) => r.gene === selectedGene.gene) ?? deg[0] ?? null : deg[0] ?? null;
-
   const volcano = useMemo(() => {
-    const w = 680;
+    const w = 760;
     const h = 360;
     const padL = 56;
-    const padR = 26;
-    const padT = 24;
+    const padR = 24;
+    const padT = 22;
     const padB = 46;
     const plotW = w - padL - padR;
     const plotH = h - padT - padB;
-
-    const maxAbsX = Math.max(
-      2.5,
-      Math.ceil(Math.max(...deg.map((d) => Math.abs(d.log2FoldChange)), 2) * 1.15)
-    );
+    const maxAbsX = Math.max(2.5, Math.ceil(Math.max(...deg.map((d) => Math.abs(d.log2FoldChange)), 2) * 1.15));
     const negLogP = (p: number) => Math.min(30, -Math.log10(Math.max(1e-30, p)));
-    const rawMaxY = Math.max(
-      ...deg.map((d) => negLogP(activeMethod === 'wilcoxon_ranksum' ? (d.wilcoxonPValue ?? d.padj) : d.padj)),
-      3
-    );
+    const rawMaxY = Math.max(...deg.map((d) => negLogP(getPVal(d))), 3);
     const maxY = Math.max(4, Math.ceil(rawMaxY * 1.12));
     const tickStep = maxY > 14 ? 4 : maxY > 8 ? 2 : 1;
     const yTicks: number[] = [];
     for (let t = 0; t <= maxY; t += tickStep) yTicks.push(t);
-
     const sx = (lfc: number) => padL + ((lfc + maxAbsX) / (2 * maxAbsX)) * plotW;
     const sy = (val: number) => padT + plotH - (val / maxY) * plotH;
-
     return { w, h, padL, padR, padT, padB, plotW, plotH, maxAbsX, maxY, yTicks, sx, sy, negLogP };
   }, [deg, activeMethod]);
 
@@ -98,34 +87,31 @@ export function VisualsView({
     if (next.has(repId)) {
       next.delete(repId);
     } else {
-      const groupPrefix = repId.startsWith('ctrl_') ? 'ctrl_' : 'trt_';
-      const remainingInGroup = REPLICATE_IDS.filter(
-        (id) => id.startsWith(groupPrefix) && !next.has(id) && id !== repId
+      const prefix = repId.startsWith('ctrl_') ? 'ctrl_' : 'trt_';
+      const remaining = REPLICATE_IDS.filter(
+        (id) => id.startsWith(prefix) && !next.has(id) && id !== repId
       );
-      if (remainingInGroup.length < 2) return;
+      if (remaining.length < 2) return;
       next.add(repId);
     }
-    await onMultiverseUpdate({
-      statMethod: activeMethod,
-      excludedReplicates: Array.from(next),
-    });
+    await onMultiverseUpdate({ statMethod: activeMethod, excludedReplicates: Array.from(next) });
   };
 
   return (
-    <div className="space-y-10">
-      {/* Masthead */}
-      <header className="pb-6 border-b border-[#141413] space-y-5">
-        <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
-          <div className="space-y-2 max-w-2xl">
-            <h1 className="font-display text-[clamp(1.75rem,3vw,2.4rem)] font-medium tracking-[-0.02em] leading-[1.1] text-[#141413]">
-              Figures &amp; Multiverse Sensitivity
+    <div className="h-full overflow-y-auto px-6 lg:px-10 py-8 space-y-8 bg-[var(--bg-canvas)]">
+      {/* Header & Multiverse Calibration */}
+      <header className="space-y-4 pb-5 border-b border-[var(--border-hairline)]">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]">
+              Precision Visualizations
             </h1>
-            <p className="text-sm text-[#43413D] leading-relaxed">
-              Compare parametric Welch t-test on <code className="font-mono text-xs text-[#141413]">log2(CPM+1)</code> against exact nonparametric Wilcoxon rank-sum and test replicate exclusion live.
+            <p className="text-[13px] text-[var(--ink-muted)]">
+              Welch log2-CPM (BH FDR) vs. exact Wilcoxon rank-sum sensitivity. Click any locus to open the inspector.
             </p>
           </div>
-          <label className="flex items-center gap-3 text-xs text-[#6E6A62] shrink-0">
-            <span>|log2FC| guide</span>
+          <label className="flex items-center gap-3 text-[12px] text-[var(--ink-muted)] font-mono">
+            <span>|log2FC|</span>
             <input
               type="range"
               min="0.5"
@@ -133,64 +119,49 @@ export function VisualsView({
               step="0.1"
               value={lfcLine}
               onChange={(e) => setLfcLine(Number(e.target.value))}
-              className="w-28 accent-[#1B3F6E]"
+              className="w-24 accent-[var(--accent-focus)]"
             />
-            <span className="font-mono tabular-nums font-semibold text-[#141413] w-9 text-right">
+            <span className="tabular-nums text-[var(--ink-primary)] w-9 text-right">
               ±{lfcLine.toFixed(1)}
             </span>
           </label>
         </div>
 
-        {/* Multiverse Controls Bar */}
-        <div className="pt-4 border-t border-[#DCD7CC] flex flex-wrap items-center justify-between gap-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 text-[12px]">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="inline-flex items-center gap-1.5 font-medium text-[#141413]">
-              <SlidersHorizontal className="w-3.5 h-3.5 text-[#6E6A62]" />
-              Statistical lens
-            </span>
-            <div className="inline-flex p-0.5 bg-[#F0EDE6] border border-[#DCD7CC] rounded-[2px]">
+            <div className="inline-flex border border-[var(--border-hairline)] bg-[var(--bg-panel)] rounded-[2px] p-0.5">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() =>
-                  onMultiverseUpdate({
-                    statMethod: 'welch_log2cpm',
-                    excludedReplicates: Array.from(excluded),
-                  })
-                }
-                className={`px-3 py-1.5 font-medium rounded-[1px] cursor-pointer transition-colors ${
+                onClick={() => onMultiverseUpdate({ statMethod: 'welch_log2cpm', excludedReplicates: Array.from(excluded) })}
+                className={`px-2.5 py-1 font-medium rounded-[2px] cursor-pointer instrument-ease ${
                   activeMethod === 'welch_log2cpm'
-                    ? 'bg-[#FFFEFC] text-[#141413] border border-[#C8C1B2]'
-                    : 'text-[#6E6A62] hover:text-[#141413] border border-transparent'
+                    ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border border-[var(--border-strong)]'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)] border border-transparent'
                 }`}
               >
-                Welch log2-CPM (BH FDR)
+                Welch log2-CPM
               </button>
               <button
                 type="button"
                 disabled={busy}
-                onClick={() =>
-                  onMultiverseUpdate({
-                    statMethod: 'wilcoxon_ranksum',
-                    excludedReplicates: Array.from(excluded),
-                  })
-                }
-                className={`px-3 py-1.5 font-medium rounded-[1px] cursor-pointer transition-colors ${
+                onClick={() => onMultiverseUpdate({ statMethod: 'wilcoxon_ranksum', excludedReplicates: Array.from(excluded) })}
+                className={`px-2.5 py-1 font-medium rounded-[2px] cursor-pointer instrument-ease ${
                   activeMethod === 'wilcoxon_ranksum'
-                    ? 'bg-[#FFFEFC] text-[#141413] border border-[#C8C1B2]'
-                    : 'text-[#6E6A62] hover:text-[#141413] border border-transparent'
+                    ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border border-[var(--border-strong)]'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)] border border-transparent'
                 }`}
               >
-                Wilcoxon Rank-Sum (Exact)
+                Wilcoxon Exact
               </button>
             </div>
-            <span className="font-mono text-[#6E6A62]">
+            <span className="font-mono text-[var(--ink-muted)] tabular-nums">
               {stats.robustCount} Robust · {stats.sensitiveCount} Method-Sensitive
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="font-medium text-[#43413D] mr-1">Replicates</span>
+          <div className="flex flex-wrap items-center gap-1.5 font-mono">
+            <span className="text-[var(--ink-muted)] mr-1">Replicates</span>
             {REPLICATE_IDS.map((rep) => {
               const isExcluded = excluded.has(rep);
               return (
@@ -199,12 +170,21 @@ export function VisualsView({
                   type="button"
                   disabled={busy}
                   onClick={() => toggleReplicate(rep)}
-                  title={isExcluded ? `Restore ${rep}` : `Exclude ${rep} as outlier`}
-                  className={`px-2 py-1 font-mono text-[11px] rounded-[2px] border cursor-pointer transition-colors ${
+                  className="px-2 py-0.5 rounded-[2px] border text-[12px] cursor-pointer instrument-ease"
+                  style={
                     isExcluded
-                      ? 'bg-[#FAEDED] border-[#D9A6A6] text-[#9B2C2C] line-through'
-                      : 'bg-[#FFFEFC] border-[#C8C1B2] text-[#141413] hover:border-[#141413]'
-                  }`}
+                      ? {
+                          borderColor: 'var(--status-invalid)',
+                          color: 'var(--status-invalid)',
+                          backgroundColor: 'var(--status-invalid-bg)',
+                          textDecoration: 'line-through',
+                        }
+                      : {
+                          borderColor: 'var(--border-hairline)',
+                          color: 'var(--ink-secondary)',
+                          backgroundColor: 'var(--bg-elevated)',
+                        }
+                  }
                 >
                   {rep}
                 </button>
@@ -212,447 +192,316 @@ export function VisualsView({
             })}
           </div>
         </div>
-
-        <p className="text-[11px] font-mono text-[#6E6A62]">
-          Note: Full negative-binomial GLM differential expression (<code className="text-[#141413]">DESeq2</code> / <code className="text-[#141413]">edgeR</code>) requires server/container execution via <code className="text-[#141413]">services/bio-engine/</code> (FastAPI + PyDESeq2).
-        </p>
       </header>
 
+      {/* Figure 1: Full-Width Volcano Plot */}
       {deg.length === 0 ? (
-        <div className="border-t border-b border-[#DCD7CC] py-16 text-center space-y-2">
-          <Layers className="w-7 h-7 text-[#C8C1B2] mx-auto" />
-          <p className="font-display text-lg text-[#141413]">No differential expression results yet</p>
-          <p className="text-xs text-[#6E6A62]">
-            Execute the RNA-seq pipeline on a count matrix to render publication figures.
-          </p>
+        <div className="py-16 border border-[var(--border-hairline)] rounded-[2px] text-center text-[13px] text-[var(--ink-muted)]">
+          No differential expression data available. Run the pipeline to generate figures.
         </div>
       ) : (
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-          {/* Figure 1: Archival Engraving Volcano Plot */}
-          <figure className="lg:col-span-8 bg-[#FFFEFC] border border-[#DCD7CC] rounded-[2px] p-6 flex flex-col justify-between gap-4">
-            <div className="flex flex-wrap items-baseline justify-between gap-4">
-              <div>
-                <h2 className="font-display text-[19px] font-medium text-[#141413]">
-                  Figure 1. Differential Expression Volcano Plot
-                </h2>
-                <p className="text-xs text-[#6E6A62] mt-0.5 font-mono">
-                  {activeMethod === 'wilcoxon_ranksum' ? 'Exact Wilcoxon Rank-Sum' : 'Welch log2-CPM (BH FDR)'} · {stats.testedGenes} genes · {deg[0]?.sourceDatasetId} → {deg[0]?.resultNodeId}
-                </p>
-              </div>
-              <div className="flex items-center gap-4 text-xs text-[#43413D]">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#1B3F6E]" /> Up
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#115E49]" /> Down
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#9F998E]" /> NS
-                </span>
-              </div>
+        <figure className="border border-[var(--border-hairline)] rounded-[2px] p-5 bg-[var(--bg-elevated)] space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-3">
+            <div>
+              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                Figure 1. Differential Expression Volcano Plot
+              </h2>
+              <p className="text-[12px] font-mono text-[var(--ink-muted)] mt-0.5">
+                {stats.testedGenes} genes · unfloored {activeMethod === 'wilcoxon_ranksum' ? 'exact Wilcoxon p' : 'BH-adjusted padj'}
+              </p>
             </div>
+            <div className="flex items-center gap-4 text-[12px] text-[var(--ink-secondary)]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--status-valid)' }} />
+                Up
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--status-stale)' }} />
+                Down
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: 'var(--chart-neutral)' }} />
+                NS
+              </span>
+            </div>
+          </div>
 
-            <div className="relative overflow-x-auto flex-1">
-              <svg
-                viewBox={`0 0 ${volcano.w} ${volcano.h}`}
-                role="img"
-                aria-label="Interactive volcano plot of differential gene expression"
-                className="w-full h-auto max-h-[370px] cursor-crosshair select-none"
-              >
-                <rect
-                  x={volcano.padL}
-                  y={volcano.padT}
-                  width={volcano.plotW}
-                  height={volcano.plotH}
-                  fill="#FCFBF8"
-                  stroke="#DCD7CC"
-                  strokeWidth={1}
-                />
-
-                {volcano.yTicks.map((t) => (
+          <div className="relative overflow-x-auto">
+            <svg
+              viewBox={`0 0 ${volcano.w} ${volcano.h}`}
+              className="w-full h-auto max-h-[380px] cursor-crosshair select-none"
+              role="img"
+              aria-label="Volcano plot"
+            >
+              {volcano.yTicks.map((t) => (
+                <g key={t}>
+                  <line
+                    x1={volcano.padL}
+                    x2={volcano.padL + volcano.plotW}
+                    y1={volcano.sy(t)}
+                    y2={volcano.sy(t)}
+                    stroke="var(--chart-grid)"
+                  />
+                  <text
+                    x={volcano.padL - 8}
+                    y={volcano.sy(t) + 3.5}
+                    textAnchor="end"
+                    fill="var(--ink-muted)"
+                    fontFamily="JetBrains Mono, monospace"
+                    fontSize={11}
+                  >
+                    {t}
+                  </text>
+                </g>
+              ))}
+              {[-3, -2, -1, 0, 1, 2, 3]
+                .filter((t) => Math.abs(t) <= volcano.maxAbsX)
+                .map((t) => (
                   <g key={t}>
                     <line
-                      x1={volcano.padL}
-                      x2={volcano.padL + volcano.plotW}
-                      y1={volcano.sy(t)}
-                      y2={volcano.sy(t)}
-                      stroke="#E6E2D8"
-                      strokeDasharray="2 3"
+                      x1={volcano.sx(t)}
+                      x2={volcano.sx(t)}
+                      y1={volcano.padT}
+                      y2={volcano.padT + volcano.plotH}
+                      stroke={t === 0 ? 'var(--border-strong)' : 'var(--chart-grid)'}
                     />
                     <text
-                      x={volcano.padL - 8}
-                      y={volcano.sy(t) + 4}
-                      textAnchor="end"
-                      fill="#6E6A62"
-                      fontFamily="IBM Plex Mono, monospace"
-                      fontSize={10}
+                      x={volcano.sx(t)}
+                      y={volcano.padT + volcano.plotH + 18}
+                      textAnchor="middle"
+                      fill="var(--ink-muted)"
+                      fontFamily="JetBrains Mono, monospace"
+                      fontSize={11}
                     >
                       {t}
                     </text>
                   </g>
                 ))}
 
-                {[-3, -2, -1, 0, 1, 2, 3]
-                  .filter((t) => Math.abs(t) <= volcano.maxAbsX)
-                  .map((t) => (
-                    <g key={t}>
-                      <line
-                        x1={volcano.sx(t)}
-                        x2={volcano.sx(t)}
-                        y1={volcano.padT}
-                        y2={volcano.padT + volcano.plotH}
-                        stroke={t === 0 ? '#C8C1B2' : '#E6E2D8'}
-                        strokeDasharray={t === 0 ? undefined : '2 3'}
-                      />
-                      <text
-                        x={volcano.sx(t)}
-                        y={volcano.padT + volcano.plotH + 16}
-                        textAnchor="middle"
-                        fill="#6E6A62"
-                        fontFamily="IBM Plex Mono, monospace"
-                        fontSize={10}
-                      >
-                        {t}
-                      </text>
-                    </g>
-                  ))}
-
-                <line
-                  x1={volcano.sx(-lfcLine)}
-                  x2={volcano.sx(-lfcLine)}
-                  y1={volcano.padT}
-                  y2={volcano.padT + volcano.plotH}
-                  stroke="#115E49"
-                  strokeDasharray="4 3"
-                  strokeWidth={1}
-                  opacity={0.7}
-                />
-                <line
-                  x1={volcano.sx(lfcLine)}
-                  x2={volcano.sx(lfcLine)}
-                  y1={volcano.padT}
-                  y2={volcano.padT + volcano.plotH}
-                  stroke="#1B3F6E"
-                  strokeDasharray="4 3"
-                  strokeWidth={1}
-                  opacity={0.7}
-                />
-                <line
-                  x1={volcano.padL}
-                  x2={volcano.padL + volcano.plotW}
-                  y1={fdrThresholdY}
-                  y2={fdrThresholdY}
-                  stroke="#6E6A62"
-                  strokeDasharray="4 3"
-                  strokeWidth={1}
-                  opacity={0.75}
-                />
-                <text
-                  x={volcano.padL + volcano.plotW - 6}
-                  y={activeMethod === 'wilcoxon_ranksum' ? fdrThresholdY + 14 : fdrThresholdY - 5}
-                  textAnchor="end"
-                  fill="#6E6A62"
-                  fontFamily="IBM Plex Mono, monospace"
-                  fontSize={9}
-                >
-                  {activeMethod === 'wilcoxon_ranksum' ? 'p = 0.10 (n=3v3 exact floor)' : 'padj = 0.05'}
-                </text>
-
-                <text
-                  x={volcano.padL + volcano.plotW / 2}
-                  y={volcano.h - 10}
-                  textAnchor="middle"
-                  fill="#43413D"
-                  fontFamily="DM Sans, sans-serif"
-                  fontSize={11}
-                  fontWeight={500}
-                >
-                  log2 Fold Change (Treated / Control)
-                </text>
-                <text
-                  x={16}
-                  y={volcano.padT + volcano.plotH / 2}
-                  textAnchor="middle"
-                  transform={`rotate(-90 16 ${volcano.padT + volcano.plotH / 2})`}
-                  fill="#43413D"
-                  fontFamily="DM Sans, sans-serif"
-                  fontSize={11}
-                  fontWeight={500}
-                >
-                  {activeMethod === 'wilcoxon_ranksum' ? '-log10 (exact Wilcoxon p)' : '-log10 (BH adjusted p)'}
-                </text>
-
-                {(() => {
-                  const sorted = [...deg].sort((a, b) => a.log2FoldChange - b.log2FoldChange);
-                  const points = sorted.map((row) => {
-                    const pVal = getPVal(row);
-                    return {
-                      row,
-                      pVal,
-                      cx: volcano.sx(row.log2FoldChange),
-                      cy: volcano.sy(volcano.negLogP(pVal)),
-                      reg: getReg(row),
-                      isSelected: activeSelected?.gene === row.gene,
-                    };
-                  });
-
-                  const placedLabels: Array<{ x: number; y: number }> = [];
-                  const labelsToRender: Array<{ gene: string; x: number; y: number; isSelected: boolean }> = [];
-
-                  for (const pt of [...points].sort((a, b) => (b.isSelected ? 1 : 0) - (a.isSelected ? 1 : 0) || Math.abs(b.row.log2FoldChange) - Math.abs(a.row.log2FoldChange))) {
-                    const shouldTryLabel = Math.abs(pt.row.log2FoldChange) >= Math.max(lfcLine, 1.4) || pt.isSelected;
-                    if (!shouldTryLabel) continue;
-
-                    // Try candidate offsets (above, further above, below, slightly shifted)
-                    const candidates = [
-                      { x: pt.cx, y: pt.cy - 10 },
-                      { x: pt.cx, y: pt.cy + 16 },
-                      { x: pt.cx - 22, y: pt.cy - 14 },
-                      { x: pt.cx + 22, y: pt.cy - 14 },
-                      { x: pt.cx, y: pt.cy - 22 },
-                    ];
-                    const chosen = candidates.find(
-                      (cand) =>
-                        cand.y >= volcano.padT + 10 &&
-                        cand.y <= volcano.padT + volcano.plotH - 6 &&
-                        cand.x >= volcano.padL + 22 &&
-                        cand.x <= volcano.padL + volcano.plotW - 22 &&
-                        !placedLabels.some((p) => Math.abs(p.x - cand.x) < 42 && Math.abs(p.y - cand.y) < 12) &&
-                        !points.some((other) => other.row.gene !== pt.row.gene && Math.abs(other.cx - cand.x) < 18 && Math.abs(other.cy - cand.y) < 8)
-                    );
-                    if (chosen || pt.isSelected) {
-                      const finalPos = chosen ?? {
-                        x: Math.max(volcano.padL + 22, Math.min(volcano.padL + volcano.plotW - 22, pt.cx)),
-                        y: Math.max(volcano.padT + 10, pt.cy - 12),
-                      };
-                      placedLabels.push(finalPos);
-                      labelsToRender.push({
-                        gene: pt.row.gene,
-                        x: finalPos.x,
-                        y: finalPos.y,
-                        isSelected: pt.isSelected,
-                      });
-                    }
-                  }
-
-                  return (
-                    <>
-                      {points.map(({ row, pVal, cx, cy, reg, isSelected }) => {
-                        const fill =
-                          reg === 'Up' && row.log2FoldChange >= lfcLine
-                            ? '#1B3F6E'
-                            : reg === 'Down' && row.log2FoldChange <= -lfcLine
-                              ? '#115E49'
-                              : '#9F998E';
-                        return (
-                          <circle
-                            key={row.gene}
-                            cx={cx}
-                            cy={cy}
-                            r={isSelected ? 7.5 : reg === 'NS' ? 3.5 : 5.2}
-                            fill={fill}
-                            fillOpacity={reg === 'NS' && !isSelected ? 0.52 : 0.92}
-                            stroke={isSelected ? '#141413' : '#FFFEFC'}
-                            strokeWidth={isSelected ? 2 : 0.8}
-                            className="cursor-pointer"
-                            onClick={() => setSelectedGene(row)}
-                            onMouseEnter={() =>
-                              setHoverInfo({
-                                gene: row.gene,
-                                x: cx,
-                                y: cy,
-                                lfc: row.log2FoldChange,
-                                padj: pVal,
-                              })
-                            }
-                            onMouseLeave={() => setHoverInfo(null)}
-                            role="button"
-                            tabIndex={0}
-                            aria-label={`Inspect gene ${row.gene}, log2FC ${row.log2FoldChange}`}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                setSelectedGene(row);
-                              }
-                            }}
-                          />
-                        );
-                      })}
-                      {labelsToRender.map((lbl) => (
-                        <text
-                          key={`lbl-${lbl.gene}`}
-                          x={lbl.x}
-                          y={lbl.y}
-                          textAnchor="middle"
-                          fill="#141413"
-                          stroke="#FCFBF8"
-                          strokeWidth={3}
-                          paintOrder="stroke"
-                          fontFamily="IBM Plex Mono, monospace"
-                          fontSize={9}
-                          fontWeight={lbl.isSelected ? 700 : 600}
-                          className="pointer-events-none select-none"
-                        >
-                          {lbl.gene}
-                        </text>
-                      ))}
-                    </>
-                  );
-                })()}
-              </svg>
-
-              {hoverInfo && (
-                <div className="pointer-events-none absolute top-2 right-3 bg-[#141413] text-[#FFFEFC] px-2.5 py-1.5 rounded-[2px] text-[11px] font-mono tabular-nums">
-                  {hoverInfo.gene} · log2FC {hoverInfo.lfc.toFixed(2)} · p {hoverInfo.padj.toExponential(1)}
-                </div>
-              )}
-            </div>
-
-            <figcaption className="text-[11.5px] font-display italic text-[#6E6A62]">
-              Select any locus marker to examine multiverse concordance and trace its provenance chain.
-            </figcaption>
-          </figure>
-
-          {/* Right: Museum Specimen Accession Label */}
-          <aside className="lg:col-span-4 border-t border-b lg:border lg:border-[#DCD7CC] bg-[#FFFEFC] rounded-[2px] p-6 flex flex-col justify-between gap-6">
-            {activeSelected ? (
-              <div className="space-y-5">
-                <div className="flex items-start justify-between gap-3 pb-4 border-b border-[#141413]">
-                  <div>
-                    <div className="text-xs text-[#6E6A62] font-mono">
-                      {activeSelected.chromosome} · {activeSelected.pathway}
-                    </div>
-                    <h3 className="font-display text-[28px] leading-tight font-medium text-[#141413] mt-1">
-                      {activeSelected.gene}
-                    </h3>
-                  </div>
-                  <div className="text-right font-mono text-xs pt-1">
-                    <div className="font-semibold text-[#141413]">{getReg(activeSelected)}</div>
-                    <div
-                      className={`text-[11px] mt-0.5 ${
-                        activeSelected.robustness === 'Robust' ? 'text-[#115E49]' : 'text-[#8F5808]'
-                      }`}
-                    >
-                      {activeSelected.robustness ?? 'Robust'}
-                    </div>
-                  </div>
-                </div>
-
-                <dl className="divide-y divide-[#DCD7CC] text-xs">
-                  <div className="py-2.5 flex items-baseline justify-between">
-                    <dt className="text-[#6E6A62]">log2 fold change</dt>
-                    <dd className="font-mono text-base font-semibold tabular-nums text-[#141413]">
-                      {activeSelected.log2FoldChange > 0 ? '+' : ''}
-                      {activeSelected.log2FoldChange.toFixed(3)}
-                    </dd>
-                  </div>
-                  <div className="py-2.5 flex items-baseline justify-between">
-                    <dt className="text-[#6E6A62]">
-                      {activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon p' : 'Welch padj'}
-                    </dt>
-                    <dd className="font-mono text-base font-semibold tabular-nums text-[#141413]">
-                      {getPVal(activeSelected).toExponential(2)}
-                    </dd>
-                  </div>
-                  <div className="py-2.5 flex items-baseline justify-between">
-                    <dt className="text-[#6E6A62]">Control mean CPM</dt>
-                    <dd className="font-mono tabular-nums text-[#141413]">
-                      {activeSelected.controlMeanCpm.toFixed(1)}
-                    </dd>
-                  </div>
-                  <div className="py-2.5 flex items-baseline justify-between">
-                    <dt className="text-[#6E6A62]">Treated mean CPM</dt>
-                    <dd className="font-mono tabular-nums text-[#141413]">
-                      {activeSelected.treatedMeanCpm.toFixed(1)}
-                    </dd>
-                  </div>
-                </dl>
-
-                <div className="space-y-1 text-[11.5px] font-mono text-[#6E6A62] pt-3 border-t border-[#DCD7CC]">
-                  <div>Welch padj: {activeSelected.padj.toExponential(2)} ({activeSelected.regulation})</div>
-                  <div>
-                    Wilcoxon U={activeSelected.wilcoxonU ?? '—'}, p=
-                    {(activeSelected.wilcoxonPValue ?? 1).toExponential(2)} (
-                    {activeSelected.wilcoxonRegulation ?? 'NS'})
-                  </div>
-                </div>
-
-                <dl className="space-y-2 pt-3 border-t border-[#DCD7CC] text-xs">
-                  <div className="flex items-center justify-between">
-                    <dt className="text-[#6E6A62]">Source dataset</dt>
-                    <dd>
-                      <button
-                        type="button"
-                        onClick={() => onInspectNode(activeSelected.sourceDatasetId)}
-                        className="font-mono text-[#1B3F6E] hover:underline cursor-pointer"
-                      >
-                        {activeSelected.sourceDatasetId}
-                      </button>
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <dt className="text-[#6E6A62]">Generating task</dt>
-                    <dd>
-                      <button
-                        type="button"
-                        onClick={() => onInspectNode(activeSelected.taskNodeId)}
-                        className="font-mono text-[#1B3F6E] hover:underline cursor-pointer"
-                      >
-                        {activeSelected.taskNodeId}
-                      </button>
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <dt className="text-[#6E6A62]">Result artifact</dt>
-                    <dd>
-                      <button
-                        type="button"
-                        onClick={() => onInspectNode(activeSelected.resultNodeId)}
-                        className="font-mono text-[#1B3F6E] hover:underline cursor-pointer"
-                      >
-                        {activeSelected.resultNodeId}
-                      </button>
-                    </dd>
-                  </div>
-                </dl>
-              </div>
-            ) : (
-              <div className="flex-1 flex flex-col items-center justify-center text-center text-xs text-[#6E6A62]">
-                <Crosshair className="w-6 h-6 text-[#C8C1B2] mb-2" />
-                Select a point on the plot to reveal its exact provenance lineage.
-              </div>
-            )}
-
-            {activeSelected && (
-              <button
-                type="button"
-                onClick={() => onInspectNode(activeSelected.resultNodeId)}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] rounded-[2px] transition-colors cursor-pointer"
+              <line
+                x1={volcano.padL}
+                x2={volcano.padL + volcano.plotW}
+                y1={volcano.padT + volcano.plotH}
+                y2={volcano.padT + volcano.plotH}
+                stroke="var(--border-strong)"
+              />
+              <line
+                x1={volcano.padL}
+                x2={volcano.padL}
+                y1={volcano.padT}
+                y2={volcano.padT + volcano.plotH}
+                stroke="var(--border-strong)"
+              />
+              <line
+                x1={volcano.sx(-lfcLine)}
+                x2={volcano.sx(-lfcLine)}
+                y1={volcano.padT}
+                y2={volcano.padT + volcano.plotH}
+                stroke="var(--status-stale)"
+                strokeDasharray="4 3"
+                opacity={0.65}
+              />
+              <line
+                x1={volcano.sx(lfcLine)}
+                x2={volcano.sx(lfcLine)}
+                y1={volcano.padT}
+                y2={volcano.padT + volcano.plotH}
+                stroke="var(--status-valid)"
+                strokeDasharray="4 3"
+                opacity={0.65}
+              />
+              <line
+                x1={volcano.padL}
+                x2={volcano.padL + volcano.plotW}
+                y1={fdrThresholdY}
+                y2={fdrThresholdY}
+                stroke="var(--border-strong)"
+                strokeDasharray="4 3"
+              />
+              <text
+                x={volcano.padL + volcano.plotW - 6}
+                y={fdrThresholdY - 5}
+                textAnchor="end"
+                fill="var(--ink-muted)"
+                fontFamily="JetBrains Mono, monospace"
+                fontSize={11}
               >
-                Open Full Provenance Chain
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+                {activeMethod === 'wilcoxon_ranksum' ? 'p = 0.10' : 'padj = 0.05'}
+              </text>
+
+              {hoverPt && (
+                <>
+                  <line
+                    x1={hoverPt.cx}
+                    x2={hoverPt.cx}
+                    y1={volcano.padT}
+                    y2={volcano.padT + volcano.plotH}
+                    stroke="var(--accent-focus)"
+                    strokeWidth={0.8}
+                    strokeDasharray="2 2"
+                    opacity={0.7}
+                  />
+                  <line
+                    x1={volcano.padL}
+                    x2={volcano.padL + volcano.plotW}
+                    y1={hoverPt.cy}
+                    y2={hoverPt.cy}
+                    stroke="var(--accent-focus)"
+                    strokeWidth={0.8}
+                    strokeDasharray="2 2"
+                    opacity={0.7}
+                  />
+                </>
+              )}
+
+              <text
+                x={volcano.padL + volcano.plotW / 2}
+                y={volcano.h - 8}
+                textAnchor="middle"
+                fill="var(--ink-secondary)"
+                fontFamily="Inter, sans-serif"
+                fontSize={12}
+              >
+                log2 Fold Change (Treated / Control)
+              </text>
+              <text
+                x={16}
+                y={volcano.padT + volcano.plotH / 2}
+                textAnchor="middle"
+                transform={`rotate(-90 16 ${volcano.padT + volcano.plotH / 2})`}
+                fill="var(--ink-secondary)"
+                fontFamily="Inter, sans-serif"
+                fontSize={12}
+              >
+                −log10 (p)
+              </text>
+
+              {(() => {
+                const points = deg.map((row) => {
+                  const pVal = getPVal(row);
+                  const reg = getReg(row);
+                  return {
+                    row,
+                    pVal,
+                    reg,
+                    cx: volcano.sx(row.log2FoldChange),
+                    cy: volcano.sy(volcano.negLogP(pVal)),
+                    isSelected: selectedGene === row.gene,
+                  };
+                });
+
+                const placed: Array<{ x: number; y: number }> = [];
+                const labels: Array<{ gene: string; x: number; y: number; active: boolean }> = [];
+                for (const pt of [...points].sort(
+                  (a, b) => (b.isSelected ? 1 : 0) - (a.isSelected ? 1 : 0) || Math.abs(b.row.log2FoldChange) - Math.abs(a.row.log2FoldChange)
+                )) {
+                  if (Math.abs(pt.row.log2FoldChange) < Math.max(lfcLine, 1.4) && !pt.isSelected) continue;
+                  const candidates = [
+                    { x: pt.cx, y: pt.cy - 10 },
+                    { x: pt.cx, y: pt.cy + 16 },
+                    { x: pt.cx - 24, y: pt.cy - 14 },
+                    { x: pt.cx + 24, y: pt.cy - 14 },
+                    { x: pt.cx, y: pt.cy - 22 },
+                  ];
+                  const fit = candidates.find(
+                    (c) =>
+                      c.y >= volcano.padT + 12 &&
+                      c.y <= volcano.padT + volcano.plotH - 6 &&
+                      c.x >= volcano.padL + 24 &&
+                      c.x <= volcano.padL + volcano.plotW - 24 &&
+                      !placed.some((p) => Math.abs(p.x - c.x) < 46 && Math.abs(p.y - c.y) < 13) &&
+                      !points.some((o) => o.row.gene !== pt.row.gene && Math.abs(o.cx - c.x) < 18 && Math.abs(o.cy - c.y) < 9)
+                  );
+                  if (fit) {
+                    placed.push(fit);
+                    labels.push({ gene: pt.row.gene, x: fit.x, y: fit.y, active: pt.isSelected });
+                  }
+                }
+
+                return (
+                  <>
+                    {points.map(({ row, pVal, reg, cx, cy, isSelected }) => {
+                      const fill =
+                        reg === 'Up' && row.log2FoldChange >= lfcLine
+                          ? 'var(--status-valid)'
+                          : reg === 'Down' && row.log2FoldChange <= -lfcLine
+                            ? 'var(--status-stale)'
+                            : 'var(--chart-neutral)';
+                      return (
+                        <circle
+                          key={row.gene}
+                          cx={cx}
+                          cy={cy}
+                          r={isSelected ? 7 : reg === 'NS' ? 3.2 : 5}
+                          fill={fill}
+                          fillOpacity={reg === 'NS' && !isSelected ? 0.5 : 0.92}
+                          stroke={isSelected ? 'var(--ink-primary)' : 'var(--bg-elevated)'}
+                          strokeWidth={isSelected ? 2 : 0.8}
+                          className="cursor-pointer"
+                          onClick={() => onInspectGene(row.gene)}
+                          onMouseEnter={() =>
+                            setHoverPt({
+                              gene: row.gene,
+                              cx,
+                              cy,
+                              lfc: row.log2FoldChange,
+                              padj: pVal,
+                              ctrl: row.controlMeanCpm,
+                              trt: row.treatedMeanCpm,
+                            })
+                          }
+                          onMouseLeave={() => setHoverPt(null)}
+                        />
+                      );
+                    })}
+                    {labels.map((l) => (
+                      <text
+                        key={l.gene}
+                        x={l.x}
+                        y={l.y}
+                        textAnchor="middle"
+                        fill="var(--ink-primary)"
+                        stroke="var(--bg-elevated)"
+                        strokeWidth={3.5}
+                        paintOrder="stroke"
+                        fontFamily="JetBrains Mono, monospace"
+                        fontSize={11}
+                        fontWeight={l.active ? 600 : 500}
+                        className="pointer-events-none select-none"
+                      >
+                        {l.gene}
+                      </text>
+                    ))}
+                  </>
+                );
+              })()}
+            </svg>
+
+            {hoverPt && (
+              <div className="pointer-events-none absolute top-2 right-2 px-2.5 py-1.5 bg-[var(--bg-canvas)] border border-[var(--border-strong)] rounded-[2px] font-mono text-[12px] tabular-nums text-[var(--ink-primary)]">
+                {hoverPt.gene} · {hoverPt.lfc >= 0 ? '+' : ''}
+                {hoverPt.lfc.toFixed(2)} · p {hoverPt.padj.toExponential(1)} · {hoverPt.ctrl.toFixed(0)}→{hoverPt.trt.toFixed(0)} CPM
+              </div>
             )}
-          </aside>
-        </section>
+          </div>
+        </figure>
       )}
 
-      {/* Secondary Archival Figures */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-        <figure className="bg-[#FFFEFC] border border-[#DCD7CC] rounded-[2px] p-6 space-y-3">
+      {/* Figures 2 & 3 */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <figure className="border border-[var(--border-hairline)] rounded-[2px] p-5 bg-[var(--bg-elevated)] space-y-3">
           <div>
-            <h2 className="font-display text-[19px] font-medium text-[#141413]">
+            <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
               Figure 2. Per-Base FASTQ Quality Profile
             </h2>
-            <p className="text-xs text-[#6E6A62] mt-0.5">
-              Mean Phred quality across read positions (Q30 reference threshold).
+            <p className="text-[12px] text-[var(--ink-muted)] mt-0.5">
+              Solid: mean Phred · Dashed: 10th percentile · Reference: Q{stats.minPhredGoal}
             </p>
           </div>
           {qc && qc.perBaseQuality.length > 0 ? (
-            <svg viewBox="0 0 480 220" className="w-full h-auto" role="img" aria-label="Per-base sequencing quality curve">
-              <rect x="44" y="16" width="420" height="168" fill="#FCFBF8" stroke="#DCD7CC" />
+            <svg viewBox="0 0 480 210" className="w-full h-auto" role="img" aria-label="FASTQ quality profile">
               {[20, 25, 30, 35, 40].map((q) => {
-                const y = 16 + 168 - ((q - 15) / 28) * 168;
+                const y = 16 + 156 - ((q - 15) / 28) * 156;
                 return (
                   <g key={q}>
                     <line
@@ -660,10 +509,17 @@ export function VisualsView({
                       x2="464"
                       y1={y}
                       y2={y}
-                      stroke={q === 30 ? '#115E49' : '#E6E2D8'}
-                      strokeDasharray={q === 30 ? '4 3' : '2 3'}
+                      stroke={q === stats.minPhredGoal ? 'var(--status-valid)' : 'var(--chart-grid)'}
+                      strokeDasharray={q === stats.minPhredGoal ? '4 3' : undefined}
                     />
-                    <text x="38" y={y + 3} textAnchor="end" fill="#6E6A62" fontFamily="IBM Plex Mono, monospace" fontSize={9}>
+                    <text
+                      x="38"
+                      y={y + 3.5}
+                      textAnchor="end"
+                      fill="var(--ink-muted)"
+                      fontFamily="JetBrains Mono, monospace"
+                      fontSize={11}
+                    >
                       Q{q}
                     </text>
                   </g>
@@ -671,105 +527,121 @@ export function VisualsView({
               })}
               <polyline
                 fill="none"
-                stroke="#1B3F6E"
-                strokeWidth="2"
+                stroke="var(--ink-primary)"
+                strokeWidth="1.8"
                 points={qc.perBaseQuality
                   .map((p, i) => {
                     const x = 44 + (i / Math.max(1, qc.perBaseQuality.length - 1)) * 420;
-                    const y = 16 + 168 - ((Math.max(15, p.meanQuality) - 15) / 28) * 168;
+                    const y = 16 + 156 - ((Math.max(15, p.meanQuality) - 15) / 28) * 156;
                     return `${x},${y}`;
                   })
                   .join(' ')}
               />
               <polyline
                 fill="none"
-                stroke="#6E6A62"
+                stroke="var(--ink-muted)"
                 strokeWidth="1.2"
                 strokeDasharray="3 3"
                 points={qc.perBaseQuality
                   .map((p, i) => {
                     const x = 44 + (i / Math.max(1, qc.perBaseQuality.length - 1)) * 420;
-                    const y = 16 + 168 - ((Math.max(15, p.q10) - 15) / 28) * 168;
+                    const y = 16 + 156 - ((Math.max(15, p.q10) - 15) / 28) * 156;
                     return `${x},${y}`;
                   })
                   .join(' ')}
               />
-              <text x="254" y="206" textAnchor="middle" fill="#43413D" fontFamily="DM Sans, sans-serif" fontSize={10}>
-                Base Position (1–{qc.perBaseQuality.length} bp) · Solid: Mean · Dashed: 10th Percentile
+              <text
+                x="254"
+                y="198"
+                textAnchor="middle"
+                fill="var(--ink-muted)"
+                fontFamily="Inter, sans-serif"
+                fontSize={11}
+              >
+                Base Position (1–{qc.perBaseQuality.length} bp)
               </text>
             </svg>
           ) : (
-            <div className="h-[180px] flex items-center justify-center text-xs text-[#6E6A62]">
+            <div className="h-[180px] flex items-center justify-center text-[13px] text-[var(--ink-muted)]">
               Run pipeline QC stage to generate per-base quality scores.
             </div>
           )}
         </figure>
 
-        <figure className="bg-[#FFFEFC] border border-[#DCD7CC] rounded-[2px] p-6 space-y-4">
+        {/* Figure 3: Strict 1:1 Legend ↔ Bar Fill Parity */}
+        <figure className="border border-[var(--border-hairline)] rounded-[2px] p-5 bg-[var(--bg-elevated)] space-y-4">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <div>
-              <h2 className="font-display text-[19px] font-medium text-[#141413]">
+              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
                 Figure 3. Top Regulated Genes (Mean CPM)
               </h2>
-              <p className="text-xs text-[#6E6A62] mt-0.5">Select any row to inspect gene provenance.</p>
+              <p className="text-[12px] text-[var(--ink-muted)] mt-0.5">
+                Legend swatches map 1:1 to rendered bars.
+              </p>
             </div>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#43413D]">
+            <div className="flex flex-wrap items-center gap-3 text-[12px] text-[var(--ink-secondary)]">
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 bg-[#C8C1B2]" /> Control
+                <span className="w-2.5 h-2.5 rounded-[1px]" style={{ backgroundColor: 'var(--chart-neutral)' }} />
+                Control
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 bg-[#1B3F6E]" /> Up
+                <span className="w-2.5 h-2.5 rounded-[1px]" style={{ backgroundColor: 'var(--status-valid)' }} />
+                Treated Up
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 bg-[#115E49]" /> Down
+                <span className="w-2.5 h-2.5 rounded-[1px]" style={{ backgroundColor: 'var(--status-stale)' }} />
+                Treated Down
               </span>
             </div>
           </div>
 
           <div className="space-y-2.5">
-            {topBarGenes.map((g) => (
-              <button
-                key={g.gene}
-                type="button"
-                onClick={() => setSelectedGene(g)}
-                className={`w-full text-left p-2 rounded-[2px] transition-colors cursor-pointer border ${
-                  activeSelected?.gene === g.gene ? 'bg-[#F7F5F0] border-[#C8C1B2]' : 'border-transparent hover:bg-[#F7F5F0]/60'
-                }`}
-              >
-                <div className="flex items-center justify-between text-xs mb-1.5">
-                  <span className="font-mono font-semibold text-[#141413]">
-                    {g.gene}{' '}
-                    <span
-                      className={`text-[10.5px] font-normal ${
-                        g.robustness === 'Robust' ? 'text-[#115E49]' : 'text-[#8F5808]'
-                      }`}
-                    >
-                      ({g.robustness ?? 'Robust'})
+            {topBarGenes.map((g) => {
+              const isSelected = selectedGene === g.gene;
+              const treatedColor = g.log2FoldChange >= 0 ? 'var(--status-valid)' : 'var(--status-stale)';
+              return (
+                <button
+                  key={g.gene}
+                  type="button"
+                  onClick={() => onInspectGene(g.gene)}
+                  className={`w-full text-left p-2 rounded-[2px] border cursor-pointer instrument-ease ${
+                    isSelected
+                      ? 'bg-[var(--bg-hover)] border-[var(--border-strong)]'
+                      : 'border-transparent hover:bg-[var(--bg-hover)]/70'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[12px] mb-1.5">
+                    <span className="font-editorial italic font-medium text-[14px] text-[var(--ink-primary)]">
+                      {g.gene}
                     </span>
-                  </span>
-                  <span className="font-mono tabular-nums text-[#6E6A62]">
-                    {g.controlMeanCpm.toFixed(0)} → {g.treatedMeanCpm.toFixed(0)} CPM ({g.log2FoldChange > 0 ? '+' : ''}
-                    {g.log2FoldChange.toFixed(2)})
-                  </span>
-                </div>
-                <div className="space-y-1">
-                  <div className="h-1.5 bg-[#F0EDE6] overflow-hidden">
-                    <div
-                      className="h-full bg-[#C8C1B2]"
-                      style={{ width: `${Math.min(100, (g.controlMeanCpm / maxCpm) * 100)}%` }}
-                    />
+                    <span className="font-mono tabular-nums text-[var(--ink-secondary)]">
+                      {g.controlMeanCpm.toFixed(0)} → {g.treatedMeanCpm.toFixed(0)} CPM ({g.log2FoldChange >= 0 ? '+' : ''}
+                      {g.log2FoldChange.toFixed(2)})
+                    </span>
                   </div>
-                  <div className="h-1.5 bg-[#F0EDE6] overflow-hidden">
-                    <div
-                      className={`h-full ${
-                        g.log2FoldChange >= 0 ? 'bg-[#1B3F6E]' : 'bg-[#115E49]'
-                      }`}
-                      style={{ width: `${Math.min(100, (g.treatedMeanCpm / maxCpm) * 100)}%` }}
-                    />
+                  <div className="space-y-1">
+                    <div className="h-1.5 bg-[var(--bg-panel)] overflow-hidden">
+                      <div
+                        className="h-full"
+                        style={{
+                          width: `${Math.min(100, (g.controlMeanCpm / maxCpm) * 100)}%`,
+                          backgroundColor: 'var(--chart-neutral)',
+                        }}
+                      />
+                    </div>
+                    <div className="h-1.5 bg-[var(--bg-panel)] overflow-hidden">
+                      <div
+                        className="h-full"
+                        style={{
+                          width: `${Math.min(100, (g.treatedMeanCpm / maxCpm) * 100)}%`,
+                          backgroundColor: treatedColor,
+                        }}
+                      />
+                    </div>
                   </div>
-                </div>
-              </button>
-            ))}
+                </button>
+              );
+            })}
           </div>
         </figure>
       </section>

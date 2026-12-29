@@ -1,41 +1,97 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Fraunces", Georgia, "Times New Roman", serif;
-  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-editorial: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-display: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
 
-  /* Archival Scientific Monograph Palette */
-  --color-bone: #f7f5f0;
-  --color-vellum: #fffefc;
-  --color-folio: #f0ede6;
-  --color-sand-line: #dcd7cc;
-  --color-sand-strong: #c8c1b2;
-  --color-ink: #141413;
-  --color-ink-soft: #43413d;
-  --color-ink-muted: #6e6a62;
-  --color-lapis: #1b3f6e;
-  --color-lapis-deep: #132f54;
-  --color-verdigris: #115e49;
-  --color-ochre: #8f5808;
-  --color-oxide: #9b2c2c;
+/* =====================================================================
+   CALIBRATED INSTRUMENT — DUAL THEME TOKENS
+   Vellum (Light default — manuscript calm)
+   Graphite (Dark — matte anodized aluminum)
+   ===================================================================== */
+
+:root,
+[data-theme="vellum"] {
+  color-scheme: light;
+  --bg-canvas: #fcfcfa;
+  --bg-panel: #f5f5f1;
+  --bg-elevated: #ffffff;
+  --bg-hover: #efefeb;
+  --border-hairline: #e4e4de;
+  --border-strong: #c8c8c0;
+  --ink-primary: #111312;
+  --ink-secondary: #3f4441;
+  --ink-muted: #6e7470;
+
+  /* Epistemic & semantic accents — strictly reserved for state & lineage */
+  --status-valid: #0d6e62;
+  --status-valid-bg: #0d6e6212;
+  --status-stale: #b45309;
+  --status-stale-bg: #b4530914;
+  --status-invalid: #b91c1c;
+  --status-invalid-bg: #b91c1c14;
+  --accent-focus: #1d4ed8;
+  --accent-focus-bg: #1d4ed810;
+
+  /* Neutral plot & code surfaces */
+  --chart-neutral: #94a3b8;
+  --chart-grid: rgba(17, 19, 18, 0.06);
+  --dot-grid-color: rgba(17, 19, 18, 0.2);
+  --code-bg: #14171a;
+  --code-fg: #e8ecf0;
+  --code-muted: #8b96a3;
+}
+
+[data-theme="graphite"] {
+  color-scheme: dark;
+  --bg-canvas: #0b0d0f;
+  --bg-panel: #101317;
+  --bg-elevated: #15191f;
+  --bg-hover: #1b2028;
+  --border-hairline: #1f242b;
+  --border-strong: #323a45;
+  --ink-primary: #eceff1;
+  --ink-secondary: #a6b0ba;
+  --ink-muted: #6b7682;
+
+  /* Epistemic & semantic accents — high-contrast matte luminance */
+  --status-valid: #2dd4bf;
+  --status-valid-bg: #2dd4bf14;
+  --status-stale: #f59e0b;
+  --status-stale-bg: #f59e0b16;
+  --status-invalid: #f87171;
+  --status-invalid-bg: #f8717116;
+  --accent-focus: #60a5fa;
+  --accent-focus-bg: #60a5fa18;
+
+  /* Neutral plot & code surfaces */
+  --chart-neutral: #52606d;
+  --chart-grid: rgba(236, 239, 241, 0.07);
+  --dot-grid-color: rgba(236, 239, 241, 0.16);
+  --code-bg: #07090b;
+  --code-fg: #dce3ea;
+  --code-muted: #6b7682;
 }
 
 @layer base {
   html,
-  body {
+  body,
+  #root {
+    height: 100%;
     font-family: var(--font-sans);
-    background-color: #f7f5f0;
-    color: #141413;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  h1,
-  h2,
+  .font-editorial,
   .font-display {
-    font-family: var(--font-display);
+    font-family: var(--font-editorial);
     font-optical-sizing: auto;
   }
 
@@ -44,10 +100,11 @@
   kbd,
   .font-mono {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   :focus-visible {
-    outline: 2px solid #1b3f6e;
+    outline: 2px solid var(--accent-focus);
     outline-offset: 2px;
   }
 }
@@ -56,46 +113,72 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle drafting grid reserved exclusively for the Living Causal Evidence Graph plate */
-.archival-draft-grid {
-  background-color: #fcfbf8;
-  background-image:
-    linear-gradient(to right, rgba(20, 20, 19, 0.032) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(20, 20, 19, 0.032) 1px, transparent 1px);
-  background-size: 28px 28px;
+/* Unified physics easing & durations */
+.instrument-ease {
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-duration: 120ms;
 }
 
-/* Micro-interaction settling curve */
-.monograph-ease {
-  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+.instrument-panel-ease {
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-duration: 220ms;
+}
+
+.instrument-graph-ease {
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   transition-duration: 180ms;
 }
 
-/* Quiet archival scrollbars */
+/* Quiet 24px dot-grid exclusively for the Evidence Graph canvas */
+.evidence-dot-grid {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(circle, var(--dot-grid-color) 0.9px, transparent 0.9px);
+  background-size: 24px 24px;
+}
+
+/* Claim underline styling for Living Manuscript prose */
+.claim-link-valid {
+  border-bottom: 1.5px solid var(--status-valid);
+  padding-bottom: 1px;
+}
+
+.claim-link-stale {
+  border-bottom: 1.5px dashed var(--status-stale);
+  padding-bottom: 1px;
+}
+
+.claim-link-invalid {
+  border-bottom: 1.5px solid var(--status-invalid);
+  padding-bottom: 1px;
+}
+
+/* Subtle hairline scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #f0ede6;
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #c8c1b2;
-  border-radius: 1px;
+  background: var(--border-strong);
+  border-radius: 2px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #8f897d;
+  background: var(--ink-muted);
 }
 
-/* Smooth print styling for monograph report exports */
-@media print {
-  body {
-    background: #ffffff;
-    color: #000000;
-  }
+@keyframes skeleton-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.8; }
+}
+
+.skeleton-line {
+  background-color: var(--border-hairline);
+  animation: skeleton-pulse 1.6s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -105,5 +188,13 @@
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+@media print {
+  [data-theme="vellum"],
+  [data-theme="graphite"] {
+    --bg-canvas: #ffffff;
+    --ink-primary: #000000;
   }
 }

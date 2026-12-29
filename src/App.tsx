@@ -1,16 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  BarChart3,
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  Database,
   FileDown,
   FolderPlus,
+  GitBranch,
   MessageSquare,
-  UserCheck,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Play,
+  Search,
+  Sun,
+  Terminal,
+  UserPlus,
+  Workflow,
 } from 'lucide-react';
+import { CommandPalette, type WorkspaceView } from './components/CommandPalette';
 import { CopilotDrawer } from './components/CopilotDrawer';
+import { DatasetsView } from './components/DatasetsView';
 import { KnowledgeGraphView } from './components/KnowledgeGraphView';
+import { ManuscriptView } from './components/ManuscriptView';
+import { NegativeLedgerView } from './components/NegativeLedgerView';
 import { NotebookView } from './components/NotebookView';
-import { OverviewView } from './components/OverviewView';
 import { PipelineView } from './components/PipelineView';
-import { ProvenanceModal } from './components/ProvenanceModal';
 import {
   AuthModal,
   InviteModal,
@@ -18,33 +35,84 @@ import {
   ReportModal,
   UploadModal,
 } from './components/ReportAndAuthModals';
+import { RightInspector, type InspectorTarget } from './components/RightInspector';
 import { VisualsView } from './components/VisualsView';
-import type { AuthUser, ClaimAssertion, GraphQueryResult, ResearchProject } from './lib/types';
+import { selectProjectStats } from './lib/selectors';
+import type {
+  AuthUser,
+  BioConnectorResponse,
+  BioConnectorSource,
+  ClaimAssertion,
+  CopilotMode,
+  GraphQueryResult,
+  NegativeResultEntry,
+  ResearchProject,
+} from './lib/types';
 
-type TabId = 'overview' | 'pipelines' | 'graph' | 'notebook' | 'visuals';
+type ThemeMode = 'vellum' | 'graphite';
 
-const NAV_TABS: Array<{ id: TabId; label: string }> = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'pipelines', label: 'Pipelines' },
-  { id: 'graph', label: 'Graph' },
-  { id: 'notebook', label: 'Notebook' },
-  { id: 'visuals', label: 'Visuals' },
+const THEME_STORAGE_KEY = 'bioos-theme';
+
+function getInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'vellum' || saved === 'graphite') return saved;
+  } catch {
+    // localStorage unavailable
+  }
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'graphite';
+  }
+  return 'vellum';
+}
+
+const PRIMARY_NAV: Array<{ id: WorkspaceView; label: string; icon: typeof BookOpen; shortcut?: string }> = [
+  { id: 'manuscript', label: 'Manuscript', icon: BookOpen, shortcut: 'G M' },
+  { id: 'graph', label: 'Evidence Graph', icon: GitBranch, shortcut: 'G E' },
+  { id: 'pipelines', label: 'Pipelines', icon: Workflow },
+  { id: 'notebook', label: 'Notebook', icon: Terminal },
+  { id: 'visuals', label: 'Visuals', icon: BarChart3 },
+  { id: 'datasets', label: 'Datasets', icon: Database },
 ];
 
+const SECONDARY_NAV: Array<{ id: WorkspaceView; label: string; icon: typeof Archive }> = [
+  { id: 'ledger', label: 'Negative Ledger', icon: Archive },
+];
+
+function InstrumentMonogram() {
+  return (
+    <img
+      src="/assets/aistudio/Glassy_DNA_Microscope_Icon_5c73fa5c.png"
+      alt="Bio-Research OS logo"
+      width={22}
+      height={22}
+      className="w-[22px] h-[22px] rounded-[4px] object-cover border border-[var(--border-hairline)] bg-[#060911] shrink-0"
+    />
+  );
+}
+
 export default function App() {
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [projects, setProjects] = useState<ResearchProject[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<TabId>('overview');
+  const [activeView, setActiveView] = useState<WorkspaceView>('manuscript');
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [syncState, setSyncState] = useState<'connecting' | 'live' | 'offline'>('connecting');
   const [toast, setToast] = useState<string | null>(null);
 
+  const [selectedTarget, setSelectedTarget] = useState<InspectorTarget>(null);
+  const [graphFocusNodeId, setGraphFocusNodeId] = useState<string | null>(null);
+  const [graphFilterBroken, setGraphFilterBroken] = useState(false);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [copilotSeed, setCopilotSeed] = useState<string | undefined>(undefined);
-  const [inspectNodeId, setInspectNodeId] = useState<string | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
@@ -52,12 +120,40 @@ export default function App() {
   const [authOpen, setAuthOpen] = useState(false);
 
   const sseAbortRef = useRef<AbortController | null>(null);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+  const pendingGKeyRef = useRef<number>(0);
+
+  // Sync theme attribute to root element and persist in localStorage
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // localStorage unavailable
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'vellum' ? 'graphite' : 'vellum'));
+  }, []);
+
+  // Close project switcher on outside click
+  useEffect(() => {
+    if (!switcherOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setSwitcherOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [switcherOpen]);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
     window.setTimeout(() => {
       setToast((prev) => (prev === message ? null : prev));
-    }, 3400);
+    }, 3200);
   }, []);
 
   const authFetch = useCallback(
@@ -231,14 +327,164 @@ export default function App() {
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
 
+  const stats = useMemo(
+    () => (activeProject ? selectProjectStats(activeProject) : null),
+    [activeProject]
+  );
+
+  // Ordered stepping sequence for J/K keyboard navigation
+  const steppableTargets = useMemo<InspectorTarget[]>(() => {
+    if (!activeProject) return [];
+    const claims: InspectorTarget[] = activeProject.nodes
+      .filter((n) => n.type === 'claim')
+      .map((n) => ({ kind: 'node', id: n.id }));
+    const genes: InspectorTarget[] = [...activeProject.degResults]
+      .sort((a, b) => Math.abs(b.log2FoldChange) - Math.abs(a.log2FoldChange))
+      .slice(0, 12)
+      .map((g) => ({ kind: 'gene', gene: g.gene }));
+    if (activeView === 'visuals') return genes;
+    return [...claims, ...genes];
+  }, [activeProject, activeView]);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      // Cmd/Ctrl + K -> Command Palette
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+
+      // Cmd/Ctrl + / -> Co-Pilot Drawer
+      if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+        e.preventDefault();
+        setCopilotOpen((v) => !v);
+        return;
+      }
+
+      // Escape closes topmost layer
+      if (e.key === 'Escape') {
+        if (paletteOpen) {
+          setPaletteOpen(false);
+        } else if (switcherOpen) {
+          setSwitcherOpen(false);
+        } else if (reportOpen) {
+          setReportOpen(false);
+        } else if (uploadOpen) {
+          setUploadOpen(false);
+        } else if (newProjectOpen) {
+          setNewProjectOpen(false);
+        } else if (inviteOpen) {
+          setInviteOpen(false);
+        } else if (authOpen) {
+          setAuthOpen(false);
+        } else if (copilotOpen) {
+          setCopilotOpen(false);
+        } else if (selectedTarget) {
+          setSelectedTarget(null);
+        }
+        return;
+      }
+
+      if (isEditable || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const lower = e.key.toLowerCase();
+      const now = Date.now();
+
+      // G -> E (Evidence Graph) / G -> M (Manuscript)
+      if (lower === 'g') {
+        pendingGKeyRef.current = now;
+        return;
+      }
+      if (now - pendingGKeyRef.current < 900) {
+        if (lower === 'e') {
+          e.preventDefault();
+          setActiveView('graph');
+          pendingGKeyRef.current = 0;
+          return;
+        }
+        if (lower === 'm') {
+          e.preventDefault();
+          setActiveView('manuscript');
+          pendingGKeyRef.current = 0;
+          return;
+        }
+      }
+
+      // J / K step through claims or genes
+      if ((lower === 'j' || lower === 'k') && steppableTargets.length > 0 && !paletteOpen) {
+        e.preventDefault();
+        const currentIdx = steppableTargets.findIndex((item) => {
+          if (!item || !selectedTarget) return false;
+          if (item.kind !== selectedTarget.kind) return false;
+          return item.kind === 'node'
+            ? item.id === (selectedTarget as { kind: 'node'; id: string }).id
+            : item.gene === (selectedTarget as { kind: 'gene'; gene: string }).gene;
+        });
+        const delta = lower === 'j' ? 1 : -1;
+        const nextIdx =
+          currentIdx === -1
+            ? delta > 0
+              ? 0
+              : steppableTargets.length - 1
+            : (currentIdx + delta + steppableTargets.length) % steppableTargets.length;
+        setSelectedTarget(steppableTargets[nextIdx]);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    authOpen,
+    copilotOpen,
+    inviteOpen,
+    newProjectOpen,
+    paletteOpen,
+    reportOpen,
+    selectedTarget,
+    steppableTargets,
+    switcherOpen,
+    uploadOpen,
+  ]);
+
   const replaceProject = useCallback((updated: ResearchProject) => {
     setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+  }, []);
+
+  const handleInspectNode = useCallback((nodeId: string) => {
+    setSelectedTarget({ kind: 'node', id: nodeId });
+  }, []);
+
+  const handleInspectGene = useCallback((gene: string) => {
+    setSelectedTarget({ kind: 'gene', gene });
+  }, []);
+
+  const handleTraceLineage = useCallback((nodeId: string) => {
+    setGraphFilterBroken(false);
+    setGraphFocusNodeId(nodeId);
+    setActiveView('graph');
+  }, []);
+
+  const handleOpenHealthFilter = useCallback(() => {
+    setGraphFocusNodeId(null);
+    setGraphFilterBroken(true);
+    setActiveView('graph');
   }, []);
 
   const handleRunPipeline = async (params: {
     inputDatasetId?: string;
     lfcThreshold: number;
     padjThreshold: number;
+    minPhred?: number;
   }) => {
     if (!activeProject) return;
     setBusy(true);
@@ -248,7 +494,11 @@ export default function App() {
         body: JSON.stringify(params),
       });
       replaceProject(data.project);
-      showToast(`Pipeline run ${data.run.id} completed and committed to graph.`);
+      showToast(
+        data.invalidationSummary
+          ? `Run ${data.run.id}: ${data.invalidationSummary}`
+          : `Pipeline run ${data.run.id} completed and committed to graph.`
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Pipeline execution failed.');
     } finally {
@@ -287,7 +537,7 @@ export default function App() {
   };
 
   const handleArchiveNegativeResult = async (payload: {
-    kind: 'failed_qc' | 'null_hypothesis' | 'rejected_branch';
+    kind: NegativeResultEntry['kind'];
     title: string;
     rationale: string;
     evidenceIds: string[];
@@ -365,19 +615,27 @@ export default function App() {
     }
   };
 
-  const handleSendCopilot = async (prompt: string) => {
+  const handleSendCopilot = async (prompt: string, mode: CopilotMode) => {
     if (!activeProject) return;
     setBusy(true);
     try {
       const data = await authFetch('/api/copilot/chat', {
         method: 'POST',
-        body: JSON.stringify({ projectId: activeProject.id, prompt }),
+        body: JSON.stringify({ projectId: activeProject.id, prompt, mode }),
       });
       replaceProject(data.project);
     } finally {
       setBusy(false);
     }
   };
+
+  const handleLookupConnector = useCallback(
+    async (source: BioConnectorSource, query: string): Promise<BioConnectorResponse> => {
+      const qs = new URLSearchParams({ source, query });
+      return (await authFetch(`/api/connectors/lookup?${qs.toString()}`)) as BioConnectorResponse;
+    },
+    [authFetch]
+  );
 
   const handleUploadDataset = async (payload: { name: string; description: string; content: string }) => {
     if (!activeProject) return;
@@ -386,7 +644,13 @@ export default function App() {
       body: JSON.stringify(payload),
     });
     replaceProject(data.project);
-    showToast(`Registered dataset ${data.dataset.id} (${data.dataset.name})`);
+    if (data.reanalyzedGenes && data.reanalyzedGenes > 0) {
+      showToast(
+        `Uploaded ${data.dataset.id} (${data.reanalyzedGenes} genes analyzed) · ${data.invalidationSummary ?? 'live updated'}`
+      );
+    } else {
+      showToast(`Registered dataset ${data.dataset.id} (${data.dataset.name})`);
+    }
   };
 
   const handleCreateProject = async (payload: {
@@ -402,7 +666,8 @@ export default function App() {
     });
     setProjects((prev) => [data.project, ...prev]);
     setActiveProjectId(data.project.id);
-    setActiveTab('overview');
+    setSelectedTarget(null);
+    setActiveView('manuscript');
     showToast(`Created study ${data.project.id}`);
   };
 
@@ -455,250 +720,573 @@ export default function App() {
     showToast(`Switched session to ${data.user.name}`);
   };
 
+  const initials = useMemo(() => {
+    if (!user?.name) return 'OS';
+    const parts = user.name.replace(/^Dr\.\s*/i, '').trim().split(/\s+/);
+    return parts.slice(0, 2).map((p) => p[0]?.toUpperCase() ?? '').join('') || 'OS';
+  }, [user]);
+
+  const syncDotColor =
+    syncState === 'live'
+      ? 'var(--status-valid)'
+      : syncState === 'connecting'
+        ? 'var(--status-stale)'
+        : 'var(--status-invalid)';
+
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#F7F5F0] flex items-center justify-center p-6">
-        <div className="text-center space-y-2">
-          <div className="font-display text-2xl tracking-[-0.02em] text-[#141413]">Bio-Research OS</div>
-          <div className="text-xs text-[#6E6A62] font-mono">Opening archival workspace…</div>
+      <div className="h-[100dvh] flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)] overflow-hidden">
+        <div className="h-10 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <InstrumentMonogram />
+            <div className="skeleton-line h-3 w-36 rounded-[2px]" />
+          </div>
+          <div className="skeleton-line h-5 w-48 rounded-[2px]" />
+          <div className="skeleton-line h-5 w-32 rounded-[2px]" />
+        </div>
+        <div className="flex-1 flex overflow-hidden">
+          <div className="hidden md:block w-[220px] border-r border-[var(--border-hairline)] bg-[var(--bg-panel)] p-4 space-y-3">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="skeleton-line h-4 rounded-[2px]" style={{ width: `${70 + (i % 3) * 10}%` }} />
+            ))}
+          </div>
+          <div className="flex-1 p-10 space-y-5 max-w-2xl">
+            <div className="skeleton-line h-8 w-3/4 rounded-[2px]" />
+            <div className="skeleton-line h-4 w-full rounded-[2px]" />
+            <div className="skeleton-line h-4 w-5/6 rounded-[2px]" />
+            <div className="skeleton-line h-4 w-2/3 rounded-[2px]" />
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F7F5F0] text-[#141413]">
-      {/* Strict 3-Zone Editorial Masthead */}
-      <header className="sticky top-0 z-30 h-16 bg-[#FFFEFC]/95 backdrop-blur-xs border-b border-[#DCD7CC] px-6 lg:px-10 flex items-center justify-between gap-8">
-        <button
-          type="button"
-          onClick={() => setActiveTab('overview')}
-          className="font-display text-[19px] font-semibold tracking-[-0.025em] text-[#141413] whitespace-nowrap shrink-0 cursor-pointer hover:text-[#1B3F6E] transition-colors monograph-ease"
-        >
-          Bio-Research OS
-        </button>
+    <div className="h-[100dvh] flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)] overflow-hidden">
+      {/* 40px Top Instrument Bar */}
+      <header className="h-10 shrink-0 z-30 bg-[var(--bg-panel)] border-b border-[var(--border-hairline)] px-3 flex items-center justify-between gap-3">
+        {/* Left: Monogram + Breadcrumb Project Switcher */}
+        <div className="flex items-center gap-2 min-w-0 flex-1 max-w-[44%]">
+          <button
+            type="button"
+            onClick={() => setActiveView('manuscript')}
+            title="Bio-Research OS — Manuscript"
+            className="inline-flex items-center gap-1.5 text-[var(--ink-primary)] hover:opacity-80 cursor-pointer shrink-0 instrument-ease"
+          >
+            <InstrumentMonogram />
+            <span className="hidden sm:inline text-[13px] font-semibold tracking-[-0.02em] whitespace-nowrap">
+              Bio-Research OS
+            </span>
+          </button>
 
-        <nav
-          aria-label="Primary workspace navigation"
-          className="hidden md:flex items-center gap-8 text-[13.5px] font-medium h-full"
-        >
-          {NAV_TABS.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`relative h-full inline-flex items-center transition-colors monograph-ease whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'text-[#141413]'
-                    : 'text-[#6E6A62] hover:text-[#141413]'
-                }`}
-              >
-                {tab.label}
-                {active && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#141413]"
-                  />
+          {activeProject && (
+            <>
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
+              <div ref={switcherRef} className="relative min-w-0">
+                <button
+                  type="button"
+                  aria-label="Switch active project"
+                  aria-expanded={switcherOpen}
+                  title={`${activeProject.shortCode} — ${activeProject.title}`}
+                  onClick={() => setSwitcherOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[2px] text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] max-w-full cursor-pointer instrument-ease"
+                >
+                  <span className="font-mono text-[var(--ink-muted)] shrink-0">
+                    {activeProject.shortCode}
+                  </span>
+                  <span className="hidden lg:inline text-[var(--ink-muted)]" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="hidden lg:inline truncate text-[var(--ink-secondary)] max-w-[260px]">
+                    {activeProject.title}
+                  </span>
+                  <ChevronDown className="w-3 h-3 text-[var(--ink-muted)] shrink-0" />
+                </button>
+
+                {switcherOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Research projects"
+                    className="absolute left-0 top-full mt-1 w-[420px] max-w-[92vw] bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] z-50 overflow-hidden"
+                  >
+                    <div className="px-3 py-2 border-b border-[var(--border-hairline)] text-[12px] font-medium text-[var(--ink-muted)]">
+                      Switch Study
+                    </div>
+                    <div className="max-h-[260px] overflow-y-auto py-1">
+                      {projects.map((p) => {
+                        const isActive = p.id === activeProject.id;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            role="menuitem"
+                            title={`${p.shortCode} · ${p.title}`}
+                            onClick={() => {
+                              setActiveProjectId(p.id);
+                              setSelectedTarget(null);
+                              setGraphFocusNodeId(null);
+                              setSwitcherOpen(false);
+                            }}
+                            className={`w-full text-left px-3 py-2 flex flex-col gap-0.5 cursor-pointer instrument-ease ${
+                              isActive
+                                ? 'bg-[var(--bg-hover)] text-[var(--ink-primary)]'
+                                : 'hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-[12px] text-[var(--ink-primary)]">
+                                {p.shortCode}
+                              </span>
+                              <span className="text-[12px] text-[var(--ink-muted)] font-mono">
+                                {p.assay}
+                              </span>
+                            </div>
+                            <span className="text-[13px] leading-snug text-[var(--ink-primary)]">
+                              {p.title}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="border-t border-[var(--border-hairline)] p-1.5 flex items-center gap-1 bg-[var(--bg-panel)]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSwitcherOpen(false);
+                          setNewProjectOpen(true);
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer instrument-ease"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5" />
+                        New Study
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSwitcherOpen(false);
+                          setInviteOpen(true);
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer instrument-ease"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        Invite Collaborator
+                      </button>
+                    </div>
+                  </div>
                 )}
-              </button>
-            );
-          })}
-        </nav>
+              </div>
+            </>
+          )}
+        </div>
 
-        <button
-          type="button"
-          onClick={() => setReportOpen(true)}
-          disabled={!activeProject}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium tracking-[0.01em] text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] disabled:bg-[#C8C1B2] rounded-[2px] transition-colors monograph-ease whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <FileDown className="w-3.5 h-3.5" />
-          Export Report
-        </button>
+        {/* Center: Live Epistemic Health Pill */}
+        {stats && (
+          <button
+            type="button"
+            onClick={handleOpenHealthFilter}
+            title="Click to filter Evidence Graph to drifted and broken nodes"
+            className="hidden md:inline-flex items-center gap-2 px-2.5 py-0.5 rounded-[2px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] font-mono text-[12px] tabular-nums whitespace-nowrap shrink-0 cursor-pointer instrument-ease"
+          >
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{
+                backgroundColor:
+                  stats.invalidatedClaims > 0
+                    ? 'var(--status-invalid)'
+                    : stats.staleClaims > 0
+                      ? 'var(--status-stale)'
+                      : 'var(--status-valid)',
+              }}
+              aria-hidden="true"
+            />
+            <span className="text-[var(--status-valid)]">{stats.validClaims} Valid</span>
+            <span className="text-[var(--ink-muted)]" aria-hidden="true">·</span>
+            <span className={stats.staleClaims > 0 ? 'text-[var(--status-stale)]' : 'text-[var(--ink-muted)]'}>
+              {stats.staleClaims} Drifted
+            </span>
+            <span className="text-[var(--ink-muted)]" aria-hidden="true">·</span>
+            <span className={stats.invalidatedClaims > 0 ? 'text-[var(--status-invalid)]' : 'text-[var(--ink-muted)]'}>
+              {stats.invalidatedClaims} Broken
+            </span>
+          </button>
+        )}
+
+        {/* Right: ⌘K, Theme Toggle, Run, Export, Avatar Dot */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            aria-label="Open command palette"
+            title="Command Palette (⌘K)"
+            className="inline-flex items-center gap-1.5 px-2 py-1 text-[12px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] rounded-[2px] cursor-pointer instrument-ease"
+          >
+            <Search className="w-3 h-3" />
+            <span className="hidden sm:inline font-mono">⌘K</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={`Switch to ${theme === 'vellum' ? 'Graphite dark' : 'Vellum light'} theme`}
+            title={`Theme: ${theme === 'vellum' ? 'Vellum' : 'Graphite'} (click to switch)`}
+            className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer instrument-ease"
+          >
+            {theme === 'vellum' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+          </button>
+
+          <button
+            type="button"
+            disabled={!activeProject || busy}
+            onClick={() => handleRunPipeline({ lfcThreshold: 1.0, padjThreshold: 0.05 })}
+            title="Execute default pipeline run"
+            className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] disabled:opacity-40 rounded-[2px] cursor-pointer instrument-ease whitespace-nowrap"
+          >
+            <Play className="w-3 h-3" />
+            Run
+          </button>
+
+          <button
+            type="button"
+            disabled={!activeProject}
+            onClick={() => setReportOpen(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-40 rounded-[2px] cursor-pointer instrument-ease whitespace-nowrap"
+          >
+            <FileDown className="w-3 h-3" />
+            <span className="hidden sm:inline">Export</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAuthOpen(true)}
+            aria-label={`Account: ${user?.name ?? 'Sign In'}`}
+            title={user ? `${user.name} (${user.role})` : 'Sign In'}
+            className="w-6 h-6 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-mono text-[11px] font-medium inline-flex items-center justify-center hover:border-[var(--accent-focus)] cursor-pointer instrument-ease shrink-0"
+          >
+            {initials}
+          </button>
+        </div>
       </header>
 
       {/* Mobile Navigation Strip */}
       <nav
         aria-label="Mobile workspace navigation"
-        className="md:hidden bg-[#FFFEFC] border-b border-[#DCD7CC] px-4 py-2 flex items-center gap-1 overflow-x-auto"
+        className="md:hidden shrink-0 bg-[var(--bg-panel)] border-b border-[var(--border-hairline)] px-3 py-1.5 flex items-center gap-1 overflow-x-auto"
       >
-        {NAV_TABS.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setActiveTab(tab.id)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-[2px] whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-              activeTab === tab.id
-                ? 'bg-[#141413] text-[#FFFEFC]'
-                : 'text-[#6E6A62] hover:text-[#141413]'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
+        {[...PRIMARY_NAV, ...SECONDARY_NAV].map((item) => {
+          const active = activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setGraphFilterBroken(false);
+                setActiveView(item.id);
+              }}
+              className={`px-2.5 py-1 text-[12px] font-medium rounded-[2px] whitespace-nowrap shrink-0 cursor-pointer instrument-ease ${
+                active
+                  ? 'bg-[var(--ink-primary)] text-[var(--bg-canvas)]'
+                  : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
       </nav>
 
-      {/* Quiet Folio Index Strip (outside strict masthead contract) */}
-      {activeProject && (
-        <div className="bg-[#F0EDE6] border-b border-[#DCD7CC] px-6 lg:px-10 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#6E6A62]">
-            <label className="flex items-center gap-2">
-              <span className="font-medium text-[#43413D]">Folio</span>
-              <select
-                aria-label="Switch active project"
-                value={activeProject.id}
-                title={`${activeProject.shortCode} · ${activeProject.title}`}
-                onChange={(e) => setActiveProjectId(e.target.value)}
-                className="px-2.5 py-1 text-xs font-medium bg-[#FFFEFC] border border-[#C8C1B2] rounded-[2px] text-[#141413] max-w-[410px] truncate cursor-pointer hover:border-[#141413] transition-colors"
+      {/* 3-Surface Body: Left Spine Rail + Main Canvas + Contextual Right Inspector */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* Left Spine Rail (220px expanded / 48px icon mode) */}
+        <aside
+          aria-label="Primary workspace navigation"
+          style={{ width: railCollapsed ? 48 : 220 }}
+          className="hidden md:flex shrink-0 flex-col bg-[var(--bg-panel)] border-r border-[var(--border-hairline)] select-none instrument-panel-ease"
+        >
+          <div className="flex-1 py-2 overflow-y-auto flex flex-col">
+            <div className="space-y-0.5">
+              {PRIMARY_NAV.map((item) => {
+                const Icon = item.icon;
+                const active = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    title={railCollapsed ? item.label : undefined}
+                    onClick={() => {
+                      if (item.id === 'graph') setGraphFilterBroken(false);
+                      setActiveView(item.id);
+                    }}
+                    className={`relative w-full h-8 flex items-center gap-2.5 text-[13px] cursor-pointer instrument-ease ${
+                      railCollapsed ? 'justify-center px-0' : 'px-3.5'
+                    } ${
+                      active
+                        ? 'text-[var(--ink-primary)] font-medium bg-[var(--bg-hover)]'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]/60'
+                    }`}
+                  >
+                    {active && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-0 top-1 bottom-1 w-[2px] bg-[var(--ink-primary)]"
+                      />
+                    )}
+                    <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />
+                    {!railCollapsed && (
+                      <>
+                        <span className="truncate flex-1 text-left">{item.label}</span>
+                        {item.shortcut && (
+                          <span className="font-mono text-[11px] text-[var(--ink-muted)] shrink-0">
+                            {item.shortcut}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="my-2.5 mx-3 border-t border-[var(--border-hairline)]" />
+
+            <div className="space-y-0.5">
+              {SECONDARY_NAV.map((item) => {
+                const Icon = item.icon;
+                const active = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    title={railCollapsed ? item.label : undefined}
+                    onClick={() => setActiveView(item.id)}
+                    className={`relative w-full h-8 flex items-center gap-2.5 text-[13px] cursor-pointer instrument-ease ${
+                      railCollapsed ? 'justify-center px-0' : 'px-3.5'
+                    } ${
+                      active
+                        ? 'text-[var(--ink-primary)] font-medium bg-[var(--bg-hover)]'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]/60'
+                    }`}
+                  >
+                    {active && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-0 top-1 bottom-1 w-[2px] bg-[var(--ink-primary)]"
+                      />
+                    )}
+                    <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />
+                    {!railCollapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Bottom Pinned: Sync dot + Co-Pilot + Collapse Toggle */}
+          <div className="border-t border-[var(--border-hairline)] py-2 space-y-1">
+            <button
+              type="button"
+              onClick={() => setCopilotOpen((v) => !v)}
+              title="Toggle Co-Pilot (⌘/)"
+              className={`w-full h-8 flex items-center gap-2.5 text-[13px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer instrument-ease ${
+                railCollapsed ? 'justify-center px-0' : 'px-3.5'
+              }`}
+            >
+              <MessageSquare className="w-4 h-4 shrink-0" strokeWidth={1.6} />
+              {!railCollapsed && (
+                <>
+                  <span className="flex-1 text-left">Co-Pilot</span>
+                  <span className="font-mono text-[11px] text-[var(--ink-muted)]">⌘/</span>
+                </>
+              )}
+            </button>
+
+            <div
+              className={`h-7 flex items-center text-[12px] text-[var(--ink-muted)] ${
+                railCollapsed ? 'justify-center px-0' : 'justify-between px-3.5'
+              }`}
+            >
+              <div className="inline-flex items-center gap-2" title={`Sync: ${syncState}`}>
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    syncState === 'live' ? 'animate-pulse' : ''
+                  }`}
+                  style={{ backgroundColor: syncDotColor }}
+                  aria-hidden="true"
+                />
+                {!railCollapsed && (
+                  <span className="font-mono">
+                    Sync: <span className="text-[var(--ink-secondary)]">{syncState}</span>
+                  </span>
+                )}
+              </div>
+
+              {!railCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => setRailCollapsed(true)}
+                  aria-label="Collapse sidebar"
+                  title="Collapse sidebar"
+                  className="p-1 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] rounded-[2px] cursor-pointer instrument-ease"
+                >
+                  <PanelLeftClose className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {railCollapsed && (
+              <button
+                type="button"
+                onClick={() => setRailCollapsed(false)}
+                aria-label="Expand sidebar"
+                title="Expand sidebar"
+                className="w-full h-7 flex items-center justify-center text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer instrument-ease"
               >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id} title={p.title}>
-                    {p.shortCode} · {p.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <button
-              type="button"
-              onClick={() => setNewProjectOpen(true)}
-              className="inline-flex items-center gap-1.5 font-medium text-[#43413D] hover:text-[#141413] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              <FolderPlus className="w-3.5 h-3.5" />
-              New Study
-            </button>
-
-            <span className="text-[#C8C1B2] hidden sm:inline" aria-hidden="true">
-              /
-            </span>
-
-            <span className="hidden sm:inline text-[#6E6A62]">
-              Sync: <span className="font-mono text-[#141413]">{syncState}</span>
-            </span>
-
-            {activeProject.isDemoFixture && (
-              <>
-                <span className="text-[#C8C1B2] hidden md:inline" aria-hidden="true">
-                  /
-                </span>
-                <span className="font-mono text-[11px] font-medium text-[#8F5808]">
-                  Synthetic demo fixture
-                </span>
-              </>
+                <PanelLeftOpen className="w-3.5 h-3.5" />
+              </button>
             )}
           </div>
+        </aside>
 
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => setCopilotOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-[#141413] bg-[#FFFEFC] border border-[#C8C1B2] hover:border-[#141413] rounded-[2px] transition-colors monograph-ease whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <MessageSquare className="w-3.5 h-3.5 text-[#1B3F6E]" />
-              Co-Pilot
-            </button>
-            <button
-              type="button"
-              onClick={() => setAuthOpen(true)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#43413D] hover:text-[#141413] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              <UserCheck className="w-3.5 h-3.5 text-[#6E6A62]" />
-              <span className="hidden sm:inline">{user?.name ?? 'Sign In'}</span>
-            </button>
-          </div>
-        </div>
-      )}
+        {/* Main Canvas */}
+        <main className="flex-1 min-w-0 h-full overflow-hidden bg-[var(--bg-canvas)]">
+          {activeProject ? (
+            <>
+              {activeView === 'manuscript' && (
+                <ManuscriptView
+                  project={activeProject}
+                  selectedTarget={selectedTarget}
+                  onSelectTarget={setSelectedTarget}
+                  onNavigate={(view) => {
+                    if (view === 'graph') setGraphFilterBroken(false);
+                    setActiveView(view);
+                  }}
+                  onOpenCopilot={() => setCopilotOpen(true)}
+                />
+              )}
+              {activeView === 'graph' && (
+                <KnowledgeGraphView
+                  project={activeProject}
+                  focusNodeId={graphFocusNodeId}
+                  filterBrokenOnly={graphFilterBroken}
+                  onClearFilter={() => setGraphFilterBroken(false)}
+                  onInspectNode={handleInspectNode}
+                  onRunQuery={handleRunGraphQuery}
+                  onAddNode={handleAddGraphNode}
+                  onArchiveNegativeResult={handleArchiveNegativeResult}
+                  onAttemptDelete={handleAttemptDeleteNode}
+                />
+              )}
+              {activeView === 'pipelines' && (
+                <PipelineView
+                  project={activeProject}
+                  onRunPipeline={handleRunPipeline}
+                  onSaveYaml={handleSaveYaml}
+                  onIngestClientRun={handleIngestClientRun}
+                  onInspectNode={handleInspectNode}
+                  busy={busy}
+                />
+              )}
+              {activeView === 'notebook' && (
+                <NotebookView
+                  project={activeProject}
+                  onIngestClientRun={handleIngestClientRun}
+                  onInspectNode={handleInspectNode}
+                  onNavigateVisuals={() => setActiveView('visuals')}
+                  busy={busy}
+                />
+              )}
+              {activeView === 'visuals' && (
+                <VisualsView
+                  project={activeProject}
+                  selectedGene={selectedTarget?.kind === 'gene' ? selectedTarget.gene : null}
+                  onInspectGene={handleInspectGene}
+                  onInspectNode={handleInspectNode}
+                  onMultiverseUpdate={handleMultiverseUpdate}
+                  busy={busy}
+                />
+              )}
+              {activeView === 'datasets' && (
+                <DatasetsView
+                  project={activeProject}
+                  onUploadClick={() => setUploadOpen(true)}
+                  onInspectNode={handleInspectNode}
+                  onLookupConnector={handleLookupConnector}
+                />
+              )}
+              {activeView === 'ledger' && (
+                <NegativeLedgerView
+                  project={activeProject}
+                  onArchiveNegativeResult={handleArchiveNegativeResult}
+                  onInspectNode={handleInspectNode}
+                />
+              )}
+            </>
+          ) : (
+            <div className="h-full flex items-center justify-center p-8">
+              <div className="max-w-sm text-center space-y-3 border border-[var(--border-hairline)] p-8 rounded-[2px] bg-[var(--bg-elevated)]">
+                <h2 className="font-serif text-[22px] text-[var(--ink-primary)]">No studies archived</h2>
+                <p className="text-[13px] text-[var(--ink-muted)]">
+                  Initialize a research study to begin provenance tracking.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setNewProjectOpen(true)}
+                  className="mt-2 px-4 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 rounded-[2px] cursor-pointer instrument-ease"
+                >
+                  Create First Study
+                </button>
+              </div>
+            </div>
+          )}
+        </main>
 
-      {/* Main Archival Canvas */}
-      <main className="flex-1 w-full max-w-[1380px] mx-auto px-6 lg:px-10 py-6 lg:py-8">
-        {activeProject ? (
-          <>
-            {activeTab === 'overview' && (
-              <OverviewView
-                project={activeProject}
-                onUploadClick={() => setUploadOpen(true)}
-                onInviteClick={() => setInviteOpen(true)}
-                onNavigate={setActiveTab}
-                onInspectNode={setInspectNodeId}
-                onOpenCopilot={(seed) => {
-                  setCopilotSeed(seed);
-                  setCopilotOpen(true);
-                }}
-              />
-            )}
-            {activeTab === 'pipelines' && (
-              <PipelineView
-                project={activeProject}
-                onRunPipeline={handleRunPipeline}
-                onSaveYaml={handleSaveYaml}
-                onIngestClientRun={handleIngestClientRun}
-                onInspectNode={setInspectNodeId}
-                busy={busy}
-              />
-            )}
-            {activeTab === 'graph' && (
-              <KnowledgeGraphView
-                project={activeProject}
-                onInspectNode={setInspectNodeId}
-                onRunQuery={handleRunGraphQuery}
-                onAddNode={handleAddGraphNode}
-                onArchiveNegativeResult={handleArchiveNegativeResult}
-                onAttemptDelete={handleAttemptDeleteNode}
-              />
-            )}
-            {activeTab === 'notebook' && (
-              <NotebookView
-                project={activeProject}
-                onIngestClientRun={handleIngestClientRun}
-                onInspectNode={setInspectNodeId}
-                onNavigateVisuals={() => setActiveTab('visuals')}
-                busy={busy}
-              />
-            )}
-            {activeTab === 'visuals' && (
-              <VisualsView
-                project={activeProject}
-                onInspectNode={setInspectNodeId}
-                onMultiverseUpdate={handleMultiverseUpdate}
-                busy={busy}
-              />
-            )}
-          </>
-        ) : (
-          <div className="border-t border-b border-[#DCD7CC] py-16 text-center space-y-4">
-            <h2 className="font-display text-2xl text-[#141413]">No studies archived</h2>
-            <p className="text-sm text-[#6E6A62]">Initialize a research folio to begin provenance tracking.</p>
-            <button
-              type="button"
-              onClick={() => setNewProjectOpen(true)}
-              className="mt-2 px-5 py-2.5 text-xs font-medium text-[#FFFEFC] bg-[#141413] hover:bg-[#1B3F6E] rounded-[2px] cursor-pointer transition-colors"
-            >
-              Create First Study
-            </button>
-          </div>
+        {/* Contextual Right Inspector (360px, only opens on selection) */}
+        {activeProject && selectedTarget && (
+          <RightInspector
+            target={selectedTarget}
+            project={activeProject}
+            onClose={() => setSelectedTarget(null)}
+            onSelectTarget={setSelectedTarget}
+            onTraceLineage={handleTraceLineage}
+          />
         )}
-      </main>
+      </div>
 
-      {/* Quiet Archival Colophon Footer */}
-      <footer className="border-t border-[#DCD7CC] bg-[#F0EDE6]/60 px-6 lg:px-10 py-4 text-xs text-[#6E6A62] flex flex-wrap items-center justify-between gap-3">
-        <span className="font-display text-[#43413D]">Bio-Research OS</span>
-        <div className="flex items-center gap-4">
-          <span>Append-only provenance ledger</span>
-          <span aria-hidden="true">·</span>
-          <span>RO-Crate 1.1 compatible</span>
-        </div>
-      </footer>
-
-      {/* Crisp Archival Notification Toast */}
+      {/* Minimalist Bottom-Right Toast */}
       {toast && (
         <div
           role="status"
-          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 bg-[#141413] text-[#FFFEFC] text-xs font-medium border border-[#43413D] rounded-[2px] shadow-md max-w-[92vw] text-center"
+          className="fixed bottom-4 right-4 z-50 px-3.5 py-2 bg-[var(--bg-elevated)] text-[var(--ink-primary)] text-[12px] font-medium border border-[var(--border-strong)] rounded-[4px] max-w-[90vw]"
         >
           {toast}
         </div>
       )}
+
+      {/* Command Palette (⌘K) */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        projects={projects}
+        activeProject={activeProject}
+        theme={theme}
+        onNavigate={(view) => {
+          if (view === 'graph') setGraphFilterBroken(false);
+          setActiveView(view);
+        }}
+        onSelectProject={(id) => {
+          setActiveProjectId(id);
+          setSelectedTarget(null);
+          setGraphFocusNodeId(null);
+        }}
+        onInspectNode={handleInspectNode}
+        onInspectGene={handleInspectGene}
+        onRunPipeline={() => handleRunPipeline({ lfcThreshold: 1.0, padjThreshold: 0.05 })}
+        onToggleTheme={toggleTheme}
+        onOpenCopilot={() => {
+          setCopilotSeed(undefined);
+          setCopilotOpen(true);
+        }}
+        onExportReport={() => setReportOpen(true)}
+      />
 
       {/* Drawers & Modals */}
       {activeProject && (
@@ -708,15 +1296,9 @@ export default function App() {
             onClose={() => setCopilotOpen(false)}
             project={activeProject}
             onSendPrompt={handleSendCopilot}
-            onInspectNode={setInspectNodeId}
+            onInspectNode={handleInspectNode}
             busy={busy}
             draftSeed={copilotSeed}
-          />
-          <ProvenanceModal
-            nodeId={inspectNodeId}
-            project={activeProject}
-            onClose={() => setInspectNodeId(null)}
-            onSelectNode={setInspectNodeId}
           />
           <ReportModal open={reportOpen} onClose={() => setReportOpen(false)} project={activeProject} />
           <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} onUpload={handleUploadDataset} />

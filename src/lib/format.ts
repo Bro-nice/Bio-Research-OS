@@ -20,3 +20,8 @@ export function formatShortTime(iso: string): string {
     return iso;
   }
 }
+
+export function truncateHashMiddle(hash: string, head = 6, tail = 4): string {
+  if (!hash || hash.length <= head + tail + 1) return hash;
+  return `${hash.slice(0, head)}…${hash.slice(-tail)}`;
+}
