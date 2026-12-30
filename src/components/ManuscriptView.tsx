@@ -1,9 +1,58 @@
-import { useMemo, useRef, useState } from 'react';
-import { ArrowRight } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ArrowRight, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { analyzeProjectDrift } from '../lib/driftDetection';
+import { runPathwayEnrichment } from '../lib/enrichment';
 import { pluralize } from '../lib/format';
 import { selectProjectStats } from '../lib/selectors';
 import type { DifferentialExpressionRow, GraphNode, ResearchProject } from '../lib/types';
 import type { InspectorTarget } from './RightInspector';
+
+const LAYOUT_STORAGE_KEY = 'bioos-manuscript-layout-v1';
+
+interface ManuscriptLayoutPrefs {
+  leadSummary: boolean;
+  linkedClaims: boolean;
+  citedLiterature: boolean;
+  volcanoPlot: boolean;
+  topLoci: boolean;
+  pathwaySnapshot: boolean;
+}
+
+const DEFAULT_LAYOUT: ManuscriptLayoutPrefs = {
+  leadSummary: true,
+  linkedClaims: true,
+  citedLiterature: true,
+  volcanoPlot: true,
+  topLoci: true,
+  pathwaySnapshot: true,
+};
+
+const LAYOUT_ITEMS: Array<{ key: keyof ManuscriptLayoutPrefs; label: string }> = [
+  { key: 'leadSummary', label: 'Lead Summary' },
+  { key: 'linkedClaims', label: 'Linked Claims' },
+  { key: 'citedLiterature', label: 'Cited Literature' },
+  { key: 'volcanoPlot', label: 'Synchronized Volcano Plot' },
+  { key: 'topLoci', label: 'Top Regulated Loci' },
+  { key: 'pathwaySnapshot', label: 'Pathway Snapshot' },
+];
+
+function readLayoutPrefs(): ManuscriptLayoutPrefs {
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return DEFAULT_LAYOUT;
+    const parsed = JSON.parse(raw) as Partial<ManuscriptLayoutPrefs>;
+    return {
+      leadSummary: parsed.leadSummary ?? true,
+      linkedClaims: parsed.linkedClaims ?? true,
+      citedLiterature: parsed.citedLiterature ?? true,
+      volcanoPlot: parsed.volcanoPlot ?? true,
+      topLoci: parsed.topLoci ?? true,
+      pathwaySnapshot: parsed.pathwaySnapshot ?? true,
+    };
+  } catch {
+    return DEFAULT_LAYOUT;
+  }
+}
 
 interface ManuscriptViewProps {
   project: ResearchProject;
@@ -21,9 +70,31 @@ export function ManuscriptView({
   onOpenCopilot,
 }: ManuscriptViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const customizeRef = useRef<HTMLDivElement | null>(null);
   const [splitPct, setSplitPct] = useState(54);
   const draggingRef = useRef(false);
   const [hoverGene, setHoverGene] = useState<DifferentialExpressionRow | null>(null);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [layout, setLayout] = useState<ManuscriptLayoutPrefs>(readLayoutPrefs);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    } catch {
+      // localStorage unavailable
+    }
+  }, [layout]);
+
+  useEffect(() => {
+    if (!customizeOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (customizeRef.current && !customizeRef.current.contains(e.target as Node)) {
+        setCustomizeOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [customizeOpen]);
 
   const stats = selectProjectStats(project);
   const claims = project.nodes.filter((n) => n.type === 'claim');
@@ -40,6 +111,24 @@ export function ManuscriptView({
     () => [...deg].sort((a, b) => Math.abs(b.log2FoldChange) - Math.abs(a.log2FoldChange)).slice(0, 8),
     [deg]
   );
+
+  const alpha = method === 'wilcoxon_ranksum' ? 0.1 : 0.05;
+
+  const pathwaySnapshot = useMemo(() => {
+    if (deg.length === 0) return null;
+    const res = runPathwayEnrichment(deg, {
+      database: 'ALL',
+      method,
+      lfcThreshold: 1.0,
+      alpha,
+    });
+    return {
+      up: res.upregulated.slice(0, 3),
+      down: res.downregulated.slice(0, 3),
+    };
+  }, [deg, method, alpha]);
+
+  const driftReport = useMemo(() => analyzeProjectDrift(project), [project]);
 
   const volcano = useMemo(() => {
     const w = 520;
@@ -62,7 +151,6 @@ export function ManuscriptView({
     return { w, h, padL, padR, padT, padB, plotW, plotH, maxAbsX, maxY, yTicks, sx, sy, negLogP };
   }, [deg, method]);
 
-  const alpha = method === 'wilcoxon_ranksum' ? 0.1 : 0.05;
   const fdrY = volcano.sy(-Math.log10(alpha));
 
   const startDrag = (e: React.PointerEvent) => {
@@ -159,11 +247,102 @@ export function ManuscriptView({
               >
                 Consult Co-Pilot
               </button>
+              <div ref={customizeRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setCustomizeOpen((v) => !v)}
+                  aria-expanded={customizeOpen}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 border border-[var(--border-hairline)] hover:border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[12px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] rounded-[2px] cursor-pointer instrument-ease"
+                >
+                  <SlidersHorizontal className="w-3 h-3" />
+                  Customize
+                </button>
+                {customizeOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Customize manuscript dashboard panels"
+                    className="absolute left-0 top-full mt-1.5 w-[236px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] z-30 p-3 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border-hairline)]">
+                      <span className="text-[11.5px] font-medium text-[var(--ink-primary)]">
+                        Dashboard Panels
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setLayout(DEFAULT_LAYOUT)}
+                        className="inline-flex items-center gap-1 text-[11px] font-mono text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Reset
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {LAYOUT_ITEMS.map((item) => (
+                        <label
+                          key={item.key}
+                          className="flex items-center justify-between gap-2 text-[12px] text-[var(--ink-secondary)] cursor-pointer hover:text-[var(--ink-primary)]"
+                        >
+                          <span>{item.label}</span>
+                          <input
+                            type="checkbox"
+                            checked={layout[item.key]}
+                            onChange={() =>
+                              setLayout((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                            }
+                            className="accent-[var(--accent-focus)] cursor-pointer"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </header>
 
+          {(driftReport.status === 'DRIFTED' || driftReport.status === 'COMPROMISED') && (
+            <div
+              className="px-3.5 py-2.5 border rounded-[2px] flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+              style={{
+                borderColor:
+                  driftReport.status === 'COMPROMISED'
+                    ? 'var(--status-invalid)'
+                    : 'var(--status-stale)',
+                backgroundColor:
+                  driftReport.status === 'COMPROMISED'
+                    ? 'var(--status-invalid-bg)'
+                    : 'var(--status-stale-bg)',
+              }}
+            >
+              <div className="inline-flex items-center gap-2 min-w-0">
+                <AlertTriangle
+                  className="w-3.5 h-3.5 shrink-0"
+                  style={{
+                    color:
+                      driftReport.status === 'COMPROMISED'
+                        ? 'var(--status-invalid)'
+                        : 'var(--status-stale)',
+                  }}
+                />
+                <span className="font-mono text-[11.5px] font-semibold">
+                  {driftReport.status}
+                </span>
+                <span className="text-[var(--ink-primary)] truncate">{driftReport.summary}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('ledger')}
+                className="font-mono text-[11.5px] hover:underline cursor-pointer shrink-0"
+                style={{ color: 'var(--accent-focus)' }}
+              >
+                Inspect Drift Watch →
+              </button>
+            </div>
+          )}
+
           {/* Numbered Living Prose */}
           <section className="space-y-4 font-editorial text-[16.5px] leading-[1.68] text-[var(--ink-primary)]">
+            {layout.leadSummary && (
             <div className="grid grid-cols-[28px_1fr] gap-3 items-baseline">
               <span className="font-mono text-[12px] text-[var(--ink-muted)] select-none text-right">
                 {nextLine()}
@@ -186,6 +365,7 @@ export function ManuscriptView({
                   : ' Execute the pipeline to populate sequencing QC metrics.'}
               </p>
             </div>
+            )}
 
             {deg.length > 0 && (
               <div className="grid grid-cols-[28px_1fr] gap-3 items-baseline">
@@ -233,6 +413,7 @@ export function ManuscriptView({
               </div>
             )}
 
+            {layout.linkedClaims && (
             <div className="pt-2 space-y-3">
               <h2 className="font-sans text-[12px] font-medium tracking-[0.02em] text-[var(--ink-muted)] pl-[40px]">
                 Linked Claims ({pluralize(claims.length, 'claim')}) — click any claim to inspect proof
@@ -279,8 +460,9 @@ export function ManuscriptView({
                 })
               )}
             </div>
+            )}
 
-            {publications.length > 0 && (
+            {layout.citedLiterature && publications.length > 0 && (
               <div className="pt-4 border-t border-[var(--border-hairline)] space-y-2">
                 <h2 className="font-sans text-[12px] font-medium text-[var(--ink-muted)] pl-[40px]">
                   Cited Literature
@@ -364,6 +546,7 @@ export function ManuscriptView({
           </div>
         ) : (
           <>
+            {layout.volcanoPlot && (
             <div className="bg-[var(--bg-canvas)] border border-[var(--border-hairline)] rounded-[2px] p-3 relative">
               <svg
                 viewBox={`0 0 ${volcano.w} ${volcano.h}`}
@@ -495,8 +678,10 @@ export function ManuscriptView({
                 )}
               </div>
             </div>
+            )}
 
             {/* Minimalist Borderless Aligned Metrics Table */}
+            {layout.topLoci && (
             <div className="space-y-2">
               <div className="text-[12px] font-medium text-[var(--ink-muted)]">
                 Top Regulated Loci
@@ -551,6 +736,61 @@ export function ManuscriptView({
                 </tbody>
               </table>
             </div>
+            )}
+
+            {layout.pathwaySnapshot && pathwaySnapshot && (pathwaySnapshot.up.length > 0 || pathwaySnapshot.down.length > 0) && (
+              <div className="pt-4 border-t border-[var(--border-hairline)] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[12px] font-medium text-[var(--ink-muted)]">
+                    Pathway Snapshot (GO BP &amp; KEGG)
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('visuals')}
+                    className="text-[11.5px] font-mono hover:underline cursor-pointer"
+                    style={{ color: 'var(--accent-focus)' }}
+                  >
+                    Open Enrichment →
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
+                  <div className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[2px] p-2.5 space-y-1.5">
+                    <div className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: 'var(--status-valid)' }}>
+                      Top Upregulated
+                    </div>
+                    {pathwaySnapshot.up.length === 0 ? (
+                      <div className="text-[var(--ink-muted)]">None significant</div>
+                    ) : (
+                      pathwaySnapshot.up.map((term) => (
+                        <div key={term.id} className="flex items-baseline justify-between gap-2">
+                          <span className="truncate text-[var(--ink-primary)]" title={term.name}>{term.name}</span>
+                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
+                            {term.foldEnrichment.toFixed(1)}×
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <div className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[2px] p-2.5 space-y-1.5">
+                    <div className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: 'var(--status-stale)' }}>
+                      Top Downregulated
+                    </div>
+                    {pathwaySnapshot.down.length === 0 ? (
+                      <div className="text-[var(--ink-muted)]">None significant</div>
+                    ) : (
+                      pathwaySnapshot.down.map((term) => (
+                        <div key={term.id} className="flex items-baseline justify-between gap-2">
+                          <span className="truncate text-[var(--ink-primary)]" title={term.name}>{term.name}</span>
+                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
+                            {term.foldEnrichment.toFixed(1)}×
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>

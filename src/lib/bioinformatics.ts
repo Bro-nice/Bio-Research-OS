@@ -559,8 +559,21 @@ export function computeWilcoxonRankSum(
     return { uStat: uMin, pValue: Math.max(1e-30, pTwoSided) };
   }
 
+  const nTotal = n1 + n2;
+  let tieCorrection = 0;
+  let tIdx = 0;
+  while (tIdx < combined.length) {
+    let end = tIdx;
+    while (end + 1 < combined.length && combined[end + 1].v === combined[tIdx].v) end += 1;
+    const t = end - tIdx + 1;
+    if (t > 1) tieCorrection += t * t * t - t;
+    tIdx = end + 1;
+  }
   const meanU = (n1 * n2) / 2;
-  const sdU = Math.sqrt((n1 * n2 * (n1 + n2 + 1)) / 12);
+  const varTerm =
+    nTotal > 1 ? nTotal + 1 - tieCorrection / (nTotal * (nTotal - 1)) : nTotal + 1;
+  const varU = Math.max(0, (n1 * n2 * varTerm) / 12);
+  const sdU = Math.sqrt(varU);
   if (sdU === 0) return { uStat: uMin, pValue: 1 };
   const z = (Math.abs(uA - meanU) - 0.5) / sdU;
   return { uStat: uMin, pValue: Math.max(1e-30, Math.min(1, 2 * (1 - normalCdf(Math.max(0, z))))) };
@@ -969,4 +982,358 @@ export function computeSimpleHash(content: string): string {
   }
   const part = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
   return `${part(h1)}${part(h2)}${part(h1 ^ h2)}${part(h1 + h2)}`;
+}
+
+// ---- MULTIVARIATE SAMPLE QC: EXACT JACOBI PCA, Z-SCORE HEATMAP, CORRELATION & CSV EXPORT ----
+
+function csvCell(value: string | number): string {
+  const s = String(value);
+  const safe =
+    typeof value === 'string' && /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+export function serializeDegCsv(degRows: DifferentialExpressionRow[]): string {
+  const header = [
+    'gene',
+    'chromosome',
+    'pathway',
+    'controlMeanCpm',
+    'treatedMeanCpm',
+    'baseMean',
+    'log2FoldChange',
+    'tStat',
+    'pValue',
+    'padj',
+    'regulation',
+    'wilcoxonU',
+    'wilcoxonPValue',
+    'wilcoxonPadj',
+    'wilcoxonRegulation',
+    'robustness',
+  ].join(',');
+  const lines = degRows.map((r) =>
+    [
+      csvCell(r.gene),
+      csvCell(r.chromosome),
+      csvCell(r.pathway),
+      r.controlMeanCpm,
+      r.treatedMeanCpm,
+      r.baseMean,
+      r.log2FoldChange,
+      r.tStat,
+      r.pValue,
+      r.padj,
+      csvCell(r.regulation),
+      r.wilcoxonU ?? '',
+      r.wilcoxonPValue ?? '',
+      r.wilcoxonPadj ?? '',
+      csvCell(r.wilcoxonRegulation ?? ''),
+      csvCell(r.robustness ?? ''),
+    ].join(',')
+  );
+  return [header, ...lines].join('\n') + '\n';
+}
+
+interface ActiveSampleMatrix {
+  sampleIds: string[];
+  groups: Array<'Control' | 'Treated'>;
+  genes: string[];
+  logCpmBySample: number[][]; // [sampleIdx][geneIdx]
+}
+
+function buildActiveSampleLogCpm(
+  degRows: DifferentialExpressionRow[],
+  excludeReplicates: string[] = []
+): ActiveSampleMatrix {
+  if (degRows.length === 0) {
+    return { sampleIds: [], groups: [], genes: [], logCpmBySample: [] };
+  }
+  const excluded = new Set(excludeReplicates);
+  const nCtrl = degRows[0].controlCounts.length;
+  const nTrt = degRows[0].treatedCounts.length;
+
+  const ctrlIdx = Array.from({ length: nCtrl }, (_, i) => i).filter(
+    (i) => !excluded.has(`ctrl_${i + 1}`)
+  );
+  const trtIdx = Array.from({ length: nTrt }, (_, i) => i).filter(
+    (i) => !excluded.has(`trt_${i + 1}`)
+  );
+
+  const activeCtrl = ctrlIdx.length >= 1 ? ctrlIdx : Array.from({ length: nCtrl }, (_, i) => i);
+  const activeTrt = trtIdx.length >= 1 ? trtIdx : Array.from({ length: nTrt }, (_, i) => i);
+
+  const sampleIds: string[] = [];
+  const groups: Array<'Control' | 'Treated'> = [];
+  const logCpmBySample: number[][] = [];
+
+  for (const idx of activeCtrl) {
+    const libSize = Math.max(1, degRows.reduce((acc, r) => acc + (r.controlCounts[idx] ?? 0), 0));
+    sampleIds.push(`ctrl_${idx + 1}`);
+    groups.push('Control');
+    logCpmBySample.push(
+      degRows.map((r) => Math.log2(((r.controlCounts[idx] ?? 0) / libSize) * 1_000_000 + 1))
+    );
+  }
+  for (const idx of activeTrt) {
+    const libSize = Math.max(1, degRows.reduce((acc, r) => acc + (r.treatedCounts[idx] ?? 0), 0));
+    sampleIds.push(`trt_${idx + 1}`);
+    groups.push('Treated');
+    logCpmBySample.push(
+      degRows.map((r) => Math.log2(((r.treatedCounts[idx] ?? 0) / libSize) * 1_000_000 + 1))
+    );
+  }
+
+  return {
+    sampleIds,
+    groups,
+    genes: degRows.map((r) => r.gene),
+    logCpmBySample,
+  };
+}
+
+// Exact Jacobi eigendecomposition for real symmetric matrices (guaranteed orthogonal eigenvectors)
+function jacobiEigenSymmetric(matrix: number[][]): { eigenvalues: number[]; eigenvectors: number[][] } {
+  const n = matrix.length;
+  const A = matrix.map((row) => [...row]);
+  const V: number[][] = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (_, j) => (i === j ? 1 : 0))
+  );
+
+  const maxSweeps = Math.max(50, n * n * 10);
+  for (let sweep = 0; sweep < maxSweeps; sweep += 1) {
+    let p = 0;
+    let q = 1;
+    let maxOff = 0;
+    for (let i = 0; i < n; i += 1) {
+      for (let j = i + 1; j < n; j += 1) {
+        const val = Math.abs(A[i][j]);
+        if (val > maxOff) {
+          maxOff = val;
+          p = i;
+          q = j;
+        }
+      }
+    }
+    if (maxOff < 1e-12 || n <= 1) break;
+
+    const app = A[p][p];
+    const aqq = A[q][q];
+    const apq = A[p][q];
+    const tau = (aqq - app) / (2 * apq);
+    const t =
+      tau >= 0
+        ? 1 / (tau + Math.sqrt(1 + tau * tau))
+        : -1 / (-tau + Math.sqrt(1 + tau * tau));
+    const c = 1 / Math.sqrt(1 + t * t);
+    const s = t * c;
+
+    A[p][p] = app - t * apq;
+    A[q][q] = aqq + t * apq;
+    A[p][q] = 0;
+    A[q][p] = 0;
+
+    for (let k = 0; k < n; k += 1) {
+      if (k === p || k === q) continue;
+      const akp = A[k][p];
+      const akq = A[k][q];
+      A[k][p] = c * akp - s * akq;
+      A[p][k] = A[k][p];
+      A[k][q] = s * akp + c * akq;
+      A[q][k] = A[k][q];
+    }
+
+    for (let k = 0; k < n; k += 1) {
+      const vkp = V[k][p];
+      const vkq = V[k][q];
+      V[k][p] = c * vkp - s * vkq;
+      V[k][q] = s * vkp + c * vkq;
+    }
+  }
+
+  const pairs = Array.from({ length: n }, (_, i) => ({
+    eigenvalue: Math.max(0, A[i][i]),
+    vector: V.map((row) => row[i]),
+  })).sort((a, b) => b.eigenvalue - a.eigenvalue);
+
+  return {
+    eigenvalues: pairs.map((x) => x.eigenvalue),
+    eigenvectors: pairs.map((x) => x.vector),
+  };
+}
+
+export interface PcaSamplePoint {
+  id: string;
+  group: 'Control' | 'Treated';
+  pc1: number;
+  pc2: number;
+}
+
+export interface SamplePcaResult {
+  points: PcaSamplePoint[];
+  pc1VariancePct: number;
+  pc2VariancePct: number;
+  totalGenesUsed: number;
+}
+
+export function computeSamplePca(
+  degRows: DifferentialExpressionRow[],
+  excludeReplicates: string[] = []
+): SamplePcaResult {
+  const mat = buildActiveSampleLogCpm(degRows, excludeReplicates);
+  const nSamples = mat.sampleIds.length;
+  const nGenes = mat.genes.length;
+  if (nSamples < 2 || nGenes < 2) {
+    return { points: [], pc1VariancePct: 0, pc2VariancePct: 0, totalGenesUsed: nGenes };
+  }
+
+  // Gene-center the nSamples × nGenes log2(CPM+1) matrix
+  const centered: number[][] = Array.from({ length: nSamples }, () => new Array<number>(nGenes).fill(0));
+  for (let g = 0; g < nGenes; g += 1) {
+    let sum = 0;
+    for (let s = 0; s < nSamples; s += 1) sum += mat.logCpmBySample[s][g];
+    const mean = sum / nSamples;
+    for (let s = 0; s < nSamples; s += 1) centered[s][g] = mat.logCpmBySample[s][g] - mean;
+  }
+
+  // Build exact nSamples × nSamples dual Gram matrix K = (X X^T) / (nSamples - 1)
+  const gram: number[][] = Array.from({ length: nSamples }, () => new Array<number>(nSamples).fill(0));
+  const denom = Math.max(1, nSamples - 1);
+  for (let i = 0; i < nSamples; i += 1) {
+    for (let j = i; j < nSamples; j += 1) {
+      let dot = 0;
+      for (let g = 0; g < nGenes; g += 1) dot += centered[i][g] * centered[j][g];
+      const val = dot / denom;
+      gram[i][j] = val;
+      gram[j][i] = val;
+    }
+  }
+
+  const { eigenvalues, eigenvectors } = jacobiEigenSymmetric(gram);
+  const totalVar = eigenvalues.reduce((acc, v) => acc + v, 0);
+  const l1 = eigenvalues[0] ?? 0;
+  const l2 = eigenvalues[1] ?? 0;
+  const v1 = eigenvectors[0] ?? new Array<number>(nSamples).fill(0);
+  const v2 = eigenvectors[1] ?? new Array<number>(nSamples).fill(0);
+
+  // Sample scores = U_k * sqrt(lambda_k * (nSamples - 1))
+  const scale1 = Math.sqrt(Math.max(0, l1 * denom));
+  const scale2 = Math.sqrt(Math.max(0, l2 * denom));
+
+  const points: PcaSamplePoint[] = mat.sampleIds.map((id, i) => ({
+    id,
+    group: mat.groups[i],
+    pc1: Number((v1[i] * scale1).toFixed(3)),
+    pc2: Number((v2[i] * scale2).toFixed(3)),
+  }));
+
+  return {
+    points,
+    pc1VariancePct: totalVar > 0 ? Number(((l1 / totalVar) * 100).toFixed(1)) : 0,
+    pc2VariancePct: totalVar > 0 ? Number(((l2 / totalVar) * 100).toFixed(1)) : 0,
+    totalGenesUsed: nGenes,
+  };
+}
+
+export interface ZScoreHeatmapResult {
+  sampleIds: string[];
+  groups: Array<'Control' | 'Treated'>;
+  rows: Array<{
+    gene: string;
+    log2FoldChange: number;
+    zScores: number[];
+    cpms: number[];
+  }>;
+}
+
+export function computeZScoreHeatmap(
+  degRows: DifferentialExpressionRow[],
+  topN = 12,
+  excludeReplicates: string[] = []
+): ZScoreHeatmapResult {
+  if (degRows.length === 0) return { sampleIds: [], groups: [], rows: [] };
+  const mat = buildActiveSampleLogCpm(degRows, excludeReplicates);
+  const geneIndexMap = new Map(mat.genes.map((g, i) => [g, i]));
+
+  const ranked = [...degRows]
+    .sort((a, b) => Math.abs(b.log2FoldChange) - Math.abs(a.log2FoldChange))
+    .slice(0, topN);
+
+  const rows = ranked.map((r) => {
+    const gIdx = geneIndexMap.get(r.gene) ?? 0;
+    const vals = mat.sampleIds.map((_, sIdx) => mat.logCpmBySample[sIdx]?.[gIdx] ?? 0);
+    const mean = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+    const variance =
+      vals.length > 1
+        ? vals.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (vals.length - 1)
+        : 0;
+    const sd = Math.sqrt(variance);
+    const zScores = vals.map((v) =>
+      sd > 1e-8 ? Number(Math.max(-3, Math.min(3, (v - mean) / sd)).toFixed(2)) : 0
+    );
+    const cpms = vals.map((v) => Number((Math.pow(2, v) - 1).toFixed(1)));
+    return {
+      gene: r.gene,
+      log2FoldChange: r.log2FoldChange,
+      zScores,
+      cpms,
+    };
+  });
+
+  return {
+    sampleIds: mat.sampleIds,
+    groups: mat.groups,
+    rows,
+  };
+}
+
+export interface SampleCorrelationResult {
+  sampleIds: string[];
+  groups: Array<'Control' | 'Treated'>;
+  matrix: number[][]; // Pearson r in [-1, 1]
+}
+
+export function computeSampleCorrelationMatrix(
+  degRows: DifferentialExpressionRow[],
+  excludeReplicates: string[] = []
+): SampleCorrelationResult {
+  const mat = buildActiveSampleLogCpm(degRows, excludeReplicates);
+  const n = mat.sampleIds.length;
+  const gLen = mat.genes.length;
+  if (n === 0 || gLen === 0) return { sampleIds: [], groups: [], matrix: [] };
+
+  const means = mat.logCpmBySample.map(
+    (vec) => vec.reduce((a, b) => a + b, 0) / gLen
+  );
+  const norms = mat.logCpmBySample.map((vec, i) =>
+    Math.sqrt(vec.reduce((acc, v) => acc + (v - means[i]) ** 2, 0))
+  );
+
+  const matrix: number[][] = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (_, j) => {
+      if (i === j) return 1;
+      if (norms[i] === 0 || norms[j] === 0) return 0;
+      let cov = 0;
+      for (let g = 0; g < gLen; g += 1) {
+        cov += (mat.logCpmBySample[i][g] - means[i]) * (mat.logCpmBySample[j][g] - means[j]);
+      }
+      return Number(Math.max(-1, Math.min(1, cov / (norms[i] * norms[j]))).toFixed(4));
+    })
+  );
+
+  return {
+    sampleIds: mat.sampleIds,
+    groups: mat.groups,
+    matrix,
+  };
+}
+
+export function getAvailableReplicateIds(degRows: DifferentialExpressionRow[]): string[] {
+  if (degRows.length === 0) return [];
+  const nCtrl = degRows[0].controlCounts.length;
+  const nTrt = degRows[0].treatedCounts.length;
+  return [
+    ...Array.from({ length: nCtrl }, (_, i) => `ctrl_${i + 1}`),
+    ...Array.from({ length: nTrt }, (_, i) => `trt_${i + 1}`),
+  ];
 }

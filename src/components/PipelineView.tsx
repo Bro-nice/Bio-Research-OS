@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, Copy, Cpu, Play, Save, Terminal, Upload } from 'lucide-react';
+import { ArrowRight, Check, Copy, Cpu, Download, Package, Play, Save, Terminal, Upload } from 'lucide-react';
 import {
   generateNextflowConfig,
   generateNextflowRunCommand,
   generateNextflowSamplesheet,
   type NextflowTargetProfile,
 } from '../lib/bioinformatics';
+import { buildContainerBundleZip, generateContainerBundleFiles } from '../lib/containerize';
 import { selectProjectStats } from '../lib/selectors';
 import type { PipelineRun, ResearchProject } from '../lib/types';
 import type { BiowasmRunResponse, BiowasmTool, WasmCapabilities } from '../workers/biowasmWorker';
@@ -50,7 +51,9 @@ export function PipelineView({
   const pipe = project.pipelines[0];
   const stats = selectProjectStats(project);
 
-  const [editorMode, setEditorMode] = useState<'dag' | 'yaml' | 'nextflow'>('dag');
+  const [editorMode, setEditorMode] = useState<'dag' | 'yaml' | 'nextflow' | 'container'>('dag');
+  const [containerFileTab, setContainerFileTab] = useState<'dockerfile' | 'singularity' | 'conda' | 'reproduce'>('dockerfile');
+  const [exportingContainer, setExportingContainer] = useState(false);
   const [nfProfile, setNfProfile] = useState<NextflowTargetProfile>('all');
   const [yamlDraft, setYamlDraft] = useState(pipe?.yaml ?? '');
   const [selectedRunId, setSelectedRunId] = useState<string>(project.pipelineRuns[0]?.id ?? '');
@@ -117,6 +120,25 @@ export function PipelineView({
   const nextflowText = generateNextflowConfig(project, nfProfile);
   const nextflowCommand = generateNextflowRunCommand(project, nfProfile === 'all' ? 'docker' : nfProfile);
   const samplesheetText = generateNextflowSamplesheet(project);
+  const containerFiles = generateContainerBundleFiles(project);
+
+  const handleDownloadContainerZip = async () => {
+    setExportingContainer(true);
+    try {
+      const blob = await buildContainerBundleZip(project);
+      const slug = project.shortCode.toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'study';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slug}_container_bundle.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExportingContainer(false);
+    }
+  };
 
   const handleCopy = async (text: string, key: string) => {
     try {
@@ -248,6 +270,7 @@ export function PipelineView({
                 ['dag', 'Stage Rail'],
                 ['yaml', 'YAML Spec'],
                 ['nextflow', 'nf-core'],
+                ['container', 'Container'],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -504,7 +527,7 @@ export function PipelineView({
           {yamlError && <p className="text-[12px]" style={{ color: 'var(--status-invalid)' }}>{yamlError}</p>}
           {saveMessage && <p className="text-[12px]" style={{ color: 'var(--status-valid)' }}>{saveMessage}</p>}
         </section>
-      ) : (
+      ) : editorMode === 'nextflow' ? (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="inline-flex border border-[var(--border-hairline)] bg-[var(--bg-panel)] rounded-[2px] p-0.5 text-[12px]">
@@ -551,6 +574,90 @@ export function PipelineView({
           </pre>
           <pre className="p-3 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] font-mono text-[12px] text-[var(--ink-primary)] overflow-x-auto">
             {samplesheetText}
+          </pre>
+        </section>
+      ) : (
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2 text-[14px] font-semibold text-[var(--ink-primary)]">
+                <Package className="w-4 h-4 text-[var(--accent-focus)]" />
+                <span>One-Click Reproducible Container Bundle</span>
+              </div>
+              <p className="text-[12px] text-[var(--ink-muted)]">
+                Exports pinned Docker, Singularity/Apptainer, Conda/Micromamba, Nextflow config, samplesheet, and SHA-256 manifest so anyone can re-run this exact workflow years later.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={exportingContainer}
+              onClick={() => void handleDownloadContainerZip()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-50 rounded-md cursor-pointer shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {exportingContainer ? 'Packaging…' : 'Download Container Bundle (.zip)'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex border border-[var(--border-hairline)] bg-[var(--bg-panel)] rounded-md p-0.5 text-[12px]">
+              {(
+                [
+                  ['dockerfile', 'Dockerfile'],
+                  ['singularity', 'Singularity.def'],
+                  ['conda', 'environment.yml'],
+                  ['reproduce', 'reproduce.sh'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setContainerFileTab(id)}
+                  className={`px-2.5 py-1 rounded-sm cursor-pointer font-mono ${
+                    containerFileTab === id
+                      ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border border-[var(--border-strong)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)] border border-transparent'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const text =
+                  containerFileTab === 'dockerfile'
+                    ? containerFiles.dockerfile
+                    : containerFileTab === 'singularity'
+                      ? containerFiles.singularityDef
+                      : containerFileTab === 'conda'
+                        ? containerFiles.environmentYml
+                        : containerFiles.reproduceSh;
+                void handleCopy(text, `ctr-${containerFileTab}`);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[12px] border border-[var(--border-strong)] rounded-md text-[var(--ink-primary)] cursor-pointer"
+            >
+              {copiedKey === `ctr-${containerFileTab}` ? (
+                <Check className="w-3.5 h-3.5" style={{ color: 'var(--status-valid)' }} />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              {copiedKey === `ctr-${containerFileTab}` ? 'Copied' : 'Copy file'}
+            </button>
+          </div>
+
+          <pre
+            style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
+            className="p-4 rounded-md font-mono text-[12px] leading-relaxed overflow-x-auto max-h-[340px]"
+          >
+            {containerFileTab === 'dockerfile'
+              ? containerFiles.dockerfile
+              : containerFileTab === 'singularity'
+                ? containerFiles.singularityDef
+                : containerFileTab === 'conda'
+                  ? containerFiles.environmentYml
+                  : containerFiles.reproduceSh}
           </pre>
         </section>
       )}

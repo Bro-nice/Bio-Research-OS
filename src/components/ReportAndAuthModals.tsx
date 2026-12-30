@@ -1,8 +1,27 @@
-import { useState } from 'react';
-import { Check, CheckCircle2, Copy, Download, Package, Printer, X } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Check, CheckCircle2, Copy, Download, FileCode2, Globe, Package, Printer, X } from 'lucide-react';
 import { buildProjectReportMarkdown } from '../lib/reportGenerator';
 import { buildRoCrateZip } from '../lib/roCrateExport';
+import {
+  buildInteractiveHtmlExport,
+  buildJsonLdExport,
+  buildProvTurtleExport,
+} from '../lib/semanticExport';
 import type { AuthUser, ResearchProject } from '../lib/types';
+
+type ExportPreviewTab = 'html' | 'markdown' | 'jsonld' | 'turtle';
+
+function triggerDownload(content: string, filename: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
 
 export function ReportModal({
   open,
@@ -14,21 +33,21 @@ export function ReportModal({
   project: ResearchProject;
 }) {
   const [exportingCrate, setExportingCrate] = useState(false);
+  const [tab, setTab] = useState<ExportPreviewTab>('html');
 
-  if (!open) return null;
-  const { markdown, verification } = buildProjectReportMarkdown(project);
+  const exports = useMemo(() => {
+    if (!open) return null;
+    return {
+      report: buildProjectReportMarkdown(project),
+      html: buildInteractiveHtmlExport(project),
+      jsonld: JSON.stringify(buildJsonLdExport(project), null, 2),
+      turtle: buildProvTurtleExport(project),
+    };
+  }, [open, project]);
 
-  const handleDownload = () => {
-    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${project.shortCode.toLowerCase()}_evidence_report.md`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  };
+  if (!open || !exports) return null;
+  const { markdown, verification } = exports.report;
+  const slug = project.shortCode.toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'study';
 
   const handleDownloadRoCrate = async () => {
     setExportingCrate(true);
@@ -37,7 +56,7 @@ export function ReportModal({
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${project.shortCode.toLowerCase()}_rocrate_1_1.zip`;
+      a.download = `${slug}_rocrate_1_1.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -51,18 +70,18 @@ export function ReportModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Export Evidence-Linked Report"
+      aria-label="Semantic Export and Living Document"
       className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] overflow-hidden max-h-[88vh] flex flex-col"
+        className="w-full max-w-4xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] overflow-hidden max-h-[90vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] flex items-center justify-between gap-4">
           <div className="min-w-0">
             <h2 className="font-serif text-[19px] font-medium text-[var(--ink-primary)]">
-              Evidence-Linked Report &amp; RO-Crate 1.1
+              Semantic Export &amp; Living Document
             </h2>
             <p className="text-[12px] text-[var(--ink-muted)] mt-0.5 inline-flex items-center gap-1.5 font-mono tabular-nums">
               <CheckCircle2 className="w-3.5 h-3.5 text-[var(--status-valid)] shrink-0" />
@@ -80,37 +99,102 @@ export function ReportModal({
           </button>
         </div>
 
-        <div className="p-5 overflow-y-auto flex-1 bg-[var(--bg-canvas)]">
-          <pre className="font-mono text-[12px] leading-[1.65] text-[var(--ink-primary)] whitespace-pre-wrap">
-            {markdown}
-          </pre>
+        <div className="px-5 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)]/60 flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'html', label: 'Living HTML (Interactive Graph)' },
+              { id: 'jsonld', label: 'JSON-LD (PROV-O)' },
+              { id: 'turtle', label: 'RDF Turtle (.ttl)' },
+              { id: 'markdown', label: 'Markdown' },
+            ] as Array<{ id: ExportPreviewTab; label: string }>
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`px-2.5 py-1 text-[12px] font-medium rounded-[2px] border cursor-pointer instrument-ease ${
+                tab === item.id
+                  ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)] border-[var(--border-strong)]'
+                  : 'bg-transparent text-[var(--ink-muted)] border-transparent hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
         </div>
 
-        <div className="px-5 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)] flex flex-wrap items-center justify-end gap-2.5">
+        <div className="flex-1 min-h-[340px] overflow-y-auto bg-[var(--bg-canvas)]">
+          {tab === 'html' ? (
+            <iframe
+              title="Interactive Living Manuscript Preview"
+              sandbox="allow-scripts"
+              srcDoc={exports.html}
+              className="w-full h-[56vh] border-0 bg-[var(--bg-canvas)]"
+            />
+          ) : (
+            <pre className="p-5 font-mono text-[12px] leading-[1.65] text-[var(--ink-primary)] whitespace-pre-wrap">
+              {tab === 'jsonld' ? exports.jsonld : tab === 'turtle' ? exports.turtle : markdown}
+            </pre>
+          )}
+        </div>
+
+        <div className="px-5 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)] flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] rounded-[2px] instrument-ease cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] rounded-[2px] instrument-ease cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />
             Print
           </button>
           <button
             type="button"
-            onClick={handleDownloadRoCrate}
-            disabled={exportingCrate}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-40 rounded-[2px] instrument-ease cursor-pointer"
+            onClick={() =>
+              triggerDownload(exports.jsonld, `${slug}_prov.jsonld`, 'application/ld+json;charset=utf-8')
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] rounded-[2px] instrument-ease cursor-pointer"
           >
-            <Package className="w-3.5 h-3.5" />
-            {exportingCrate ? 'Bundling RO-Crate…' : 'Download RO-Crate 1.1 (.zip)'}
+            <FileCode2 className="w-3.5 h-3.5" />
+            JSON-LD
           </button>
           <button
             type="button"
-            onClick={handleDownload}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 rounded-[2px] instrument-ease cursor-pointer"
+            onClick={() =>
+              triggerDownload(exports.turtle, `${slug}_prov.ttl`, 'text/turtle;charset=utf-8')
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] rounded-[2px] instrument-ease cursor-pointer"
+          >
+            <FileCode2 className="w-3.5 h-3.5" />
+            Turtle (.ttl)
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadRoCrate}
+            disabled={exportingCrate}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-40 rounded-[2px] instrument-ease cursor-pointer"
+          >
+            <Package className="w-3.5 h-3.5" />
+            {exportingCrate ? 'Bundling…' : 'RO-Crate 1.1 (.zip)'}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              triggerDownload(markdown, `${slug}_evidence_report.md`, 'text/markdown;charset=utf-8')
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] rounded-[2px] instrument-ease cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            Download Markdown
+            Markdown
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              triggerDownload(exports.html, `${slug}_living_manuscript.html`, 'text/html;charset=utf-8')
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 rounded-[2px] instrument-ease cursor-pointer"
+          >
+            <Globe className="w-3.5 h-3.5" />
+            Download Living HTML
           </button>
         </div>
       </div>
@@ -566,6 +650,9 @@ export function AuthModal({
   onLogin,
   onRegister,
   onSwitchDemo,
+  onGoogleLogin,
+  onGoogleSignOut,
+  googleEmail,
 }: {
   open: boolean;
   onClose: () => void;
@@ -573,12 +660,16 @@ export function AuthModal({
   onLogin: (email: string, password: string) => Promise<void>;
   onRegister: (name: string, email: string, password: string, role: AuthUser['role']) => Promise<void>;
   onSwitchDemo: (profile: 'elena' | 'marcus') => Promise<void>;
+  onGoogleLogin?: () => Promise<void>;
+  onGoogleSignOut?: () => Promise<void>;
+  googleEmail?: string | null;
 }) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<AuthUser['role']>('Computational Biologist');
+  const [googleBusy, setGoogleBusy] = useState(false);
   const [error, setError] = useState('');
 
   if (!open) return null;
@@ -634,6 +725,55 @@ export function AuthModal({
         {user && (
           <div className="p-3 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px] text-[12px] text-[var(--ink-secondary)]">
             Signed in as <span className="font-medium text-[var(--ink-primary)]">{user.name}</span> ({user.role})
+          </div>
+        )}
+
+        {onGoogleLogin && (
+          <div className="space-y-2">
+            <button
+              type="button"
+              disabled={googleBusy}
+              onClick={async () => {
+                setError('');
+                setGoogleBusy(true);
+                try {
+                  await onGoogleLogin();
+                  onClose();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+                } finally {
+                  setGoogleBusy(false);
+                }
+              }}
+              className="gsi-material-button w-full"
+            >
+              <span className="gsi-material-button-content-wrapper">
+                <svg className="gsi-material-button-icon" viewBox="0 0 48 48" aria-hidden="true">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                </svg>
+                <span>{googleBusy ? 'Connecting Google…' : 'Sign in with Google'}</span>
+              </span>
+            </button>
+            {googleEmail && onGoogleSignOut && (
+              <div className="flex items-center justify-between text-[11.5px] text-[var(--ink-muted)] px-1">
+                <span>Google Drive linked: {googleEmail}</span>
+                <button
+                  type="button"
+                  onClick={() => void onGoogleSignOut()}
+                  className="text-[var(--accent-focus)] hover:underline cursor-pointer"
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
+            <div className="flex items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+              <span className="flex-1 h-px bg-[var(--border-hairline)]" />
+              <span>or use email</span>
+              <span className="flex-1 h-px bg-[var(--border-hairline)]" />
+            </div>
           </div>
         )}
 

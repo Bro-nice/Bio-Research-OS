@@ -26,7 +26,23 @@ import { selectProjectStats } from './src/lib/selectors';
 import { createSeedProjects } from './src/lib/seedData';
 import { createRepository, type StoredUser } from './src/server/repository';
 import { performBioConnectorLookup } from './src/lib/bioConnectors';
+import { ApiKeyStore, sanitizeApiKeyScopes } from './src/lib/apiKeys';
+import { ImmutableAuditLogStore } from './src/lib/auditLog';
+import {
+  analyzeProjectDrift,
+  captureProvenanceBaseline,
+  createSourceDriftAlert,
+  detectPipelineChangeAlerts,
+} from './src/lib/driftDetection';
+import { buildOpenApiSpec } from './src/lib/openApi';
+import { buildProjectReportMarkdown } from './src/lib/reportGenerator';
+import {
+  buildInteractiveHtmlExport,
+  buildJsonLdExport,
+  buildProvTurtleExport,
+} from './src/lib/semanticExport';
 import type {
+  ApiKeyScope,
   AuthUser,
   BioConnectorSource,
   ChatMessage,
@@ -154,8 +170,10 @@ function verifyToken(token: string): AuthUser | null {
   }
 }
 
-// Initialize ACID SQLite WAL repository
+// Initialize ACID SQLite WAL repository & SHA-256 hashed API key store
 const repo = createRepository(DATA_DIR);
+const apiKeyStore = new ApiKeyStore(DATA_DIR);
+const auditLog = new ImmutableAuditLogStore(DATA_DIR);
 
 if (repo.listProjects().length === 0) {
   const demoUsers: StoredUser[] = [
@@ -199,25 +217,61 @@ function broadcastProjectUpdate(projectId: string, eventType: string, payload: u
 
 interface AuthedRequest extends Request {
   user?: AuthUser;
+  apiKeyScopes?: ApiKeyScope[];
+  apiKeyId?: string;
 }
 
-function resolveUser(req: Request): AuthUser | null {
+interface ResolvedAuth {
+  user: AuthUser;
+  apiKeyScopes?: ApiKeyScope[];
+  apiKeyId?: string;
+}
+
+function resolveUser(req: Request): ResolvedAuth | null {
+  const apiKeyHeader = req.headers['x-api-key'];
+  if (typeof apiKeyHeader === 'string' && apiKeyHeader.trim().startsWith('bios_')) {
+    const matched = apiKeyStore.authenticate(apiKeyHeader.trim());
+    if (matched) {
+      return { user: matched.user, apiKeyScopes: matched.scopes, apiKeyId: matched.keyId };
+    }
+    return null;
+  }
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
+    if (token.startsWith('bios_')) {
+      const matched = apiKeyStore.authenticate(token);
+      if (matched) {
+        return { user: matched.user, apiKeyScopes: matched.scopes, apiKeyId: matched.keyId };
+      }
+      return null;
+    }
     const verified = verifyToken(token);
-    if (verified) return verified;
+    if (verified) return { user: verified };
   }
   return null;
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const user = resolveUser(req);
-  if (!user) {
-    res.status(401).json({ error: 'Authentication required. Sign in to access workspace.' });
+  const resolved = resolveUser(req);
+  if (!resolved) {
+    res.status(401).json({ error: 'Authentication required. Sign in or provide a valid API key header.' });
     return;
   }
-  req.user = user;
+  if (resolved.apiKeyScopes) {
+    const isExportRoute = req.path.endsWith('/export') && (req.method === 'GET' || req.method === 'HEAD');
+    const isRead = req.method === 'GET' || req.method === 'HEAD';
+    const requiredScope: ApiKeyScope = isExportRoute ? 'export' : isRead ? 'read' : 'write';
+    if (!resolved.apiKeyScopes.includes(requiredScope)) {
+      res.status(403).json({
+        error: `API key missing required '${requiredScope}' scope for ${req.method} ${req.path}.`,
+      });
+      return;
+    }
+  }
+  req.user = resolved.user;
+  req.apiKeyScopes = resolved.apiKeyScopes;
+  req.apiKeyId = resolved.apiKeyId;
   next();
 }
 
@@ -239,14 +293,96 @@ app.use((_req, res, next) => {
 
 // ---- HEALTH & METADATA ----
 app.get('/api/health', (_req, res) => {
+  const auditCheck = auditLog.verifyChain();
   res.json({
     status: 'ok',
     storage: repo.getBackendName(),
     geminiModel: GEMINI_MODEL,
     geminiModelConfigured: Boolean(GEMINI_MODEL),
     geminiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    googleOAuthConfigured: true,
+    auditChainValid: auditCheck.valid,
+    auditEntries: auditCheck.totalEntries,
     nodeEnv: process.env.NODE_ENV || 'development',
   });
+});
+
+// ---- OPENAPI 3.1 SPECIFICATION ----
+app.get('/api/openapi.json', (req, res) => {
+  let serverUrl = '';
+  const configuredUrl = process.env.APP_URL?.trim();
+  if (configuredUrl) {
+    try {
+      const parsed = new URL(configuredUrl);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        serverUrl = parsed.origin;
+      }
+    } catch {
+      serverUrl = '';
+    }
+  }
+  if (!serverUrl) {
+    const proto = req.protocol === 'https' ? 'https' : 'http';
+    const host = req.get('host') || `localhost:${PORT}`;
+    serverUrl = `${proto}://${host}`;
+  }
+  res.json(buildOpenApiSpec(serverUrl));
+});
+
+// ---- SCOPED API KEYS (SHA-256 HASHED AT REST, OWNER-SCOPED) ----
+app.get('/api/api-keys', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ keys: apiKeyStore.listByOwner(req.user!.id) });
+});
+
+app.post('/api/api-keys', requireAuth, (req: AuthedRequest, res) => {
+  if (req.apiKeyScopes) {
+    res.status(403).json({
+      error: 'API keys cannot mint new API keys. Sign in with a researcher session.',
+    });
+    return;
+  }
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (name.length < 1 || name.length > 80) {
+    res.status(400).json({ error: 'API key name must be between 1 and 80 characters.' });
+    return;
+  }
+  const scopes = sanitizeApiKeyScopes(req.body?.scopes);
+  const created = apiKeyStore.create(req.user!, name, scopes);
+  auditLog.append({
+    actorId: req.user!.id,
+    actorName: req.user!.name,
+    action: 'api_key.create',
+    resource: created.summary.id,
+    detail: `Created scoped API key "${name}" [${scopes.join(', ')}]`,
+  });
+  res.status(201).json({ key: created.summary, summary: created.summary, secret: created.secret });
+});
+
+app.delete('/api/api-keys/:id', requireAuth, (req: AuthedRequest, res) => {
+  if (req.apiKeyScopes) {
+    res.status(403).json({
+      error: 'API keys cannot revoke API keys. Sign in with a researcher session.',
+    });
+    return;
+  }
+  const keyId = String(req.params.id ?? '').trim();
+  if (!keyId) {
+    res.status(400).json({ error: 'API key ID is required.' });
+    return;
+  }
+  const revoked = apiKeyStore.revoke(req.user!.id, keyId);
+  if (!revoked) {
+    res.status(404).json({ error: 'Active API key not found for this account.' });
+    return;
+  }
+  auditLog.append({
+    actorId: req.user!.id,
+    actorName: req.user!.name,
+    action: 'api_key.revoke',
+    resource: keyId,
+    detail: 'Revoked scoped API key',
+  });
+  res.json({ revoked: true, id: keyId });
 });
 
 // ---- READ-ONLY BIOLOGICAL DATA CONNECTORS ----
@@ -324,6 +460,13 @@ app.post('/api/auth/register', (req, res) => {
     email: newUser.email,
     role: newUser.role,
   };
+  auditLog.append({
+    actorId: newUser.id,
+    actorName: newUser.name,
+    action: 'auth.register',
+    resource: newUser.id,
+    detail: `Registered researcher account (${role})`,
+  });
   res.status(201).json({ token: signToken(publicUser), user: publicUser });
 });
 
@@ -346,11 +489,191 @@ app.post('/api/auth/login', (req, res) => {
     role: found.role,
     avatarUrl: found.avatarUrl,
   };
+  auditLog.append({
+    actorId: found.id,
+    actorName: found.name,
+    action: 'auth.login',
+    resource: found.id,
+    detail: 'Signed in with email/password session',
+  });
   res.json({ token: signToken(publicUser), user: publicUser });
+});
+
+app.post('/api/auth/google', async (req, res) => {
+  const accessToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+  if (!accessToken || accessToken.length < 20) {
+    res.status(400).json({ error: 'A valid Google OAuth access token is required.' });
+    return;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
+
+    if (!userInfoRes.ok) {
+      res.status(401).json({ error: 'Google token verification failed. Please sign in with Google again.' });
+      return;
+    }
+
+    const profile = (await userInfoRes.json()) as {
+      sub?: string;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      picture?: string;
+    };
+
+    const email = typeof profile.email === 'string' ? profile.email.trim().toLowerCase() : '';
+    if (!email || profile.email_verified === false) {
+      res.status(401).json({ error: 'Google account must have a verified email address.' });
+      return;
+    }
+
+    let userRecord = repo.findUserByEmail(email);
+    if (!userRecord) {
+      const randomSecret = crypto.randomBytes(24).toString('base64url');
+      const { hash, salt } = hashPassword(randomSecret);
+      userRecord = {
+        id: `usr-g-${crypto.createHash('sha256').update(profile.sub || email).digest('hex').slice(0, 12)}`,
+        name: (profile.name?.trim() || email.split('@')[0] || 'Researcher').slice(0, 80),
+        email,
+        role: 'Computational Biologist',
+        passwordHash: hash,
+        salt,
+        avatarUrl: typeof profile.picture === 'string' ? profile.picture : undefined,
+      };
+      repo.saveUser(userRecord);
+    } else if (profile.picture && userRecord.avatarUrl !== profile.picture) {
+      userRecord = { ...userRecord, avatarUrl: profile.picture };
+      repo.saveUser(userRecord);
+    }
+
+    const publicUser: AuthUser = {
+      id: userRecord.id,
+      name: userRecord.name,
+      email: userRecord.email,
+      role: userRecord.role,
+      avatarUrl: userRecord.avatarUrl,
+    };
+
+    auditLog.append({
+      actorId: userRecord.id,
+      actorName: userRecord.name,
+      action: 'auth.google_login',
+      resource: userRecord.id,
+      detail: 'Verified Google OAuth session via userinfo endpoint',
+    });
+
+    res.json({ token: signToken(publicUser), user: publicUser });
+  } catch {
+    res.status(502).json({ error: 'Unable to reach Google identity verification service.' });
+  }
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   res.json({ user: req.user });
+});
+
+// ---- COMPLIANCE, IMMUTABLE AUDIT LEDGER & GDPR ROUTES ----
+app.get('/api/compliance/audit', requireAuth, (_req, res) => {
+  res.json({
+    entries: auditLog.list(100),
+    verification: auditLog.verifyChain(),
+  });
+});
+
+app.get('/api/compliance/gdpr/export', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const userRecord = repo.findUserById(userId);
+  const ownedProjects = repo
+    .listProjects()
+    .filter((p) => p.collaborators.some((c) => c.userId === userId || c.email.toLowerCase() === req.user!.email.toLowerCase()))
+    .map((p) => ({
+      id: p.id,
+      shortCode: p.shortCode,
+      title: p.title,
+      role: p.collaborators.find((c) => c.userId === userId)?.role ?? req.user!.role,
+      datasetCount: p.datasets.length,
+      claimCount: p.nodes.filter((n) => n.type === 'claim').length,
+      updatedAt: p.updatedAt,
+    }));
+
+  auditLog.append({
+    actorId: userId,
+    actorName: req.user!.name,
+    action: 'gdpr.export',
+    resource: userId,
+    detail: 'Exported personal data archive (GDPR Art. 20)',
+  });
+
+  res.json({
+    standard: 'GDPR Article 20 — Right to Data Portability',
+    exportedAt: new Date().toISOString(),
+    profile: userRecord
+      ? {
+          id: userRecord.id,
+          name: userRecord.name,
+          email: userRecord.email,
+          role: userRecord.role,
+          isDemo: Boolean(req.user!.isDemo),
+        }
+      : req.user,
+    apiKeys: apiKeyStore.listByOwner(userId),
+    projects: ownedProjects,
+    auditTrail: auditLog.listByActor(userId, 200),
+  });
+});
+
+app.post('/api/compliance/gdpr/erase', requireAuth, (req: AuthedRequest, res) => {
+  const confirmPhrase = typeof req.body?.confirmPhrase === 'string' ? req.body.confirmPhrase.trim() : '';
+  if (confirmPhrase !== 'DELETE') {
+    res.status(400).json({ error: 'Type DELETE exactly to confirm account anonymization and key revocation.' });
+    return;
+  }
+  if (req.user!.isDemo) {
+    res.status(403).json({
+      error: 'Built-in demo personas cannot be erased. Create a personal account to test GDPR erasure.',
+    });
+    return;
+  }
+
+  const userId = req.user!.id;
+  const userRecord = repo.findUserById(userId);
+  if (!userRecord) {
+    res.status(404).json({ error: 'Account record not found.' });
+    return;
+  }
+
+  const actorHash = crypto.createHash('sha256').update(userId).digest('hex').slice(0, 12);
+  const { hash, salt } = hashPassword(crypto.randomBytes(32).toString('hex'));
+  repo.saveUser({
+    ...userRecord,
+    name: `Erased User (${actorHash})`,
+    email: `erased-${actorHash}@redacted.local`,
+    passwordHash: hash,
+    salt,
+    avatarUrl: undefined,
+  });
+
+  const revokedKeys = apiKeyStore.revokeAllByOwner(userId);
+
+  auditLog.append({
+    actorId: `anon-${actorHash}`,
+    actorName: 'Anonymized Subject',
+    action: 'gdpr.erase',
+    resource: `anon-${actorHash}`,
+    detail: `Completed GDPR Art. 17 anonymization and revoked ${revokedKeys} API key(s)`,
+  });
+
+  res.json({
+    erased: true,
+    anonymizedId: `anon-${actorHash}`,
+    revokedKeys,
+  });
 });
 
 // ---- PROJECTS & REAL-TIME COLLABORATION ----
@@ -501,6 +824,13 @@ app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
   };
 
   repo.saveProject(project);
+  auditLog.append({
+    actorId: user.id,
+    actorName: user.name,
+    action: 'project.create',
+    resource: project.id,
+    detail: `Created study "${project.shortCode}" (${project.assay})`,
+  });
   res.status(201).json({ project });
 });
 
@@ -746,6 +1076,9 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
     }
   }
 
+  const driftAlert = createSourceDriftAlert(project, dataset, req.user!.name, reanalyzedGenes);
+  project.discardedBranches = [driftAlert, ...(project.discardedBranches ?? [])];
+
   project.activityLog.unshift({
     id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
     projectId: project.id,
@@ -754,13 +1087,21 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
     actorType: 'user',
     action:
       reanalyzedGenes > 0
-        ? `Uploaded count matrix ${safeName} [${dsId}] (${reanalyzedGenes} genes analyzed · ${invalidationSummary ?? 'live updated'})`
-        : `Uploaded dataset ${safeName} [${dsId}] (SHA-256: ${checksum.slice(0, 10)})`,
+        ? `Uploaded count matrix ${safeName} [${dsId}] (${reanalyzedGenes} genes analyzed · ${invalidationSummary ?? 'live updated'}) · Logged ${driftAlert.id}`
+        : `Uploaded dataset ${safeName} [${dsId}] (SHA-256: ${checksum.slice(0, 10)}) · Logged ${driftAlert.id}`,
     targetNodeId: dsId,
   });
   commitProject(project);
+  auditLog.append({
+    actorId: req.user!.id,
+    actorName: req.user!.name,
+    action: 'dataset.upload',
+    resource: `${project.id}:${dsId}`,
+    detail: `Ingested ${safeName} (sha256:${checksum.slice(0, 12)})`,
+  });
 
-  res.status(201).json({ dataset, invalidationSummary, reanalyzedGenes, project });
+  const driftReport = analyzeProjectDrift(project);
+  res.status(201).json({ dataset, invalidationSummary, reanalyzedGenes, driftAlert, driftReport, project });
 });
 
 // ---- PIPELINE YAML UPDATE (WITH LIVING GRAPH INVALIDATION) ----
@@ -783,11 +1124,17 @@ app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, (req: AuthedRequest,
     return;
   }
 
+  const previousSteps = pipe.steps.map((s) => ({ ...s, parameters: { ...s.parameters } }));
   pipe.name = parsed.name;
   pipe.steps = parsed.steps;
   pipe.yaml = serializePipelineYaml(parsed.name, parsed.steps);
   pipe.updatedAt = new Date().toISOString();
   pipe.updatedBy = req.user!.name;
+
+  const changeAlerts = detectPipelineChangeAlerts(project, previousSteps, pipe.steps, req.user!.name);
+  if (changeAlerts.length > 0) {
+    project.discardedBranches = [...changeAlerts, ...(project.discardedBranches ?? [])];
+  }
 
   const minPhred =
     typeof pipe.steps[0]?.parameters?.min_phred === 'number'
@@ -816,10 +1163,16 @@ app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, (req: AuthedRequest,
     timestamp: pipe.updatedAt,
     actorName: req.user!.name,
     actorType: 'user',
-    action: `Updated pipeline YAML "${pipe.name}" · ${inv.summary}`,
+    action: `Updated pipeline YAML "${pipe.name}" · ${inv.summary}${changeAlerts.length > 0 ? ` · Logged ${changeAlerts.length} automated drift alert(s)` : ''}`,
   });
   commitProject(project);
-  res.json({ pipeline: pipe, invalidationSummary: inv.summary, project });
+  res.json({
+    pipeline: pipe,
+    invalidationSummary: inv.summary,
+    driftAlerts: changeAlerts,
+    driftReport: analyzeProjectDrift(project),
+    project,
+  });
 });
 
 // ---- MULTIVERSE TOGGLE & REPLICATE EXCLUSION ----
@@ -859,8 +1212,43 @@ app.post('/api/projects/:id/multiverse', requireAuth, (req: AuthedRequest, res) 
     }
   }
 
+  const prevMethod = project.statMethod ?? 'welch_log2cpm';
+  const prevExcl = [...(project.excludedReplicates ?? [])].sort().join(',');
+  const nextExcl = [...excludedReplicates].sort().join(',');
+
   project.statMethod = method;
   project.excludedReplicates = excludedReplicates;
+
+  if (prevMethod !== method || prevExcl !== nextExcl) {
+    const alert: NegativeResultEntry = {
+      id: `AUTO-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      projectId: project.id,
+      kind: 'parameter_drift',
+      title:
+        prevMethod !== method
+          ? `Statistical lens switched: ${prevMethod} → ${method}`
+          : `Replicate exclusion updated: [${prevExcl || 'none'}] → [${nextExcl || 'none'}]`,
+      rationale:
+        'Automated reproducibility guard logged a multiverse sensitivity adjustment. Claims flagged STALE or INVALIDATED should be reviewed before publication.',
+      parameters: {
+        previousMethod: prevMethod,
+        newMethod: method,
+        excludedReplicates: nextExcl || 'none',
+      },
+      evidenceIds: csvDs ? [csvDs.id, 'RES-003'] : ['RES-003'],
+      archivedAt: new Date().toISOString(),
+      archivedBy: req.user!.name,
+      autoGenerated: true,
+      severity: 'warning',
+      acknowledged: false,
+      diffSummary: {
+        field: prevMethod !== method ? 'Statistical test lens' : 'Excluded replicates',
+        previousValue: prevMethod !== method ? prevMethod : prevExcl || 'none',
+        currentValue: prevMethod !== method ? method : nextExcl || 'none',
+      },
+    };
+    project.discardedBranches = [alert, ...(project.discardedBranches ?? [])];
+  }
 
   const inv = propagateInvalidation(project, {
     triggerNodeId: csvDs?.id ?? 'RES-003',
@@ -879,7 +1267,7 @@ app.post('/api/projects/:id/multiverse', requireAuth, (req: AuthedRequest, res) 
     action: `Multiverse re-analysis (${method === 'wilcoxon_ranksum' ? 'Wilcoxon rank-sum' : 'Welch log2-CPM'}, excluded: ${excludedReplicates.join(', ') || 'none'}) · ${inv.summary}`,
   });
   commitProject(project);
-  res.json({ invalidationSummary: inv.summary, project });
+  res.json({ invalidationSummary: inv.summary, driftReport: analyzeProjectDrift(project), project });
 });
 
 // ---- NEGATIVE-RESULT & DISCARDED-BRANCH LEDGER ----
@@ -928,6 +1316,123 @@ app.post('/api/projects/:id/negative-results', requireAuth, (req: AuthedRequest,
   });
   commitProject(project);
   res.status(201).json({ entry, project });
+});
+
+app.post('/api/projects/:id/negative-results/:entryId/acknowledge', requireAuth, (req: AuthedRequest, res) => {
+  const project = repo.findProjectById(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  const entry = (project.discardedBranches ?? []).find((e) => e.id === req.params.entryId);
+  if (!entry) {
+    res.status(404).json({ error: 'Negative ledger entry not found.' });
+    return;
+  }
+  entry.acknowledged = true;
+  entry.acknowledgedAt = new Date().toISOString();
+  entry.acknowledgedBy = req.user!.name;
+  project.activityLog.unshift({
+    id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
+    projectId: project.id,
+    timestamp: entry.acknowledgedAt,
+    actorName: req.user!.name,
+    actorType: 'user',
+    action: `Acknowledged reproducibility alert [${entry.id}]`,
+  });
+  commitProject(project);
+  res.json({ entry, project });
+});
+
+// ---- AUTOMATED DRIFT DETECTION & BASELINE LOCK ----
+app.get('/api/projects/:id/drift', requireAuth, (req, res) => {
+  const project = repo.findProjectById(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  const report = analyzeProjectDrift(project);
+  const unacknowledgedAlerts = (project.discardedBranches ?? []).filter(
+    (e) => e.autoGenerated && !e.acknowledged
+  ).length;
+  res.json({ report, unacknowledgedAlerts });
+});
+
+app.post('/api/projects/:id/drift/baseline', requireAuth, (req: AuthedRequest, res) => {
+  const project = repo.findProjectById(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  const label =
+    typeof req.body?.label === 'string' && req.body.label.trim()
+      ? req.body.label.trim().slice(0, 80)
+      : 'Published Baseline';
+  project.baseline = captureProvenanceBaseline(project, req.user!.name, label);
+  project.activityLog.unshift({
+    id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
+    projectId: project.id,
+    timestamp: project.baseline.lockedAt,
+    actorName: req.user!.name,
+    actorType: 'user',
+    action: `Locked provenance baseline "${project.baseline.label}" (${Object.keys(project.baseline.datasetChecksums).length} datasets, ${Object.keys(project.baseline.toolVersions).length} pipeline steps)`,
+  });
+  commitProject(project);
+  auditLog.append({
+    actorId: req.user!.id,
+    actorName: req.user!.name,
+    action: 'drift.baseline_lock',
+    resource: project.id,
+    detail: `Locked provenance baseline "${project.baseline.label}"`,
+  });
+  res.json({ baseline: project.baseline, report: analyzeProjectDrift(project), project });
+});
+
+// ---- SEMANTIC LIVING EXPORTS (HTML, JSON-LD PROV-O, TURTLE, MARKDOWN) ----
+app.get('/api/projects/:id/export', requireAuth, (req: AuthedRequest, res) => {
+  const project = repo.findProjectById(req.params.id);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  const format = String(req.query.format ?? 'html').toLowerCase();
+  const safeSlug = project.shortCode.toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'study';
+  if (req.user) {
+    auditLog.append({
+      actorId: req.user.id,
+      actorName: req.user.name,
+      action: 'project.export',
+      resource: project.id,
+      detail: `Exported ${format} artifact`,
+    });
+  }
+
+  if (format === 'jsonld') {
+    res.setHeader('Content-Type', 'application/ld+json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}_prov.jsonld"`);
+    res.send(JSON.stringify(buildJsonLdExport(project), null, 2));
+    return;
+  }
+  if (format === 'turtle' || format === 'ttl') {
+    res.setHeader('Content-Type', 'text/turtle; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}_prov.ttl"`);
+    res.send(buildProvTurtleExport(project));
+    return;
+  }
+  if (format === 'markdown' || format === 'md') {
+    const { markdown } = buildProjectReportMarkdown(project);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}_evidence_report.md"`);
+    res.send(markdown);
+    return;
+  }
+  if (format === 'html') {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}_living_manuscript.html"`);
+    res.send(buildInteractiveHtmlExport(project));
+    return;
+  }
+  res.status(400).json({ error: 'Unsupported export format. Use html, jsonld, turtle, or markdown.' });
 });
 
 // ---- CLIENT-SIDE WASM PROVENANCE INGEST (BIOWASM + PYODIDE) ----
@@ -1290,7 +1795,8 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
       ? minPhredOverride
       : Number(pipe.steps[0]?.parameters?.min_phred ?? 30);
 
-  // Sync active parameter overrides back into pipeline spec so YAML and DAG remain consistent
+  // Snapshot prior steps before syncing overrides so automated drift alerts capture threshold shifts
+  const previousSteps = pipe.steps.map((s) => ({ ...s, parameters: { ...s.parameters } }));
   if (pipe.steps[0]) {
     pipe.steps[0].parameters = { ...pipe.steps[0].parameters, min_phred: minPhred };
   }
@@ -1300,6 +1806,10 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
       lfc_threshold: lfcThreshold,
       padj_threshold: padjThreshold,
     };
+  }
+  const runAlerts = detectPipelineChangeAlerts(project, previousSteps, pipe.steps, req.user!.name);
+  if (runAlerts.length > 0) {
+    project.discardedBranches = [...runAlerts, ...(project.discardedBranches ?? [])];
   }
   pipe.yaml = serializePipelineYaml(pipe.name, pipe.steps);
   pipe.updatedAt = new Date().toISOString();

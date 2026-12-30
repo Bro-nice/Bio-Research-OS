@@ -6,23 +6,49 @@ import path from 'node:path';
 import JSZip from 'jszip';
 import {
   REFERENCE_TRANSCRIPTOME,
+  computeSampleCorrelationMatrix,
+  computeSamplePca,
   computeWilcoxonRankSum,
+  computeZScoreHeatmap,
   exactStudentTwoSidedPValue,
   generateNextflowConfig,
   generateNextflowRunCommand,
   generateNextflowSamplesheet,
+  getAvailableReplicateIds,
   parseCountMatrixCsv,
   parsePipelineYaml,
   reverseComplement,
   runDifferentialQuantification,
   runFastqQc,
   runPseudoAlignment,
+  serializeDegCsv,
   serializePipelineYaml,
 } from './bioinformatics';
+import { DatabaseSync } from 'node:sqlite';
+import { ApiKeyStore, sanitizeApiKeyScopes } from './apiKeys';
+import { ImmutableAuditLogStore } from './auditLog';
 import { buildConnectorLookupUrl, sanitizeConnectorQuery } from './bioConnectors';
+import { buildContainerBundleZip, generateContainerBundleFiles } from './containerize';
+import { decryptPayloadE2EE, encryptPayloadE2EE, isE2EEEnvelope } from './e2ee';
+import { BUILTIN_PLUGINS } from './plugins';
+import { STUDY_TEMPLATES } from './templates';
+import {
+  analyzeProjectDrift,
+  captureProvenanceBaseline,
+  computeBaselineFingerprint,
+  createSourceDriftAlert,
+  detectPipelineChangeAlerts,
+} from './driftDetection';
+import { hypergeometricUpperTail, runPathwayEnrichment, serializeEnrichmentCsv } from './enrichment';
 import { pluralize } from './format';
 import { evaluateClaimAssertion, propagateInvalidation } from './invalidationEngine';
 import { buildPyodidePreludeDocs } from './notebookKernel';
+import { buildOpenApiSpec } from './openApi';
+import {
+  buildInteractiveHtmlExport,
+  buildJsonLdExport,
+  buildProvTurtleExport,
+} from './semanticExport';
 import {
   canDeleteNode,
   executeGraphQuery,
@@ -272,6 +298,8 @@ test('buildRoCrateZip packages valid JSON-LD 1.1 PROV-O crate contents', async (
   assert.ok(files.includes('manifest/sha256_manifest.txt'));
   assert.ok(files.includes('notebook/analysis.py'));
   assert.ok(files.includes('audit/claims_and_negative_results.json'));
+  assert.ok(files.includes('audit/drift_report.json'));
+  assert.ok(files.includes('living_manuscript.html'));
 
   const metadata = JSON.parse(await zip.file('ro-crate-metadata.json')!.async('string'));
   assert.ok(Array.isArray(metadata['@graph']));
@@ -357,3 +385,333 @@ test('parseCountMatrixCsv parses both CSV and tab-delimited TSV count matrices',
   assert.equal(fromTsv.length, 2);
   assert.deepEqual(fromTsv, fromCsv);
 });
+
+test('hypergeometricUpperTail matches exact combinatorial probability', () => {
+  // P(X = 3 | N=10, M=3, n=3) = 1 / C(10,3) = 1 / 120
+  const exact = hypergeometricUpperTail(3, 3, 3, 10);
+  assert.ok(Math.abs(exact - 1 / 120) < 1e-12, `Expected 1/120, got ${exact}`);
+  assert.equal(hypergeometricUpperTail(0, 5, 4, 20), 1);
+  assert.equal(hypergeometricUpperTail(4, 3, 3, 10), 0);
+});
+
+test('runPathwayEnrichment detects up/down GO BP and KEGG terms and responds to lfcThreshold', () => {
+  const project = createSeedProjects()[0];
+  const all = runPathwayEnrichment(project.degResults, {
+    database: 'ALL',
+    lfcThreshold: 1.0,
+    alpha: 0.05,
+  });
+  assert.equal(all.universeSize, 120);
+  assert.ok(all.upregulated.length > 0, 'Expected upregulated GO/KEGG terms');
+  assert.ok(all.downregulated.length > 0, 'Expected downregulated GO/KEGG terms');
+  assert.ok(
+    all.downregulated.some((t) => t.id === 'GO:0043407' && t.genes.includes('DUSP6') && t.genes.includes('SPRY4')),
+    'Expected GO:0043407 negative regulation of MAPK activity in downregulated results'
+  );
+  assert.ok(
+    all.upregulated.some((t) => t.database === 'KEGG' && t.genes.includes('EGFR')),
+    'Expected KEGG term with EGFR in upregulated results'
+  );
+
+  // Verify database filter strictly partitions GO_BP and KEGG
+  const goOnly = runPathwayEnrichment(project.degResults, { database: 'GO_BP', lfcThreshold: 1.0 });
+  assert.ok(goOnly.upregulated.every((t) => t.database === 'GO_BP'));
+  assert.ok(goOnly.downregulated.every((t) => t.database === 'GO_BP'));
+
+  // Verify strict |log2FC| cutoff removes weaker terms honestly
+  const strict = runPathwayEnrichment(project.degResults, { database: 'ALL', lfcThreshold: 3.0 });
+  assert.equal(strict.upregulated.length, 0);
+  assert.equal(strict.downregulated.length, 0);
+});
+
+test('buildOpenApiSpec outputs OpenAPI 3.1.0 document with expected routes and header auth', () => {
+  const spec = buildOpenApiSpec('https://bio.example.org/');
+  assert.equal(spec.openapi, '3.1.0');
+  assert.equal(spec.servers[0].url, 'https://bio.example.org');
+  assert.ok('/api/projects' in spec.paths);
+  assert.ok('/api/projects/{id}/files' in spec.paths);
+  assert.ok('/api/projects/{id}/events' in spec.paths);
+  assert.ok('/api/api-keys' in spec.paths);
+  assert.ok('/api/api-keys/{id}' in spec.paths);
+  assert.ok('/api/openapi.json' in spec.paths);
+  const lookup = spec.paths['/api/connectors/lookup'] as { get: { parameters: Array<{ name: string }> } };
+  assert.ok(lookup.get.parameters.some((p) => p.name === 'query'));
+  assert.ok('apiKeyAuth' in spec.components.securitySchemes);
+  assert.ok('bearerAuth' in spec.components.securitySchemes);
+});
+
+test('ApiKeyStore hashes secrets with SHA-256, authenticates safely, enforces scopes and owner isolation', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bio-os-keys-test-'));
+  try {
+    const store = new ApiKeyStore(tmpDir);
+    const alice = { id: 'usr-a', name: 'Alice', email: 'a@lab.org', role: 'Lead Investigator' as const };
+    const bob = { id: 'usr-b', name: 'Bob', email: 'b@lab.org', role: 'Reviewer' as const };
+
+    assert.deepEqual(sanitizeApiKeyScopes(['read', 'admin', 'export', 'read']), ['read', 'export']);
+    assert.deepEqual(sanitizeApiKeyScopes(['invalid']), ['read']);
+
+    const { summary, secret } = store.create(alice, 'CI Pipeline Key', ['read', 'export']);
+    assert.ok(secret.startsWith('bios_'));
+    assert.deepEqual(summary.scopes, ['read', 'export']);
+
+    // Ensure plaintext secret is NEVER persisted on disk
+    const rawDisk = fs.readFileSync(path.join(tmpDir, 'api_keys.json'), 'utf8');
+    assert.ok(!rawDisk.includes(secret));
+    assert.ok(rawDisk.includes('keyHash'));
+
+    // Authenticate valid key and reject bad key
+    const authOk = store.authenticate(secret);
+    assert.ok(authOk);
+    assert.equal(authOk.user.id, 'usr-a');
+    assert.deepEqual(authOk.scopes, ['read', 'export']);
+    assert.equal(store.authenticate('bios_invalid_key_000000000000'), null);
+
+    // Owner isolation on list and revoke
+    assert.equal(store.listByOwner('usr-a').length, 1);
+    assert.equal(store.listByOwner('usr-b').length, 0);
+    assert.equal(store.revoke('usr-b', summary.id), false);
+
+    // Revoke as owner blocks subsequent authentication
+    assert.equal(store.revoke('usr-a', summary.id), true);
+    assert.equal(store.authenticate(secret), null);
+    assert.ok(store.listByOwner('usr-a')[0].revokedAt);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('driftDetection detects source checksum, tool version, and parameter drift and generates automated alerts', () => {
+  const project = createSeedProjects()[0];
+  const baseline = captureProvenanceBaseline(project, 'Dr. Elena Vance', 'v1.0 Published');
+  project.baseline = baseline;
+
+  const clean = analyzeProjectDrift(project);
+  assert.equal(clean.status, 'VALID');
+  assert.equal(clean.findings.length, 0);
+  const fp1 = computeBaselineFingerprint(baseline);
+  assert.equal(fp1.length, 16);
+
+  // Mutate source checksum, tool version, and threshold
+  const prevSteps = project.pipelines[0].steps.map((s) => ({ ...s, parameters: { ...s.parameters } }));
+  project.datasets[0] = { ...project.datasets[0], checksumSha256: 'deadbeef'.repeat(8) };
+  project.pipelines[0].steps[1] = {
+    ...project.pipelines[0].steps[1],
+    version: '1.11.0',
+    dockerImage: 'quay.io/biocontainers/salmon:1.11.0',
+  };
+  project.pipelines[0].steps[0].parameters.min_phred = 35;
+
+  const drifted = analyzeProjectDrift(project);
+  assert.equal(drifted.status, 'COMPROMISED');
+  assert.ok(drifted.findings.some((f) => f.category === 'source_data' && f.severity === 'critical'));
+  assert.ok(drifted.findings.some((f) => f.category === 'tool_version' && f.severity === 'critical'));
+  assert.ok(drifted.findings.some((f) => f.category === 'parameter' && f.targetId === 'minPhred'));
+
+  const pipeAlerts = detectPipelineChangeAlerts(project, prevSteps, project.pipelines[0].steps, 'Dr. Elena Vance');
+  assert.ok(pipeAlerts.some((a) => a.kind === 'tool_version_change' && a.autoGenerated));
+  assert.ok(pipeAlerts.some((a) => a.kind === 'parameter_drift' && a.autoGenerated));
+
+  const srcAlert = createSourceDriftAlert(project, project.datasets[0], 'Dr. Elena Vance', 0);
+  assert.equal(srcAlert.kind, 'source_drift');
+  assert.equal(srcAlert.autoGenerated, true);
+  assert.equal(srcAlert.acknowledged, false);
+});
+
+test('semanticExport builds JSON-LD PROV-O, RDF Turtle, and XSS-safe Living HTML with embedded graph', () => {
+  const project = createSeedProjects()[0];
+  project.title = 'Study <script>alert(1)</script> Title';
+
+  const jsonld = buildJsonLdExport(project);
+  assert.ok('@context' in jsonld);
+  assert.ok(Array.isArray(jsonld['@graph']));
+  assert.ok(jsonld['@graph'].length >= project.nodes.length);
+
+  const ttl = buildProvTurtleExport(project);
+  assert.ok(ttl.includes('@prefix prov: <http://www.w3.org/ns/prov#> .'));
+  assert.ok(ttl.includes('bioos:EpistemicClaim'));
+  assert.ok(ttl.includes('prov:wasDerivedFrom') || ttl.includes('prov:wasGeneratedBy'));
+
+  const html = buildInteractiveHtmlExport(project);
+  assert.ok(html.includes('application/ld+json'));
+  assert.ok(html.includes('graphSvg'));
+  assert.ok(html.includes('Epistemic Drift Audit'));
+  // Ensure raw <script> injection is escaped both in HTML markup and JSON script payload
+  assert.ok(!html.includes('Study <script>alert(1)</script>'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(html.includes('\\u003cscript\\u003ealert(1)\\u003c/script\\u003e'));
+});
+
+test('e2ee encrypts with AES-256-GCM + PBKDF2-SHA256, decrypts round-trip, and rejects wrong passphrase', async () => {
+  const payload = JSON.stringify({ project: 'KRAS-G12C', note: 'Patient-deidentified cohort summary' });
+  const env = await encryptPayloadE2EE(payload, 'correct horse battery staple');
+  assert.equal(isE2EEEnvelope(env), true);
+  assert.equal(env.algorithm, 'AES-256-GCM');
+  assert.ok(!env.ciphertextB64.includes('KRAS-G12C'));
+
+  const decrypted = await decryptPayloadE2EE(env, 'correct horse battery staple');
+  assert.equal(decrypted, payload);
+
+  await assert.rejects(
+    async () => decryptPayloadE2EE(env, 'wrong-passphrase'),
+    'Decrypting with the wrong passphrase must fail'
+  );
+});
+
+test('ImmutableAuditLogStore maintains SHA-256 hash chain and blocks UPDATE/DELETE via triggers', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bio-os-audit-test-'));
+  try {
+    const store = new ImmutableAuditLogStore(tmpDir, 'audit.sqlite');
+    const e1 = store.append({
+      actorId: 'usr-1',
+      actorName: 'Dr. Alice',
+      action: 'auth.login',
+      resource: 'usr-1',
+      detail: 'Signed in',
+    });
+    const e2 = store.append({
+      actorId: 'usr-2',
+      actorName: 'Dr. Bob',
+      action: 'dataset.upload',
+      resource: 'PRJ-1:DS-001',
+      detail: 'Uploaded matrix.csv',
+    });
+    assert.equal(e2.prevHash, e1.entryHash);
+    const verified = store.verifyChain();
+    assert.equal(verified.valid, true);
+    assert.equal(verified.totalEntries, 2);
+    assert.equal(verified.headHash, e2.entryHash);
+    assert.equal(store.listByActor('usr-1').length, 1);
+    store.close();
+
+    // Direct SQLite UPDATE and DELETE must be blocked by database triggers
+    const rawDb = new DatabaseSync(path.join(tmpDir, 'audit.sqlite'));
+    assert.throws(() => {
+      rawDb.exec("UPDATE audit_entries SET detail = 'tampered' WHERE seq = 1;");
+    });
+    assert.throws(() => {
+      rawDb.exec('DELETE FROM audit_entries WHERE seq = 1;');
+    });
+    rawDb.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('containerize generates Dockerfile, Singularity.def, environment.yml, reproduce.sh, and valid zip archive', async () => {
+  const project = createSeedProjects()[0];
+  const files = generateContainerBundleFiles(project);
+  assert.ok(files.dockerfile.includes('FROM mambaorg/micromamba'));
+  assert.ok(files.singularityDef.includes('Bootstrap: docker'));
+  assert.ok(files.environmentYml.includes('channels:'));
+  assert.ok(files.reproduceSh.includes('#!/usr/bin/env bash'));
+  assert.ok(files.checksumManifest.includes(project.datasets[0].checksumSha256));
+
+  const blob = await buildContainerBundleZip(project);
+  const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+  assert.ok(zip.file('Dockerfile'));
+  assert.ok(zip.file('Singularity.def'));
+  assert.ok(zip.file('environment.yml'));
+  assert.ok(zip.file('reproduce.sh'));
+  assert.ok(zip.file('sha256_manifest.txt'));
+});
+
+test('study templates and builtin plugins are valid and honestly labeled as synthetic demos', () => {
+  assert.equal(STUDY_TEMPLATES.length, 4);
+  for (const tpl of STUDY_TEMPLATES) {
+    assert.ok(tpl.title.length > 5);
+    assert.ok(tpl.csvContent.includes('\n'));
+    const parsed = parseCountMatrixCsv(tpl.csvContent);
+    assert.ok(parsed.length >= 6, `Template ${tpl.id} should parse >= 6 genes`);
+  }
+  assert.ok(BUILTIN_PLUGINS.length >= 6);
+  assert.ok(BUILTIN_PLUGINS.every((p) => p.id && p.name && p.category));
+});
+
+test('computeWilcoxonRankSum applies exact tie correction for tied samples', () => {
+  const res = computeWilcoxonRankSum([1, 1, 1, 1, 2, 2], [5, 5, 5, 5, 6, 6]);
+  assert.equal(res.uStat, 0);
+  assert.ok(res.pValue > 0 && res.pValue < 0.01, `Expected strongly significant tied p-value, got ${res.pValue}`);
+
+  // All identical values should return p = 1 cleanly without NaN
+  const flat = computeWilcoxonRankSum([10, 10, 10, 10], [10, 10, 10, 10]);
+  assert.equal(flat.pValue, 1);
+});
+
+test('computeSamplePca uses exact Jacobi eigendecomposition and separates Control vs Treated', () => {
+  const project = createSeedProjects()[0];
+  const pca = computeSamplePca(project.degResults, []);
+  assert.equal(pca.points.length, 6);
+  assert.ok(pca.pc1VariancePct > 0 && pca.pc1VariancePct <= 100);
+  assert.ok(pca.pc1VariancePct + pca.pc2VariancePct <= 100.1);
+
+  const ctrlMeanPc1 =
+    pca.points.filter((p) => p.group === 'Control').reduce((a, b) => a + b.pc1, 0) / 3;
+  const trtMeanPc1 =
+    pca.points.filter((p) => p.group === 'Treated').reduce((a, b) => a + b.pc1, 0) / 3;
+  assert.ok(Math.abs(trtMeanPc1 - ctrlMeanPc1) > 1, 'Expected strong PC1 separation between groups');
+  assert.ok(ctrlMeanPc1 * trtMeanPc1 < 0, 'Centered PC1 means should have opposite signs');
+
+  // Excluding one replicate updates PCA sample count cleanly
+  const excluded = computeSamplePca(project.degResults, ['ctrl_3']);
+  assert.equal(excluded.points.length, 5);
+});
+
+test('computeZScoreHeatmap, computeSampleCorrelationMatrix, and getAvailableReplicateIds handle dynamic replicates', () => {
+  const project = createSeedProjects()[0];
+  const reps = getAvailableReplicateIds(project.degResults);
+  assert.deepEqual(reps, ['ctrl_1', 'ctrl_2', 'ctrl_3', 'trt_1', 'trt_2', 'trt_3']);
+
+  const heat = computeZScoreHeatmap(project.degResults, 10, []);
+  assert.equal(heat.rows.length, 10);
+  assert.equal(heat.sampleIds.length, 6);
+  for (const row of heat.rows) {
+    assert.equal(row.zScores.length, 6);
+    assert.ok(row.zScores.every((z) => Number.isFinite(z) && z >= -3 && z <= 3));
+  }
+
+  const corr = computeSampleCorrelationMatrix(project.degResults, []);
+  assert.equal(corr.matrix.length, 6);
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(corr.matrix[i][i], 1);
+    for (let j = 0; j < 6; j += 1) {
+      assert.equal(corr.matrix[i][j], corr.matrix[j][i]);
+      assert.ok(corr.matrix[i][j] >= -1 && corr.matrix[i][j] <= 1);
+    }
+  }
+
+  // Non-3v3 custom matrix (2v4)
+  const custom = runDifferentialQuantification(
+    [
+      { gene: 'G1', chromosome: 'chr1', pathway: 'P', controlCounts: [10, 12], treatedCounts: [100, 110, 105, 115] },
+      { gene: 'G2', chromosome: 'chr2', pathway: 'P', controlCounts: [200, 210], treatedCounts: [20, 22, 18, 25] },
+    ],
+    {}
+  );
+  assert.deepEqual(getAvailableReplicateIds(custom), ['ctrl_1', 'ctrl_2', 'trt_1', 'trt_2', 'trt_3', 'trt_4']);
+});
+
+test('serializeDegCsv and serializeEnrichmentCsv neutralize CSV formula injection safely', () => {
+  const project = createSeedProjects()[0];
+  const poisonedDeg = [
+    { ...project.degResults[0], gene: '=cmd|"/C calc"!A0', pathway: '@SUM(A1:A2)' },
+  ];
+  const degCsv = serializeDegCsv(poisonedDeg);
+  assert.ok(degCsv.includes("'=cmd|"));
+  assert.ok(degCsv.includes("'@SUM(A1:A2)"));
+
+  const summary = runPathwayEnrichment(project.degResults, { database: 'ALL', lfcThreshold: 1.0, alpha: 0.05 });
+  const enrichedCsv = serializeEnrichmentCsv({
+    ...summary,
+    upregulated: summary.upregulated.length > 0
+      ? [{ ...summary.upregulated[0], name: '+HYPERLINK("http://evil")' }]
+      : [],
+  });
+  assert.ok(enrichedCsv.startsWith('direction,database,id,name,'));
+  if (summary.upregulated.length > 0) {
+    assert.ok(enrichedCsv.includes("'+HYPERLINK("));
+  }
+});
+
+
+
+

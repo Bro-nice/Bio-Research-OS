@@ -1,5 +1,8 @@
 import JSZip from 'jszip';
 import { generateNextflowConfig, generateNextflowSamplesheet } from './bioinformatics';
+import { generateContainerBundleFiles } from './containerize';
+import { analyzeProjectDrift } from './driftDetection';
+import { buildInteractiveHtmlExport } from './semanticExport';
 import type { ResearchProject } from './types';
 
 function buildRoCrateMetadata(project: ResearchProject) {
@@ -28,6 +31,13 @@ function buildRoCrateMetadata(project: ResearchProject) {
         { '@id': 'manifest/sha256_manifest.txt' },
         { '@id': 'notebook/analysis.py' },
         { '@id': 'audit/claims_and_negative_results.json' },
+        { '@id': 'audit/drift_report.json' },
+        { '@id': 'living_manuscript.html' },
+        { '@id': 'container/Dockerfile' },
+        { '@id': 'container/Singularity.def' },
+        { '@id': 'container/environment.yml' },
+        { '@id': 'container/docker-compose.yml' },
+        { '@id': 'container/reproduce.sh' },
       ],
     },
     {
@@ -65,6 +75,48 @@ function buildRoCrateMetadata(project: ResearchProject) {
       '@type': ['File', 'prov:Entity'],
       name: 'Epistemic claims and discarded-branch ledger',
       encodingFormat: 'application/json',
+    },
+    {
+      '@id': 'audit/drift_report.json',
+      '@type': ['File', 'prov:Entity'],
+      name: 'Automated source/tool/parameter drift detection audit',
+      encodingFormat: 'application/json',
+    },
+    {
+      '@id': 'living_manuscript.html',
+      '@type': ['File', 'CreativeWork', 'prov:Entity'],
+      name: 'Standalone interactive Living Manuscript with embedded evidence graph',
+      encodingFormat: 'text/html',
+    },
+    {
+      '@id': 'container/Dockerfile',
+      '@type': ['File', 'SoftwareSourceCode', 'prov:Entity'],
+      name: 'Reproducible OCI container definition (Docker)',
+      encodingFormat: 'text/plain',
+    },
+    {
+      '@id': 'container/Singularity.def',
+      '@type': ['File', 'SoftwareSourceCode', 'prov:Entity'],
+      name: 'Reproducible HPC container definition (Singularity/Apptainer)',
+      encodingFormat: 'text/plain',
+    },
+    {
+      '@id': 'container/environment.yml',
+      '@type': ['File', 'SoftwareSourceCode', 'prov:Entity'],
+      name: 'Pinned Conda/Micromamba environment specification',
+      encodingFormat: 'application/x-yaml',
+    },
+    {
+      '@id': 'container/docker-compose.yml',
+      '@type': ['File', 'SoftwareSourceCode', 'prov:Entity'],
+      name: 'Docker Compose configuration for reproducible replay',
+      encodingFormat: 'application/x-yaml',
+    },
+    {
+      '@id': 'container/reproduce.sh',
+      '@type': ['File', 'SoftwareSourceCode', 'prov:Entity'],
+      name: 'Containerized end-to-end replay entrypoint script',
+      encodingFormat: 'text/x-shellscript',
     },
   ];
 
@@ -177,6 +229,15 @@ export async function buildRoCrateZip(project: ResearchProject): Promise<Blob> {
     nodeCount: project.nodes.length,
   };
   zip.file('audit/claims_and_negative_results.json', JSON.stringify(auditPayload, null, 2));
+  zip.file('audit/drift_report.json', JSON.stringify(analyzeProjectDrift(project), null, 2));
+  zip.file('living_manuscript.html', buildInteractiveHtmlExport(project));
+
+  const containerFiles = generateContainerBundleFiles(project);
+  zip.file('container/Dockerfile', containerFiles.dockerfile);
+  zip.file('container/Singularity.def', containerFiles.singularityDef);
+  zip.file('container/environment.yml', containerFiles.environmentYml);
+  zip.file('container/docker-compose.yml', containerFiles.dockerCompose);
+  zip.file('container/reproduce.sh', containerFiles.reproduceSh);
 
   return zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
 }

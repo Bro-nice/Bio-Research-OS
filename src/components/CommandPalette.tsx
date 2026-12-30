@@ -6,10 +6,14 @@ import {
   Database,
   FileDown,
   GitBranch,
+  KeyRound,
   MessageSquare,
   Moon,
   Play,
+  Puzzle,
   Search,
+  ShieldCheck,
+  Sparkles,
   Sun,
   Terminal,
   Workflow,
@@ -23,7 +27,10 @@ export type WorkspaceView =
   | 'notebook'
   | 'visuals'
   | 'datasets'
-  | 'ledger';
+  | 'compliance'
+  | 'marketplace'
+  | 'ledger'
+  | 'integrations';
 
 interface CommandItem {
   id: string;
@@ -48,6 +55,7 @@ interface CommandPaletteProps {
   onToggleTheme: () => void;
   onOpenCopilot: () => void;
   onExportReport: () => void;
+  onOpenTemplates?: () => void;
 }
 
 export function CommandPalette({
@@ -64,6 +72,7 @@ export function CommandPalette({
   onToggleTheme,
   onOpenCopilot,
   onExportReport,
+  onOpenTemplates,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -159,6 +168,34 @@ export function CommandPalette({
         icon: <Database className="w-3.5 h-3.5" />,
         run: () => onNavigate('datasets'),
       },
+      ...(onOpenTemplates
+        ? [
+            {
+              id: 'act-templates',
+              group: 'Actions',
+              label: 'Browse Study Templates',
+              meta: 'Zero-config',
+              icon: <Sparkles className="w-3.5 h-3.5" />,
+              run: onOpenTemplates,
+            },
+          ]
+        : []),
+      {
+        id: 'nav-compliance',
+        group: 'Views',
+        label: 'Compliance & Security',
+        meta: 'G C',
+        icon: <ShieldCheck className="w-3.5 h-3.5" />,
+        run: () => onNavigate('compliance'),
+      },
+      {
+        id: 'nav-marketplace',
+        group: 'Views',
+        label: 'Plugin Marketplace',
+        meta: 'G P',
+        icon: <Puzzle className="w-3.5 h-3.5" />,
+        run: () => onNavigate('marketplace'),
+      },
       {
         id: 'nav-ledger',
         group: 'Views',
@@ -166,6 +203,14 @@ export function CommandPalette({
         meta: 'Archived dead ends',
         icon: <Archive className="w-3.5 h-3.5" />,
         run: () => onNavigate('ledger'),
+      },
+      {
+        id: 'nav-integrations',
+        group: 'Views',
+        label: 'API & Sharing',
+        meta: 'OpenAPI & keys',
+        icon: <KeyRound className="w-3.5 h-3.5" />,
+        run: () => onNavigate('integrations'),
       },
     ];
 
@@ -221,6 +266,7 @@ export function CommandPalette({
     onInspectNode,
     onNavigate,
     onOpenCopilot,
+    onOpenTemplates,
     onRunPipeline,
     onSelectProject,
     onToggleTheme,

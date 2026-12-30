@@ -1,79 +1,80 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="graphite"], [data-theme="graphite"] *));
 
 @theme {
-  --font-editorial: "Newsreader", Georgia, "Times New Roman", serif;
-  --font-display: "Newsreader", Georgia, "Times New Roman", serif;
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-editorial: "Fraunces", Georgia, "Times New Roman", serif;
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 /* =====================================================================
-   CALIBRATED INSTRUMENT — DUAL THEME TOKENS
-   Vellum (Light default — manuscript calm)
-   Graphite (Dark — matte anodized aluminum)
+   BIO-RESEARCH OS — SIMPLIFIED SWISS PRECISION
+   Vellum (Clinical ceramic light default — calm & sharp)
+   Graphite (Matte obsidian dark — precision instrument)
    ===================================================================== */
 
 :root,
 [data-theme="vellum"] {
   color-scheme: light;
-  --bg-canvas: #fcfcfa;
-  --bg-panel: #f5f5f1;
+  --bg-canvas: #ffffff;
+  --bg-panel: #f6f7f9;
   --bg-elevated: #ffffff;
-  --bg-hover: #efefeb;
-  --border-hairline: #e4e4de;
-  --border-strong: #c8c8c0;
-  --ink-primary: #111312;
-  --ink-secondary: #3f4441;
-  --ink-muted: #6e7470;
+  --bg-hover: #edf0f4;
+  --border-hairline: #e4e7ec;
+  --border-strong: #cdd3dd;
+  --ink-primary: #0f172a;
+  --ink-secondary: #334155;
+  --ink-muted: #64748b;
 
-  /* Epistemic & semantic accents — strictly reserved for state & lineage */
-  --status-valid: #0d6e62;
-  --status-valid-bg: #0d6e6212;
+  /* Calibrated semantic accents — strictly paired with explicit text labels */
+  --status-valid: #047857;
+  --status-valid-bg: #04785712;
   --status-stale: #b45309;
   --status-stale-bg: #b4530914;
   --status-invalid: #b91c1c;
-  --status-invalid-bg: #b91c1c14;
+  --status-invalid-bg: #b91c1c12;
   --accent-focus: #1d4ed8;
   --accent-focus-bg: #1d4ed810;
 
   /* Neutral plot & code surfaces */
   --chart-neutral: #94a3b8;
-  --chart-grid: rgba(17, 19, 18, 0.06);
-  --dot-grid-color: rgba(17, 19, 18, 0.2);
-  --code-bg: #14171a;
-  --code-fg: #e8ecf0;
-  --code-muted: #8b96a3;
+  --chart-grid: rgba(15, 23, 42, 0.06);
+  --dot-grid-color: rgba(15, 23, 42, 0.14);
+  --code-bg: #0f172a;
+  --code-fg: #e2e8f0;
+  --code-muted: #94a3b8;
 }
 
 [data-theme="graphite"] {
   color-scheme: dark;
-  --bg-canvas: #0b0d0f;
-  --bg-panel: #101317;
-  --bg-elevated: #15191f;
-  --bg-hover: #1b2028;
-  --border-hairline: #1f242b;
-  --border-strong: #323a45;
-  --ink-primary: #eceff1;
-  --ink-secondary: #a6b0ba;
-  --ink-muted: #6b7682;
+  --bg-canvas: #0b0e14;
+  --bg-panel: #10141c;
+  --bg-elevated: #151a24;
+  --bg-hover: #1d2432;
+  --border-hairline: #212936;
+  --border-strong: #323e52;
+  --ink-primary: #f1f5f9;
+  --ink-secondary: #cbd5e1;
+  --ink-muted: #8292a8;
 
-  /* Epistemic & semantic accents — high-contrast matte luminance */
-  --status-valid: #2dd4bf;
-  --status-valid-bg: #2dd4bf14;
-  --status-stale: #f59e0b;
-  --status-stale-bg: #f59e0b16;
+  /* Calibrated dark-mode phosphor accents */
+  --status-valid: #34d399;
+  --status-valid-bg: #34d39914;
+  --status-stale: #fbbf24;
+  --status-stale-bg: #fbbf2416;
   --status-invalid: #f87171;
   --status-invalid-bg: #f8717116;
   --accent-focus: #60a5fa;
   --accent-focus-bg: #60a5fa18;
 
   /* Neutral plot & code surfaces */
-  --chart-neutral: #52606d;
-  --chart-grid: rgba(236, 239, 241, 0.07);
-  --dot-grid-color: rgba(236, 239, 241, 0.16);
-  --code-bg: #07090b;
-  --code-fg: #dce3ea;
-  --code-muted: #6b7682;
+  --chart-neutral: #64748b;
+  --chart-grid: rgba(241, 245, 249, 0.07);
+  --dot-grid-color: rgba(241, 245, 249, 0.13);
+  --code-bg: #070a0f;
+  --code-fg: #e2e8f0;
+  --code-muted: #64748b;
 }
 
 @layer base {
@@ -87,12 +88,20 @@
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    letter-spacing: -0.005em;
   }
 
-  .font-editorial,
-  .font-display {
+  [data-theme="graphite"] body {
+    letter-spacing: 0.005em;
+  }
+
+  .font-editorial {
     font-family: var(--font-editorial);
     font-optical-sizing: auto;
+  }
+
+  .font-display {
+    font-family: var(--font-display);
   }
 
   code,
@@ -113,19 +122,56 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Official-style Google Sign-In button */
+.gsi-material-button {
+  background-color: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  color: #1f2937;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  height: 38px;
+  padding: 0 14px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+  width: 100%;
+}
+.gsi-material-button:hover {
+  background-color: #f8fafc;
+  border-color: #94a3b8;
+}
+.gsi-material-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+[data-theme="graphite"] .gsi-material-button {
+  background-color: #1e2532;
+  border-color: #364154;
+  color: #f1f5f9;
+}
+[data-theme="graphite"] .gsi-material-button:hover {
+  background-color: #273041;
+  border-color: #4b5a72;
+}
+
 /* Unified physics easing & durations */
 .instrument-ease {
-  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
-  transition-duration: 120ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  transition-duration: 140ms;
 }
 
 .instrument-panel-ease {
-  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
-  transition-duration: 220ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  transition-duration: 200ms;
 }
 
 .instrument-graph-ease {
-  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
   transition-duration: 180ms;
 }
 
@@ -164,7 +210,7 @@
 
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
-  border-radius: 2px;
+  border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {

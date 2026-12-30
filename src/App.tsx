@@ -9,25 +9,37 @@ import {
   FileDown,
   FolderPlus,
   GitBranch,
+  Globe,
+  KeyRound,
   MessageSquare,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
+  Puzzle,
+  RefreshCw,
   Search,
+  ShieldCheck,
+  Sparkles,
   Sun,
   Terminal,
   UserPlus,
+  WifiOff,
   Workflow,
 } from 'lucide-react';
 import { CommandPalette, type WorkspaceView } from './components/CommandPalette';
+import { ComplianceView } from './components/ComplianceView';
 import { CopilotDrawer } from './components/CopilotDrawer';
 import { DatasetsView } from './components/DatasetsView';
+import { IntegrationsView } from './components/IntegrationsView';
 import { KnowledgeGraphView } from './components/KnowledgeGraphView';
 import { ManuscriptView } from './components/ManuscriptView';
+import { MarketplaceView } from './components/MarketplaceView';
 import { NegativeLedgerView } from './components/NegativeLedgerView';
 import { NotebookView } from './components/NotebookView';
+import { OnboardingModal } from './components/OnboardingModal';
 import { PipelineView } from './components/PipelineView';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import {
   AuthModal,
   InviteModal,
@@ -37,8 +49,34 @@ import {
 } from './components/ReportAndAuthModals';
 import { RightInspector, type InspectorTarget } from './components/RightInspector';
 import { VisualsView } from './components/VisualsView';
+import { useOnlineStatus } from './hooks/usePWA';
+import {
+  clearGoogleDriveAccessToken,
+  initGoogleAuth,
+  signInWithGoogleDrive,
+  signOutGoogle,
+} from './lib/googleAuth';
+import { LOCALE_OPTIONS, useI18n, type LocaleCode } from './lib/i18n';
+import {
+  cacheProjectsLocally,
+  enqueueOfflineAction,
+  listQueuedActions,
+  loadCachedProjects,
+  removeQueuedAction,
+} from './lib/offlineStore';
+import {
+  BUILTIN_PLUGINS,
+  loadCustomPlugins,
+  loadEnabledPluginIds,
+  saveCustomPlugins,
+  saveEnabledPluginIds,
+  type BioPlugin,
+} from './lib/plugins';
 import { selectProjectStats } from './lib/selectors';
+import type { StudyTemplate } from './lib/templates';
 import type {
+  ApiKeyScope,
+  ApiKeySummary,
   AuthUser,
   BioConnectorResponse,
   BioConnectorSource,
@@ -66,17 +104,30 @@ function getInitialTheme(): ThemeMode {
   return 'vellum';
 }
 
-const PRIMARY_NAV: Array<{ id: WorkspaceView; label: string; icon: typeof BookOpen; shortcut?: string }> = [
-  { id: 'manuscript', label: 'Manuscript', icon: BookOpen, shortcut: 'G M' },
-  { id: 'graph', label: 'Evidence Graph', icon: GitBranch, shortcut: 'G E' },
-  { id: 'pipelines', label: 'Pipelines', icon: Workflow },
-  { id: 'notebook', label: 'Notebook', icon: Terminal },
-  { id: 'visuals', label: 'Visuals', icon: BarChart3 },
-  { id: 'datasets', label: 'Datasets', icon: Database },
+const PRIMARY_NAV: Array<{
+  id: WorkspaceView;
+  labelKey: 'navManuscript' | 'navGraph' | 'navPipelines' | 'navNotebook' | 'navVisuals' | 'navDatasets';
+  icon: typeof BookOpen;
+  shortcut?: string;
+}> = [
+  { id: 'manuscript', labelKey: 'navManuscript', icon: BookOpen, shortcut: 'G M' },
+  { id: 'graph', labelKey: 'navGraph', icon: GitBranch, shortcut: 'G E' },
+  { id: 'pipelines', labelKey: 'navPipelines', icon: Workflow },
+  { id: 'notebook', labelKey: 'navNotebook', icon: Terminal },
+  { id: 'visuals', labelKey: 'navVisuals', icon: BarChart3 },
+  { id: 'datasets', labelKey: 'navDatasets', icon: Database },
 ];
 
-const SECONDARY_NAV: Array<{ id: WorkspaceView; label: string; icon: typeof Archive }> = [
-  { id: 'ledger', label: 'Negative Ledger', icon: Archive },
+const SECONDARY_NAV: Array<{
+  id: WorkspaceView;
+  labelKey: 'navCompliance' | 'navMarketplace' | 'navLedger' | 'navIntegrations';
+  icon: typeof Archive;
+  shortcut?: string;
+}> = [
+  { id: 'compliance', labelKey: 'navCompliance', icon: ShieldCheck, shortcut: 'G C' },
+  { id: 'marketplace', labelKey: 'navMarketplace', icon: Puzzle, shortcut: 'G P' },
+  { id: 'ledger', labelKey: 'navLedger', icon: Archive },
+  { id: 'integrations', labelKey: 'navIntegrations', icon: KeyRound },
 ];
 
 function InstrumentMonogram() {
@@ -92,9 +143,14 @@ function InstrumentMonogram() {
 }
 
 export default function App() {
+  const { locale, setLocale, t } = useI18n();
+  const isOnline = useOnlineStatus();
+
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
+  const [googleEmail, setGoogleEmail] = useState<string | null>(null);
   const [projects, setProjects] = useState<ResearchProject[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
   const [activeView, setActiveView] = useState<WorkspaceView>('manuscript');
@@ -105,6 +161,12 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [syncState, setSyncState] = useState<'connecting' | 'live' | 'offline'>('connecting');
   const [toast, setToast] = useState<string | null>(null);
+  const [queuedSyncCount, setQueuedSyncCount] = useState(0);
+  const [syncingQueue, setSyncingQueue] = useState(false);
+
+  const [customPlugins, setCustomPlugins] = useState<BioPlugin[]>(() => loadCustomPlugins());
+  const [enabledPluginIds, setEnabledPluginIds] = useState<string[]>(() => loadEnabledPluginIds());
+  const allPlugins = useMemo(() => [...BUILTIN_PLUGINS, ...customPlugins], [customPlugins]);
 
   const [selectedTarget, setSelectedTarget] = useState<InspectorTarget>(null);
   const [graphFocusNodeId, setGraphFocusNodeId] = useState<string | null>(null);
@@ -116,6 +178,7 @@ export default function App() {
   const [reportOpen, setReportOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
 
@@ -212,6 +275,32 @@ export default function App() {
     [authFetch, showToast]
   );
 
+  // Cache projects locally in IndexedDB for offline-first access
+  useEffect(() => {
+    if (projects.length > 0) {
+      void cacheProjectsLocally(projects);
+    }
+  }, [projects]);
+
+  // Listen to Firebase Google Auth session state (token remains strictly in-memory)
+  useEffect(() => {
+    return initGoogleAuth(
+      (fbUser, accessToken) => {
+        setGoogleEmail(fbUser.email ?? null);
+        if (accessToken) setGoogleAccessToken(accessToken);
+      },
+      () => {
+        setGoogleEmail(null);
+        setGoogleAccessToken(null);
+      }
+    );
+  }, []);
+
+  // Load pending offline queue count
+  useEffect(() => {
+    void listQueuedActions().then((items) => setQueuedSyncCount(items.length));
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
@@ -227,7 +316,13 @@ export default function App() {
         setUser(data.user);
         await loadWorkspace(data.token);
       } catch (err) {
-        console.error('Failed to bootstrap Bio-Research OS:', err);
+        console.warn('Offline bootstrap fallback — loading IndexedDB cache:', err);
+        const cached = await loadCachedProjects();
+        if (mounted && cached.length > 0) {
+          setProjects(cached);
+          setActiveProjectId(cached[0].id);
+          setSyncState('offline');
+        }
       } finally {
         if (mounted) setLoading(false);
       }
@@ -237,6 +332,47 @@ export default function App() {
       mounted = false;
     };
   }, [loadWorkspace]);
+
+  const flushOfflineQueue = useCallback(async () => {
+    if (!token || !isOnline || syncingQueue) return;
+    const queued = await listQueuedActions();
+    if (queued.length === 0) {
+      setQueuedSyncCount(0);
+      return;
+    }
+    setSyncingQueue(true);
+    let synced = 0;
+    try {
+      for (const item of queued) {
+        if (item.type === 'negative_result') {
+          try {
+            const data = await authFetch(`/api/projects/${item.projectId}/negative-results`, {
+              method: 'POST',
+              body: JSON.stringify(item.payload),
+            });
+            setProjects((prev) => prev.map((p) => (p.id === data.project.id ? data.project : p)));
+            await removeQueuedAction(item.id);
+            synced += 1;
+          } catch {
+            // Keep queued for next reconnect attempt
+          }
+        }
+      }
+      const remaining = await listQueuedActions();
+      setQueuedSyncCount(remaining.length);
+      if (synced > 0) {
+        showToast(`Synced ${synced} offline action${synced === 1 ? '' : 's'} to server`);
+      }
+    } finally {
+      setSyncingQueue(false);
+    }
+  }, [authFetch, isOnline, showToast, syncingQueue, token]);
+
+  useEffect(() => {
+    if (isOnline && token) {
+      void flushOfflineQueue();
+    }
+  }, [flushOfflineQueue, isOnline, token]);
 
   // Header-authenticated SSE live sync (no JWT in query string)
   useEffect(() => {
@@ -383,6 +519,8 @@ export default function App() {
           setUploadOpen(false);
         } else if (newProjectOpen) {
           setNewProjectOpen(false);
+        } else if (templatesOpen) {
+          setTemplatesOpen(false);
         } else if (inviteOpen) {
           setInviteOpen(false);
         } else if (authOpen) {
@@ -400,7 +538,7 @@ export default function App() {
       const lower = e.key.toLowerCase();
       const now = Date.now();
 
-      // G -> E (Evidence Graph) / G -> M (Manuscript)
+      // G -> E (Evidence Graph) / G -> M (Manuscript) / G -> C (Compliance) / G -> P (Plugins)
       if (lower === 'g') {
         pendingGKeyRef.current = now;
         return;
@@ -415,6 +553,18 @@ export default function App() {
         if (lower === 'm') {
           e.preventDefault();
           setActiveView('manuscript');
+          pendingGKeyRef.current = 0;
+          return;
+        }
+        if (lower === 'c') {
+          e.preventDefault();
+          setActiveView('compliance');
+          pendingGKeyRef.current = 0;
+          return;
+        }
+        if (lower === 'p') {
+          e.preventDefault();
+          setActiveView('marketplace');
           pendingGKeyRef.current = 0;
           return;
         }
@@ -453,6 +603,7 @@ export default function App() {
     selectedTarget,
     steppableTargets,
     switcherOpen,
+    templatesOpen,
     uploadOpen,
   ]);
 
@@ -543,12 +694,46 @@ export default function App() {
     evidenceIds: string[];
   }) => {
     if (!activeProject) return;
+    if (!isOnline) {
+      await enqueueOfflineAction({
+        id: `offline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        type: 'negative_result',
+        projectId: activeProject.id,
+        payload,
+        createdAt: new Date().toISOString(),
+        attempts: 0,
+      });
+      const queued = await listQueuedActions();
+      setQueuedSyncCount(queued.length);
+      showToast('Offline — saved to local sync queue (will sync on reconnect)');
+      return;
+    }
     const data = await authFetch(`/api/projects/${activeProject.id}/negative-results`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
     replaceProject(data.project);
     showToast(`Archived negative result [${data.entry.id}]`);
+  };
+
+  const handleAcknowledgeAlert = async (entryId: string) => {
+    if (!activeProject) return;
+    const data = await authFetch(
+      `/api/projects/${activeProject.id}/negative-results/${encodeURIComponent(entryId)}/acknowledge`,
+      { method: 'POST' }
+    );
+    replaceProject(data.project);
+    showToast(`Acknowledged alert [${entryId}]`);
+  };
+
+  const handleLockBaseline = async (label: string) => {
+    if (!activeProject) return;
+    const data = await authFetch(`/api/projects/${activeProject.id}/drift/baseline`, {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    });
+    replaceProject(data.project);
+    showToast(`Locked provenance baseline "${data.baseline.label}"`);
   };
 
   const handleIngestClientRun = async (payload: Record<string, unknown>) => {
@@ -637,6 +822,34 @@ export default function App() {
     [authFetch]
   );
 
+  const handleListApiKeys = useCallback(async (): Promise<ApiKeySummary[]> => {
+    const data = (await authFetch('/api/api-keys')) as { keys: ApiKeySummary[] };
+    return data.keys;
+  }, [authFetch]);
+
+  const handleCreateApiKey = useCallback(
+    async (payload: {
+      name: string;
+      scopes: ApiKeyScope[];
+    }): Promise<{ summary: ApiKeySummary; secret: string }> => {
+      const data = (await authFetch('/api/api-keys', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })) as { summary: ApiKeySummary; secret: string };
+      showToast(`Created API key "${data.summary.name}"`);
+      return data;
+    },
+    [authFetch, showToast]
+  );
+
+  const handleRevokeApiKey = useCallback(
+    async (keyId: string): Promise<void> => {
+      await authFetch(`/api/api-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' });
+      showToast('API key revoked');
+    },
+    [authFetch, showToast]
+  );
+
   const handleUploadDataset = async (payload: { name: string; description: string; content: string }) => {
     if (!activeProject) return;
     const data = await authFetch(`/api/projects/${activeProject.id}/files`, {
@@ -720,6 +933,144 @@ export default function App() {
     showToast(`Switched session to ${data.user.name}`);
   };
 
+  const handleGoogleLogin = async () => {
+    const { user: fbUser, accessToken } = await signInWithGoogleDrive();
+    setGoogleAccessToken(accessToken);
+    setGoogleEmail(fbUser.email ?? null);
+    const data = await authFetch('/api/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({ accessToken }),
+    });
+    setToken(data.token);
+    setUser(data.user);
+    await loadWorkspace(data.token);
+    showToast(`Signed in with Google as ${data.user.name}`);
+  };
+
+  const handleGoogleSignOut = async () => {
+    await signOutGoogle();
+    clearGoogleDriveAccessToken();
+    setGoogleAccessToken(null);
+    setGoogleEmail(null);
+    showToast('Disconnected Google Drive');
+  };
+
+  const handleGoogleTokenExpired = useCallback(() => {
+    clearGoogleDriveAccessToken();
+    setGoogleAccessToken(null);
+  }, []);
+
+  const handleCreateFromTemplate = async (template: StudyTemplate) => {
+    const created = (await authFetch('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: template.title,
+        researchQuestion: template.researchQuestion,
+        organism: template.organism,
+        assay: template.assay,
+        tags: [...template.tags, 'template', 'synthetic-demo'],
+      }),
+    })) as { project: ResearchProject };
+
+    const uploaded = (await authFetch(`/api/projects/${created.project.id}/files`, {
+      method: 'POST',
+      body: JSON.stringify({
+        name: template.datasetName,
+        description: `SYNTHETIC DEMO FIXTURE — ${template.datasetDescription}`,
+        content: template.csvContent,
+      }),
+    })) as { project: ResearchProject };
+
+    setProjects((prev) => [uploaded.project, ...prev]);
+    setActiveProjectId(uploaded.project.id);
+    setSelectedTarget(null);
+    setActiveView('visuals');
+    showToast(`Launched template study ${uploaded.project.shortCode}`);
+  };
+
+  const handleTogglePlugin = useCallback((id: string) => {
+    setEnabledPluginIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id];
+      saveEnabledPluginIds(next);
+      return next;
+    });
+  }, []);
+
+  const handleAddCustomPlugin = useCallback(
+    (plugin: BioPlugin) => {
+      setCustomPlugins((prev) => {
+        const next = [plugin, ...prev];
+        saveCustomPlugins(next);
+        return next;
+      });
+      setEnabledPluginIds((prev) => {
+        const next = prev.includes(plugin.id) ? prev : [...prev, plugin.id];
+        saveEnabledPluginIds(next);
+        return next;
+      });
+      showToast(`Installed custom plugin "${plugin.name}"`);
+    },
+    [showToast]
+  );
+
+  const handleRemoveCustomPlugin = useCallback(
+    (id: string) => {
+      setCustomPlugins((prev) => {
+        const next = prev.filter((p) => p.id !== id);
+        saveCustomPlugins(next);
+        return next;
+      });
+      setEnabledPluginIds((prev) => {
+        const next = prev.filter((item) => item !== id);
+        saveEnabledPluginIds(next);
+        return next;
+      });
+      showToast('Removed custom plugin');
+    },
+    [showToast]
+  );
+
+  const handleFetchAuditLogs = useCallback(async () => {
+    return (await authFetch('/api/compliance/audit')) as {
+      entries: Array<{
+        seq: number;
+        id: string;
+        timestamp: string;
+        actorId: string;
+        actorName: string;
+        action: string;
+        resource: string;
+        detail: string;
+        prevHash: string;
+        entryHash: string;
+      }>;
+      verification: {
+        valid: boolean;
+        totalEntries: number;
+        headHash: string;
+        brokenAtSeq: number | null;
+        checkedAt: string;
+      };
+    };
+  }, [authFetch]);
+
+  const handleExportGdprData = useCallback(async () => {
+    return (await authFetch('/api/compliance/gdpr/export')) as Record<string, unknown>;
+  }, [authFetch]);
+
+  const handleEraseAccount = useCallback(
+    async (confirmPhrase: string) => {
+      await authFetch('/api/compliance/gdpr/erase', {
+        method: 'POST',
+        body: JSON.stringify({ confirmPhrase }),
+      });
+      showToast('Account anonymized & API keys revoked');
+      await handleSwitchDemo('elena');
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [authFetch, showToast]
+  );
+
   const initials = useMemo(() => {
     if (!user?.name) return 'OS';
     const parts = user.name.replace(/^Dr\.\s*/i, '').trim().split(/\s+/);
@@ -763,8 +1114,16 @@ export default function App() {
 
   return (
     <div className="h-[100dvh] flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)] overflow-hidden">
-      {/* 40px Top Instrument Bar */}
-      <header className="h-10 shrink-0 z-30 bg-[var(--bg-panel)] border-b border-[var(--border-hairline)] px-3 flex items-center justify-between gap-3">
+      {/* Keyboard skip link for accessibility */}
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[var(--ink-primary)] focus:text-[var(--bg-canvas)] focus:text-[12px] focus:font-medium"
+      >
+        {t.skipToMain}
+      </a>
+
+      {/* 48px Simplified Top Bar */}
+      <header className="h-12 shrink-0 z-30 bg-[var(--bg-panel)] border-b border-[var(--border-hairline)] px-4 flex items-center justify-between gap-3">
         {/* Left: Monogram + Breadcrumb Project Switcher */}
         <div className="flex items-center gap-2 min-w-0 flex-1 max-w-[44%]">
           <button
@@ -864,12 +1223,23 @@ export default function App() {
                         type="button"
                         onClick={() => {
                           setSwitcherOpen(false);
+                          setTemplatesOpen(true);
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-md cursor-pointer instrument-ease"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {t.actionTemplates}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSwitcherOpen(false);
                           setInviteOpen(true);
                         }}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer instrument-ease"
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-md cursor-pointer instrument-ease"
                       >
                         <UserPlus className="w-3.5 h-3.5" />
-                        Invite Collaborator
+                        {t.actionInvite}
                       </button>
                     </div>
                   </div>
@@ -899,39 +1269,56 @@ export default function App() {
               }}
               aria-hidden="true"
             />
-            <span className="text-[var(--status-valid)]">{stats.validClaims} Valid</span>
+            <span className="text-[var(--status-valid)]">{stats.validClaims} {t.statusValid}</span>
             <span className="text-[var(--ink-muted)]" aria-hidden="true">·</span>
             <span className={stats.staleClaims > 0 ? 'text-[var(--status-stale)]' : 'text-[var(--ink-muted)]'}>
-              {stats.staleClaims} Drifted
+              {stats.staleClaims} {t.statusDrifted}
             </span>
             <span className="text-[var(--ink-muted)]" aria-hidden="true">·</span>
             <span className={stats.invalidatedClaims > 0 ? 'text-[var(--status-invalid)]' : 'text-[var(--ink-muted)]'}>
-              {stats.invalidatedClaims} Broken
+              {stats.invalidatedClaims} {t.statusBroken}
             </span>
           </button>
         )}
 
-        {/* Right: ⌘K, Theme Toggle, Run, Export, Avatar Dot */}
+        {/* Right: ⌘K, Language, Theme, Run, Export, Avatar */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            aria-label="Open command palette"
+            aria-label={t.searchPlaceholder}
             title="Command Palette (⌘K)"
-            className="inline-flex items-center gap-1.5 px-2 py-1 text-[12px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] rounded-[2px] cursor-pointer instrument-ease"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[12px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] rounded-md cursor-pointer instrument-ease"
           >
-            <Search className="w-3 h-3" />
+            <Search className="w-3.5 h-3.5" />
             <span className="hidden sm:inline font-mono">⌘K</span>
           </button>
+
+          <label className="hidden sm:inline-flex items-center gap-1 px-2 py-1 text-[12px] text-[var(--ink-muted)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] rounded-md">
+            <Globe className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="sr-only">{t.languageLabel}</span>
+            <select
+              value={locale}
+              onChange={(e) => setLocale(e.target.value as LocaleCode)}
+              aria-label={t.languageLabel}
+              className="bg-transparent text-[11.5px] font-mono text-[var(--ink-primary)] focus:outline-none cursor-pointer"
+            >
+              {LOCALE_OPTIONS.map((opt) => (
+                <option key={opt.code} value={opt.code}>
+                  {opt.short}
+                </option>
+              ))}
+            </select>
+          </label>
 
           <button
             type="button"
             onClick={toggleTheme}
-            aria-label={`Switch to ${theme === 'vellum' ? 'Graphite dark' : 'Vellum light'} theme`}
-            title={`Theme: ${theme === 'vellum' ? 'Vellum' : 'Graphite'} (click to switch)`}
-            className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer instrument-ease"
+            aria-label={`${t.themeLabel}: ${theme === 'vellum' ? 'Dark' : 'Light'}`}
+            title={t.themeLabel}
+            className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-md cursor-pointer instrument-ease"
           >
-            {theme === 'vellum' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+            {theme === 'vellum' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
           </button>
 
           <button
@@ -939,33 +1326,62 @@ export default function App() {
             disabled={!activeProject || busy}
             onClick={() => handleRunPipeline({ lfcThreshold: 1.0, padjThreshold: 0.05 })}
             title="Execute default pipeline run"
-            className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] disabled:opacity-40 rounded-[2px] cursor-pointer instrument-ease whitespace-nowrap"
+            className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] disabled:opacity-40 rounded-md cursor-pointer instrument-ease whitespace-nowrap"
           >
             <Play className="w-3 h-3" />
-            Run
+            {t.actionRun}
           </button>
 
           <button
             type="button"
             disabled={!activeProject}
             onClick={() => setReportOpen(true)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-40 rounded-[2px] cursor-pointer instrument-ease whitespace-nowrap"
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-40 rounded-md cursor-pointer instrument-ease whitespace-nowrap"
           >
-            <FileDown className="w-3 h-3" />
-            <span className="hidden sm:inline">Export</span>
+            <FileDown className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{t.actionExport}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setAuthOpen(true)}
-            aria-label={`Account: ${user?.name ?? 'Sign In'}`}
+            aria-label={`${t.accountLabel}: ${user?.name ?? 'Sign In'}`}
             title={user ? `${user.name} (${user.role})` : 'Sign In'}
-            className="w-6 h-6 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-mono text-[11px] font-medium inline-flex items-center justify-center hover:border-[var(--accent-focus)] cursor-pointer instrument-ease shrink-0"
+            className="w-7 h-7 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] font-mono text-[11px] font-medium inline-flex items-center justify-center hover:border-[var(--accent-focus)] cursor-pointer instrument-ease shrink-0"
           >
             {initials}
           </button>
         </div>
       </header>
+
+      {/* Non-intrusive Offline / Pending Sync Banner */}
+      {(!isOnline || queuedSyncCount > 0) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="shrink-0 px-4 py-1.5 border-b border-[var(--border-hairline)] bg-[var(--status-stale-bg)] text-[12px] flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="inline-flex items-center gap-2 text-[var(--ink-primary)]">
+            <WifiOff className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-stale)' }} />
+            <span>
+              {!isOnline
+                ? t.offlineBanner
+                : `${queuedSyncCount} ${t.queuedLabel} offline change${queuedSyncCount === 1 ? '' : 's'} ready to sync`}
+            </span>
+          </div>
+          {isOnline && queuedSyncCount > 0 && (
+            <button
+              type="button"
+              disabled={syncingQueue}
+              onClick={() => void flushOfflineQueue()}
+              className="inline-flex items-center gap-1 font-medium text-[var(--accent-focus)] hover:underline cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${syncingQueue ? 'animate-spin' : ''}`} />
+              {t.syncNow}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Mobile Navigation Strip */}
       <nav
@@ -974,21 +1390,23 @@ export default function App() {
       >
         {[...PRIMARY_NAV, ...SECONDARY_NAV].map((item) => {
           const active = activeView === item.id;
+          const label = t[item.labelKey];
           return (
             <button
               key={item.id}
               type="button"
+              aria-current={active ? 'page' : undefined}
               onClick={() => {
                 setGraphFilterBroken(false);
                 setActiveView(item.id);
               }}
-              className={`px-2.5 py-1 text-[12px] font-medium rounded-[2px] whitespace-nowrap shrink-0 cursor-pointer instrument-ease ${
+              className={`px-2.5 py-1 text-[12px] font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer instrument-ease ${
                 active
                   ? 'bg-[var(--ink-primary)] text-[var(--bg-canvas)]'
                   : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
               }`}
             >
-              {item.label}
+              {label}
             </button>
           );
         })}
@@ -996,46 +1414,47 @@ export default function App() {
 
       {/* 3-Surface Body: Left Spine Rail + Main Canvas + Contextual Right Inspector */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Spine Rail (220px expanded / 48px icon mode) */}
+        {/* Left Spine Rail (224px expanded / 52px icon mode) */}
         <aside
           aria-label="Primary workspace navigation"
-          style={{ width: railCollapsed ? 48 : 220 }}
+          style={{ width: railCollapsed ? 52 : 224 }}
           className="hidden md:flex shrink-0 flex-col bg-[var(--bg-panel)] border-r border-[var(--border-hairline)] select-none instrument-panel-ease"
         >
-          <div className="flex-1 py-2 overflow-y-auto flex flex-col">
-            <div className="space-y-0.5">
+          <div className="flex-1 py-3 overflow-y-auto flex flex-col">
+            {!railCollapsed && (
+              <div className="px-3.5 pb-1.5 text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--ink-muted)]">
+                {t.navResearch}
+              </div>
+            )}
+            <div className="space-y-0.5 px-2">
               {PRIMARY_NAV.map((item) => {
                 const Icon = item.icon;
                 const active = activeView === item.id;
+                const label = t[item.labelKey];
                 return (
                   <button
                     key={item.id}
                     type="button"
-                    title={railCollapsed ? item.label : undefined}
+                    aria-current={active ? 'page' : undefined}
+                    title={railCollapsed ? label : undefined}
                     onClick={() => {
                       if (item.id === 'graph') setGraphFilterBroken(false);
                       setActiveView(item.id);
                     }}
-                    className={`relative w-full h-8 flex items-center gap-2.5 text-[13px] cursor-pointer instrument-ease ${
-                      railCollapsed ? 'justify-center px-0' : 'px-3.5'
+                    className={`relative w-full h-8 flex items-center gap-2.5 text-[13px] rounded-md cursor-pointer instrument-ease ${
+                      railCollapsed ? 'justify-center px-0' : 'px-2.5'
                     } ${
                       active
                         ? 'text-[var(--ink-primary)] font-medium bg-[var(--bg-hover)]'
                         : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]/60'
                     }`}
                   >
-                    {active && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute left-0 top-1 bottom-1 w-[2px] bg-[var(--ink-primary)]"
-                      />
-                    )}
                     <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />
                     {!railCollapsed && (
                       <>
-                        <span className="truncate flex-1 text-left">{item.label}</span>
+                        <span className="truncate flex-1 text-left">{label}</span>
                         {item.shortcut && (
-                          <span className="font-mono text-[11px] text-[var(--ink-muted)] shrink-0">
+                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
                             {item.shortcut}
                           </span>
                         )}
@@ -1046,55 +1465,90 @@ export default function App() {
               })}
             </div>
 
-            <div className="my-2.5 mx-3 border-t border-[var(--border-hairline)]" />
+            <div className="my-3 mx-3 border-t border-[var(--border-hairline)]" />
 
-            <div className="space-y-0.5">
+            {!railCollapsed && (
+              <div className="px-3.5 pb-1.5 text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--ink-muted)]">
+                {t.navOperations}
+              </div>
+            )}
+            <div className="space-y-0.5 px-2">
               {SECONDARY_NAV.map((item) => {
                 const Icon = item.icon;
                 const active = activeView === item.id;
+                const label = t[item.labelKey];
                 return (
                   <button
                     key={item.id}
                     type="button"
-                    title={railCollapsed ? item.label : undefined}
+                    aria-current={active ? 'page' : undefined}
+                    title={railCollapsed ? label : undefined}
                     onClick={() => setActiveView(item.id)}
-                    className={`relative w-full h-8 flex items-center gap-2.5 text-[13px] cursor-pointer instrument-ease ${
-                      railCollapsed ? 'justify-center px-0' : 'px-3.5'
+                    className={`relative w-full h-8 flex items-center gap-2.5 text-[13px] rounded-md cursor-pointer instrument-ease ${
+                      railCollapsed ? 'justify-center px-0' : 'px-2.5'
                     } ${
                       active
                         ? 'text-[var(--ink-primary)] font-medium bg-[var(--bg-hover)]'
                         : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]/60'
                     }`}
                   >
-                    {active && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute left-0 top-1 bottom-1 w-[2px] bg-[var(--ink-primary)]"
-                      />
-                    )}
                     <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />
-                    {!railCollapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
+                    {!railCollapsed && (
+                      <>
+                        <span className="truncate flex-1 text-left">{label}</span>
+                        {item.shortcut && (
+                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
+                            {item.shortcut}
+                          </span>
+                        )}
+                        {item.id === 'ledger' &&
+                          activeProject &&
+                          (() => {
+                            const unack = (activeProject.discardedBranches ?? []).filter(
+                              (e) => e.autoGenerated && !e.acknowledged
+                            ).length;
+                            if (unack === 0) return null;
+                            return (
+                              <span
+                                className="font-mono text-[10.5px] px-1.5 py-0.2 rounded-sm border shrink-0 tabular-nums"
+                                style={{
+                                  color: 'var(--status-stale)',
+                                  borderColor: 'var(--status-stale)',
+                                  backgroundColor: 'var(--status-stale-bg)',
+                                }}
+                                title={`${unack} unacknowledged drift alert${unack === 1 ? '' : 's'}`}
+                              >
+                                {unack}
+                              </span>
+                            );
+                          })()}
+                      </>
+                    )}
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Bottom Pinned: Sync dot + Co-Pilot + Collapse Toggle */}
-          <div className="border-t border-[var(--border-hairline)] py-2 space-y-1">
+          {/* Bottom Pinned: Install App + Co-Pilot + Sync + Collapse Toggle */}
+          <div className="border-t border-[var(--border-hairline)] py-2 px-2 space-y-1">
+            <div className={railCollapsed ? 'flex justify-center' : 'px-1'}>
+              <PWAInstallButton />
+            </div>
+
             <button
               type="button"
               onClick={() => setCopilotOpen((v) => !v)}
-              title="Toggle Co-Pilot (⌘/)"
-              className={`w-full h-8 flex items-center gap-2.5 text-[13px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer instrument-ease ${
-                railCollapsed ? 'justify-center px-0' : 'px-3.5'
+              title={`${t.navCopilot} (⌘/)`}
+              className={`w-full h-8 flex items-center gap-2.5 text-[13px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-md cursor-pointer instrument-ease ${
+                railCollapsed ? 'justify-center px-0' : 'px-2.5'
               }`}
             >
               <MessageSquare className="w-4 h-4 shrink-0" strokeWidth={1.6} />
               {!railCollapsed && (
                 <>
-                  <span className="flex-1 text-left">Co-Pilot</span>
-                  <span className="font-mono text-[11px] text-[var(--ink-muted)]">⌘/</span>
+                  <span className="flex-1 text-left">{t.navCopilot}</span>
+                  <span className="font-mono text-[10.5px] text-[var(--ink-muted)]">⌘/</span>
                 </>
               )}
             </button>
@@ -1147,7 +1601,12 @@ export default function App() {
         </aside>
 
         {/* Main Canvas */}
-        <main className="flex-1 min-w-0 h-full overflow-hidden bg-[var(--bg-canvas)]">
+        <main
+          id="main-content"
+          role="main"
+          tabIndex={-1}
+          className="flex-1 min-w-0 h-full overflow-hidden bg-[var(--bg-canvas)] focus:outline-none"
+        >
           {activeProject ? (
             <>
               {activeView === 'manuscript' && (
@@ -1202,38 +1661,92 @@ export default function App() {
                   onInspectNode={handleInspectNode}
                   onMultiverseUpdate={handleMultiverseUpdate}
                   busy={busy}
+                  plugins={allPlugins}
+                  enabledPluginIds={enabledPluginIds}
+                  onManagePlugins={() => setActiveView('marketplace')}
+                  onOpenDatasets={() => setActiveView('datasets')}
                 />
               )}
               {activeView === 'datasets' && (
                 <DatasetsView
                   project={activeProject}
                   onUploadClick={() => setUploadOpen(true)}
+                  onBatchUpload={handleUploadDataset}
                   onInspectNode={handleInspectNode}
                   onLookupConnector={handleLookupConnector}
+                  googleAccessToken={googleAccessToken}
+                  googleEmail={googleEmail}
+                  onConnectGoogle={handleGoogleLogin}
+                  onGoogleTokenExpired={handleGoogleTokenExpired}
+                  onNotify={showToast}
+                />
+              )}
+              {activeView === 'compliance' && (
+                <ComplianceView
+                  project={activeProject}
+                  user={user}
+                  onFetchAuditLogs={handleFetchAuditLogs}
+                  onExportGdprData={handleExportGdprData}
+                  onEraseAccount={handleEraseAccount}
+                  onNotify={showToast}
+                />
+              )}
+              {activeView === 'marketplace' && (
+                <MarketplaceView
+                  project={activeProject}
+                  plugins={allPlugins}
+                  enabledIds={enabledPluginIds}
+                  onTogglePlugin={handleTogglePlugin}
+                  onAddCustomPlugin={handleAddCustomPlugin}
+                  onRemoveCustomPlugin={handleRemoveCustomPlugin}
+                  onOpenVisuals={() => setActiveView('visuals')}
                 />
               )}
               {activeView === 'ledger' && (
                 <NegativeLedgerView
                   project={activeProject}
                   onArchiveNegativeResult={handleArchiveNegativeResult}
+                  onAcknowledgeAlert={handleAcknowledgeAlert}
+                  onLockBaseline={handleLockBaseline}
                   onInspectNode={handleInspectNode}
+                />
+              )}
+              {activeView === 'integrations' && (
+                <IntegrationsView
+                  project={activeProject}
+                  user={user}
+                  syncState={syncState}
+                  onOpenInvite={() => setInviteOpen(true)}
+                  onListApiKeys={handleListApiKeys}
+                  onCreateApiKey={handleCreateApiKey}
+                  onRevokeApiKey={handleRevokeApiKey}
                 />
               )}
             </>
           ) : (
             <div className="h-full flex items-center justify-center p-8">
-              <div className="max-w-sm text-center space-y-3 border border-[var(--border-hairline)] p-8 rounded-[2px] bg-[var(--bg-elevated)]">
+              <div className="max-w-sm text-center space-y-3 border border-[var(--border-hairline)] p-8 rounded-md bg-[var(--bg-elevated)]">
                 <h2 className="font-serif text-[22px] text-[var(--ink-primary)]">No studies archived</h2>
                 <p className="text-[13px] text-[var(--ink-muted)]">
-                  Initialize a research study to begin provenance tracking.
+                  Start with a ready-to-use template or initialize a blank research study.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setNewProjectOpen(true)}
-                  className="mt-2 px-4 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 rounded-[2px] cursor-pointer instrument-ease"
-                >
-                  Create First Study
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setTemplatesOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 rounded-md cursor-pointer instrument-ease"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Browse Templates
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewProjectOpen(true)}
+                    className="px-4 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] rounded-md cursor-pointer instrument-ease"
+                  >
+                    Create Blank Study
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1255,7 +1768,9 @@ export default function App() {
       {toast && (
         <div
           role="status"
-          className="fixed bottom-4 right-4 z-50 px-3.5 py-2 bg-[var(--bg-elevated)] text-[var(--ink-primary)] text-[12px] font-medium border border-[var(--border-strong)] rounded-[4px] max-w-[90vw]"
+          aria-live="polite"
+          aria-atomic="true"
+          className="fixed bottom-4 right-4 z-50 px-3.5 py-2 bg-[var(--bg-elevated)] text-[var(--ink-primary)] text-[12px] font-medium border border-[var(--border-strong)] rounded-md max-w-[90vw]"
         >
           {toast}
         </div>
@@ -1286,6 +1801,7 @@ export default function App() {
           setCopilotOpen(true);
         }}
         onExportReport={() => setReportOpen(true)}
+        onOpenTemplates={() => setTemplatesOpen(true)}
       />
 
       {/* Drawers & Modals */}
@@ -1315,6 +1831,11 @@ export default function App() {
         onClose={() => setNewProjectOpen(false)}
         onCreate={handleCreateProject}
       />
+      <OnboardingModal
+        open={templatesOpen}
+        onClose={() => setTemplatesOpen(false)}
+        onCreateFromTemplate={handleCreateFromTemplate}
+      />
       <AuthModal
         open={authOpen}
         onClose={() => setAuthOpen(false)}
@@ -1322,6 +1843,9 @@ export default function App() {
         onLogin={handleLogin}
         onRegister={handleRegister}
         onSwitchDemo={handleSwitchDemo}
+        onGoogleLogin={handleGoogleLogin}
+        onGoogleSignOut={handleGoogleSignOut}
+        googleEmail={googleEmail}
       />
     </div>
   );
