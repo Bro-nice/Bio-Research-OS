@@ -92,14 +92,31 @@ export function NotebookView({
   const [showNew, setShowNew] = useState(false);
 
   const workerRef = useRef<Worker | null>(null);
+  const watchdogRef = useRef<number | null>(null);
   const [runningCellId, setRunningCellId] = useState<string | null>(null);
   const [runtimeMessage, setRuntimeMessage] = useState('');
 
+  const clearWatchdog = () => {
+    if (watchdogRef.current !== null) {
+      window.clearTimeout(watchdogRef.current);
+      watchdogRef.current = null;
+    }
+  };
+
   useEffect(() => {
     return () => {
+      clearWatchdog();
       workerRef.current?.terminate();
     };
   }, []);
+
+  const cancelExecution = (reason = 'Execution cancelled by user.') => {
+    clearWatchdog();
+    workerRef.current?.terminate();
+    workerRef.current = null;
+    setRunningCellId(null);
+    setRuntimeMessage(reason);
+  };
 
   const getDraft = (cell: NotebookCell) =>
     drafts[cell.id] ?? { title: cell.title, code: cell.code, seed: cell.randomSeed ?? 42 };
@@ -121,6 +138,7 @@ export function NotebookView({
   };
 
   const executeInPyodide = (cellId: string, title: string, code: string, randomSeed: number) => {
+    clearWatchdog();
     setRunningCellId(cellId);
     setRuntimeMessage('Initializing isolated Pyodide CPython WASM worker…');
 
@@ -140,6 +158,7 @@ export function NotebookView({
         setRuntimeMessage(event.data.message);
         return;
       }
+      clearWatchdog();
       worker.removeEventListener('message', handleMsg);
       const res = event.data as PyodideRunResponse;
       setRunningCellId(null);
@@ -163,6 +182,10 @@ export function NotebookView({
     };
 
     worker.addEventListener('message', handleMsg);
+    watchdogRef.current = window.setTimeout(() => {
+      worker.removeEventListener('message', handleMsg);
+      cancelExecution('Execution timed out after 45s. Isolated Pyodide worker terminated.');
+    }, 45_000);
     worker.postMessage({
       id: reqId,
       code,
@@ -213,8 +236,17 @@ export function NotebookView({
       </header>
 
       {runtimeMessage && (
-        <div className="px-4 py-2.5 bg-[var(--bg-panel)] border border-[var(--border-strong)] rounded-[2px] text-[12px] font-mono text-[var(--ink-primary)]">
-          {runtimeMessage}
+        <div className="px-4 py-2.5 bg-[var(--bg-panel)] border border-[var(--border-strong)] rounded-[2px] text-[12px] font-mono text-[var(--ink-primary)] flex items-center justify-between gap-3">
+          <span>{runtimeMessage}</span>
+          {runningCellId && (
+            <button
+              type="button"
+              onClick={() => cancelExecution()}
+              className="px-2 py-0.5 text-[11px] font-sans font-medium border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--ink-primary)] rounded-[2px] cursor-pointer shrink-0"
+            >
+              Cancel Run
+            </button>
+          )}
         </div>
       )}
 

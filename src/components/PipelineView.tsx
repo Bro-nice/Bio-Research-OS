@@ -1,15 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, Copy, Cpu, Download, Package, Play, Save, Terminal, Upload } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  Download,
+  Package,
+  Play,
+  Save,
+  ShieldAlert,
+  Terminal,
+  Upload,
+} from 'lucide-react';
 import {
   generateNextflowConfig,
   generateNextflowRunCommand,
   generateNextflowSamplesheet,
   type NextflowTargetProfile,
 } from '../lib/bioinformatics';
+import { runStatisticalGuardrails, type GuardrailFixAction } from '../lib/bioGuardrails';
 import { buildContainerBundleZip, generateContainerBundleFiles } from '../lib/containerize';
 import { selectProjectStats } from '../lib/selectors';
-import type { PipelineRun, ResearchProject } from '../lib/types';
+import type { PipelineRun, ResearchProject, StatisticalMethod } from '../lib/types';
 import type { BiowasmRunResponse, BiowasmTool, WasmCapabilities } from '../workers/biowasmWorker';
+import { ReproDiffView } from './ReproDiffView';
 
 interface PipelineViewProps {
   project: ResearchProject;
@@ -22,6 +38,11 @@ interface PipelineViewProps {
   onSaveYaml: (pipeId: string, yaml: string) => Promise<void>;
   onIngestClientRun: (payload: Record<string, unknown>) => Promise<void>;
   onInspectNode: (nodeId: string) => void;
+  onMultiverseUpdate?: (payload: {
+    statMethod: StatisticalMethod;
+    excludedReplicates: string[];
+  }) => Promise<void>;
+  onOpenDatasets?: () => void;
   busy: boolean;
 }
 
@@ -46,12 +67,14 @@ export function PipelineView({
   onSaveYaml,
   onIngestClientRun,
   onInspectNode,
+  onMultiverseUpdate,
+  onOpenDatasets,
   busy,
 }: PipelineViewProps) {
   const pipe = project.pipelines[0];
   const stats = selectProjectStats(project);
 
-  const [editorMode, setEditorMode] = useState<'dag' | 'yaml' | 'nextflow' | 'container'>('dag');
+  const [editorMode, setEditorMode] = useState<'dag' | 'diff' | 'yaml' | 'nextflow' | 'container'>('dag');
   const [containerFileTab, setContainerFileTab] = useState<'dockerfile' | 'singularity' | 'conda' | 'reproduce'>('dockerfile');
   const [exportingContainer, setExportingContainer] = useState(false);
   const [nfProfile, setNfProfile] = useState<NextflowTargetProfile>('all');
@@ -72,11 +95,19 @@ export function PipelineView({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
+  const wasmWatchdogRef = useRef<number | null>(null);
   const [selectedTool, setSelectedTool] = useState<BiowasmTool>('seqtk');
   const [wasmCaps, setWasmCaps] = useState<WasmCapabilities | null>(null);
   const [wasmBusy, setWasmBusy] = useState(false);
   const [wasmProgress, setWasmProgress] = useState('');
   const [wasmResult, setWasmResult] = useState<BiowasmRunResponse | null>(null);
+
+  const clearWasmWatchdog = () => {
+    if (wasmWatchdogRef.current !== null) {
+      window.clearTimeout(wasmWatchdogRef.current);
+      wasmWatchdogRef.current = null;
+    }
+  };
 
   useEffect(() => {
     setYamlDraft(pipe?.yaml ?? '');
@@ -105,6 +136,7 @@ export function PipelineView({
       worker.postMessage({ type: 'probe' });
       return () => {
         mounted = false;
+        clearWasmWatchdog();
         worker.removeEventListener('message', onProbe);
         worker.terminate();
         workerRef.current = null;
@@ -113,6 +145,37 @@ export function PipelineView({
       return undefined;
     }
   }, []);
+
+  const guardrails = runStatisticalGuardrails(project, project.degResults, {
+    lfcThreshold,
+    padjThreshold,
+  });
+
+  const handleApplyGuardrailFix = async (action: GuardrailFixAction) => {
+    if (action.type === 'open_datasets') {
+      onOpenDatasets?.();
+      return;
+    }
+    if (action.type === 'set_thresholds') {
+      setLfcThreshold(action.lfcThreshold);
+      setPadjThreshold(action.padjThreshold);
+      return;
+    }
+    if (action.type === 'switch_method' && onMultiverseUpdate) {
+      await onMultiverseUpdate({
+        statMethod: action.method,
+        excludedReplicates: project.excludedReplicates ?? [],
+      });
+      return;
+    }
+    if (action.type === 'exclude_replicate' && onMultiverseUpdate) {
+      const next = Array.from(new Set([...(project.excludedReplicates ?? []), action.replicateId]));
+      await onMultiverseUpdate({
+        statMethod: project.statMethod ?? 'welch_log2cpm',
+        excludedReplicates: next,
+      });
+    }
+  };
 
   const activeRun: PipelineRun | undefined =
     project.pipelineRuns.find((r) => r.id === selectedRunId) ?? project.pipelineRuns[0];
@@ -221,7 +284,15 @@ export function PipelineView({
         });
       }
     };
+    clearWasmWatchdog();
     worker.addEventListener('message', onMsg);
+    wasmWatchdogRef.current = window.setTimeout(() => {
+      worker.removeEventListener('message', onMsg);
+      worker.terminate();
+      workerRef.current = null;
+      setWasmBusy(false);
+      setWasmProgress('Biowasm worker timed out after 45s and was terminated.');
+    }, 45_000);
     worker.postMessage({ id: reqId, fileName, fileFormat, tool, content });
   };
 
@@ -268,6 +339,7 @@ export function PipelineView({
             {(
               [
                 ['dag', 'Stage Rail'],
+                ['diff', 'Diff'],
                 ['yaml', 'YAML Spec'],
                 ['nextflow', 'nf-core'],
                 ['container', 'Container'],
@@ -383,8 +455,59 @@ export function PipelineView({
         </label>
       </section>
 
-      {/* Primary View: Horizontal Stage Rail / YAML Spec / nf-core */}
-      {editorMode === 'dag' ? (
+      {/* Guided Statistical Guardrails Pre-Flight Strip */}
+      <section className="space-y-2" aria-label="Pre-flight statistical guardrails">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+          {guardrails.map((g) => (
+            <div
+              key={g.id}
+              className="px-3.5 py-2.5 border rounded-[2px] bg-[var(--bg-elevated)] flex items-start justify-between gap-3 text-[12px]"
+              style={{
+                borderColor:
+                  g.severity === 'critical'
+                    ? 'var(--status-invalid)'
+                    : g.severity === 'warning'
+                      ? 'var(--status-stale)'
+                      : 'var(--border-hairline)',
+              }}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                {g.severity === 'critical' ? (
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--status-invalid)' }} />
+                ) : g.severity === 'warning' ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--status-stale)' }} />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--status-valid)' }} />
+                )}
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-medium text-[var(--ink-primary)] flex items-center gap-2">
+                    <span>{g.title}</span>
+                    {g.metric && (
+                      <span className="font-mono text-[11px] text-[var(--ink-muted)]">{g.metric}</span>
+                    )}
+                  </div>
+                  <p className="text-[var(--ink-secondary)] leading-snug">{g.explanation}</p>
+                </div>
+              </div>
+              {g.fixLabel && g.fixAction && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleApplyGuardrailFix(g.fixAction!)}
+                  className="px-2.5 py-1 text-[11px] font-medium border border-[var(--border-strong)] bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] text-[var(--ink-primary)] rounded-[2px] shrink-0 cursor-pointer disabled:opacity-40"
+                >
+                  {g.fixLabel}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Primary View: Horizontal Stage Rail / Diff / YAML Spec / nf-core */}
+      {editorMode === 'diff' ? (
+        <ReproDiffView project={project} />
+      ) : editorMode === 'dag' ? (
         <section className="space-y-6">
           <div className="flex flex-col lg:flex-row lg:items-stretch gap-3">
             {pipe.steps.map((step, idx) => {

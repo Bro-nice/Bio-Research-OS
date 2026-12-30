@@ -15,6 +15,7 @@ import {
   generateNextflowRunCommand,
   generateNextflowSamplesheet,
   getAvailableReplicateIds,
+  jacobiEigenSymmetric,
   parseCountMatrixCsv,
   parsePipelineYaml,
   reverseComplement,
@@ -24,6 +25,16 @@ import {
   serializeDegCsv,
   serializePipelineYaml,
 } from './bioinformatics';
+import { runStatisticalGuardrails } from './bioGuardrails';
+import { buildPublicationBundleHtml } from './publicationBundle';
+import { computeReproDiff, diffTextLines } from './reproDiff';
+import { BioEngineJobQueue } from '../server/jobQueue';
+import { SlidingWindowRateLimiter } from '../server/middleware';
+import {
+  sanitizeObjectFileName,
+  signPresignedS3Url,
+  validateProjectObjectKey,
+} from '../server/objectStorage';
 import { DatabaseSync } from 'node:sqlite';
 import { ApiKeyStore, sanitizeApiKeyScopes } from './apiKeys';
 import { ImmutableAuditLogStore } from './auditLog';
@@ -31,6 +42,7 @@ import { buildConnectorLookupUrl, sanitizeConnectorQuery } from './bioConnectors
 import { buildContainerBundleZip, generateContainerBundleFiles } from './containerize';
 import { decryptPayloadE2EE, encryptPayloadE2EE, isE2EEEnvelope } from './e2ee';
 import { BUILTIN_PLUGINS } from './plugins';
+import { computePcaLabelLayout } from './pcaLayout';
 import { STUDY_TEMPLATES } from './templates';
 import {
   analyzeProjectDrift,
@@ -583,13 +595,13 @@ test('ImmutableAuditLogStore maintains SHA-256 hash chain and blocks UPDATE/DELE
     assert.equal(store.listByActor('usr-1').length, 1);
     store.close();
 
-    // Direct SQLite UPDATE and DELETE must be blocked by database triggers
+    // Direct SQLite UPDATE and DELETE must be blocked by database triggers on audit_logs
     const rawDb = new DatabaseSync(path.join(tmpDir, 'audit.sqlite'));
     assert.throws(() => {
-      rawDb.exec("UPDATE audit_entries SET detail = 'tampered' WHERE seq = 1;");
+      rawDb.exec("UPDATE audit_logs SET detail = 'tampered' WHERE seq = 1;");
     });
     assert.throws(() => {
-      rawDb.exec('DELETE FROM audit_entries WHERE seq = 1;');
+      rawDb.exec('DELETE FROM audit_logs WHERE seq = 1;');
     });
     rawDb.close();
   } finally {
@@ -711,6 +723,292 @@ test('serializeDegCsv and serializeEnrichmentCsv neutralize CSV formula injectio
     assert.ok(enrichedCsv.includes("'+HYPERLINK("));
   }
 });
+
+test('computePcaLabelLayout avoids all overlaps deterministically for clustered and coincident replicates', () => {
+  const bounds = { minX: 60, maxX: 490, minY: 24, maxY: 242 };
+  const clustered = [
+    { id: 'ctrl_1', group: 'Control' as const, ax: 140, ay: 120 },
+    { id: 'ctrl_2', group: 'Control' as const, ax: 142, ay: 121 },
+    { id: 'ctrl_3', group: 'Control' as const, ax: 140, ay: 120 },
+    { id: 'trt_1', group: 'Treated' as const, ax: 390, ay: 118 },
+    { id: 'trt_2', group: 'Treated' as const, ax: 391, ay: 119 },
+    { id: 'trt_3', group: 'Treated' as const, ax: 390, ay: 118 },
+  ];
+
+  const run1 = computePcaLabelLayout(clustered, bounds, 6.5);
+  const run2 = computePcaLabelLayout(clustered, bounds, 6.5);
+  assert.deepEqual(run1, run2, 'Layout must be deterministic');
+  assert.equal(run1.length, 6);
+
+  for (let i = 0; i < run1.length; i += 1) {
+    const a = run1[i];
+    assert.ok(a.lx - a.width / 2 >= bounds.minX - 0.1);
+    assert.ok(a.lx + a.width / 2 <= bounds.maxX + 0.1);
+    assert.ok(a.ly - a.height / 2 >= bounds.minY - 0.1);
+    assert.ok(a.ly + a.height / 2 <= bounds.maxY + 0.1);
+    for (let j = i + 1; j < run1.length; j += 1) {
+      const b = run1[j];
+      const overlapX = (a.width + b.width) / 2 - Math.abs(a.lx - b.lx);
+      const overlapY = (a.height + b.height) / 2 - Math.abs(a.ly - b.ly);
+      assert.ok(
+        !(overlapX > 0 && overlapY > 0),
+        `Labels ${a.id} and ${b.id} overlap (${overlapX.toFixed(1)}×${overlapY.toFixed(1)})`
+      );
+    }
+  }
+});
+
+test('stripPiiForExternalApi redacts comprehensive PII/PHI while preserving gene symbols', () => {
+  const input = [
+    'Patient: John Doe, DOB: 03/14/1982, MRN-994821, Encounter #ENC-44210.',
+    'Email jane.smith@hospital.org, SSN 123-45-6789, phone (415) 555-0199.',
+    'Address: 742 Evergreen Terrace, source IP 10.24.18.7.',
+    'Clinical note: EGFR (+2.4 log2FC) and DUSP6 (-2.1 log2FC) in TP53-mutant cells.',
+  ].join(' ');
+  const { scrubbed, redactions } = stripPiiForExternalApi(input);
+
+  assert.ok(!scrubbed.includes('John Doe'));
+  assert.ok(!scrubbed.includes('03/14/1982'));
+  assert.ok(!scrubbed.includes('MRN-994821'));
+  assert.ok(!scrubbed.includes('ENC-44210'));
+  assert.ok(!scrubbed.includes('jane.smith@hospital.org'));
+  assert.ok(!scrubbed.includes('123-45-6789'));
+  assert.ok(!scrubbed.includes('555-0199'));
+  assert.ok(!scrubbed.includes('742 Evergreen Terrace'));
+  assert.ok(!scrubbed.includes('10.24.18.7'));
+
+  // Scientific gene identifiers MUST survive untouched
+  assert.ok(scrubbed.includes('EGFR'));
+  assert.ok(scrubbed.includes('DUSP6'));
+  assert.ok(scrubbed.includes('TP53'));
+  assert.ok(redactions.length >= 7);
+});
+
+test('canDeleteNode enforces immutability on project, task, result, and immutable nodes', () => {
+  const project = createSeedProjects()[0];
+  const projectNode = project.nodes.find((n) => n.type === 'project')!;
+  const taskNode = project.nodes.find((n) => n.type === 'task')!;
+  const resultNode = project.nodes.find((n) => n.type === 'result')!;
+  const claimNode = project.nodes.find((n) => n.type === 'claim')!;
+
+  assert.equal(canDeleteNode(projectNode).allowed, false);
+  assert.equal(canDeleteNode(taskNode).allowed, false);
+  assert.equal(canDeleteNode(resultNode).allowed, false);
+  assert.equal(canDeleteNode(claimNode).allowed, true);
+});
+
+test('SlidingWindowRateLimiter enforces maxRequests and resets after window expiry', () => {
+  const limiter = new SlidingWindowRateLimiter(3, 10_000);
+  const t0 = 1_000_000;
+  assert.equal(limiter.check('ip:1', t0).allowed, true);
+  assert.equal(limiter.check('ip:1', t0 + 100).allowed, true);
+  assert.equal(limiter.check('ip:1', t0 + 200).allowed, true);
+  const blocked = limiter.check('ip:1', t0 + 300);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.remaining, 0);
+  // After window expires, requests are allowed again
+  assert.equal(limiter.check('ip:1', t0 + 10_500).allowed, true);
+});
+
+test('objectStorage helpers block path traversal, enforce genomic extensions, and sign SigV4 URLs', () => {
+  assert.equal(sanitizeObjectFileName('../../..///.hidden_sample.fastq').safeName, 'hidden_sample.fastq');
+  assert.throws(() => sanitizeObjectFileName('payload.exe'));
+  assert.throws(() => validateProjectObjectKey('PRJ-1', 'projects/PRJ-2/file.fastq'));
+  assert.throws(() => validateProjectObjectKey('PRJ-1', 'projects/PRJ-1/../PRJ-2/file.fastq'));
+  assert.equal(
+    validateProjectObjectKey('PRJ-1', 'projects/PRJ-1/abc-sample.h5ad'),
+    'projects/PRJ-1/abc-sample.h5ad'
+  );
+
+  const signed = signPresignedS3Url({
+    config: {
+      provider: 's3',
+      endpoint: 'http://localhost:9000',
+      bucket: 'bioos-genomics',
+      region: 'us-east-1',
+      accessKeyId: 'testkey',
+      secretAccessKey: 'testsecret',
+    },
+    method: 'PUT',
+    objectKey: 'projects/PRJ-1/sample.fastq',
+    expiresInSeconds: 900,
+    contentType: 'text/plain',
+    now: new Date('2026-01-01T00:00:00.000Z'),
+  });
+  assert.ok(signed.url.includes('X-Amz-Algorithm=AWS4-HMAC-SHA256'));
+  assert.ok(signed.url.includes('X-Amz-Signature='));
+  assert.equal(signed.requiredHeaders['Content-Type'], 'text/plain');
+});
+
+test('BioEngineJobQueue deduplicates idempotency keys, retries transient failures, and supports cancellation', async () => {
+  let calls = 0;
+  const queue = new BioEngineJobQueue(async (_job, ctx) => {
+    calls += 1;
+    if (calls === 1) throw new Error('transient 503');
+    ctx.reportProgress(50, 'halfway');
+    return { ok: true };
+  });
+
+  const first = queue.enqueue({
+    projectId: 'PRJ-1',
+    actorId: 'usr-1',
+    kind: 'pydeseq2_deg',
+    payload: { rows: [] },
+    idempotencyKey: 'idem-key-1',
+  });
+  const dup = queue.enqueue({
+    projectId: 'PRJ-1',
+    actorId: 'usr-1',
+    kind: 'pydeseq2_deg',
+    payload: { rows: [] },
+    idempotencyKey: 'idem-key-1',
+  });
+  assert.equal(first.deduplicated, false);
+  assert.equal(dup.deduplicated, true);
+  assert.equal(dup.job.id, first.job.id);
+
+  // Wait for retry completion
+  await new Promise((r) => setTimeout(r, 450));
+  const done = queue.get(first.job.id);
+  assert.equal(done?.status, 'completed');
+  assert.equal(done?.attempts, 2);
+});
+
+test('runStatisticalGuardrails detects low replicates, negative/non-integer counts, dropout, and batch confounding', () => {
+  const project = createSeedProjects()[0];
+  const lowRepRows = runDifferentialQuantification(
+    [
+      { gene: 'G1', chromosome: 'chr1', pathway: 'P', controlCounts: [10, 12], treatedCounts: [100, 110] },
+      { gene: 'G2', chromosome: 'chr1', pathway: 'P', controlCounts: [50, 50], treatedCounts: [50, 50] },
+    ],
+    {}
+  );
+  const lowRepChecks = runStatisticalGuardrails({ ...project, excludedReplicates: [] }, lowRepRows);
+  assert.ok(lowRepChecks.some((c) => c.id === 'replicates-low'));
+  assert.ok(lowRepChecks.some((c) => c.id === 'zero-variance-genes'));
+
+  const floatRows = [
+    {
+      ...lowRepRows[0],
+      controlCounts: [10.45, 12.78, 11.12],
+      treatedCounts: [45.32, 48.91, 47.05],
+    },
+  ];
+  const floatChecks = runStatisticalGuardrails(
+    { datasets: [], statMethod: 'welch_log2cpm', excludedReplicates: [] },
+    floatRows
+  );
+  assert.ok(floatChecks.some((c) => c.id === 'non-integer-counts'));
+
+  const negChecks = runStatisticalGuardrails(
+    { datasets: [], statMethod: 'welch_log2cpm', excludedReplicates: [] },
+    [{ ...floatRows[0], controlCounts: [-5, 10, 12] }]
+  );
+  assert.ok(negChecks.some((c) => c.id === 'negative-counts'));
+
+  const batchProject = {
+    datasets: [
+      {
+        ...project.datasets[0],
+        format: 'csv' as const,
+        rawContent: 'gene,ctrl_batch1_1,ctrl_batch1_2,trt_batch2_1,trt_batch2_2\nG1,10,12,100,110',
+      },
+    ],
+    statMethod: 'welch_log2cpm' as const,
+    excludedReplicates: [],
+  };
+  const batchChecks = runStatisticalGuardrails(batchProject, lowRepRows);
+  assert.ok(batchChecks.some((c) => c.id === 'batch-confounded'));
+
+  const dropoutRows = [
+    { ...lowRepRows[0], gene: 'A', controlCounts: [1000, 1000, 0], treatedCounts: [1000, 1000, 1000] },
+    { ...lowRepRows[0], gene: 'B', controlCounts: [1000, 1000, 0], treatedCounts: [1000, 1000, 1000] },
+    { ...lowRepRows[0], gene: 'C', controlCounts: [1000, 1000, 10], treatedCounts: [1000, 1000, 1000] },
+  ];
+  const dropoutChecks = runStatisticalGuardrails(
+    { datasets: [], statMethod: 'welch_log2cpm', excludedReplicates: [] },
+    dropoutRows
+  );
+  assert.ok(dropoutChecks.some((c) => c.id === 'sample-dropout-ctrl_3'));
+});
+
+test('computeReproDiff detects parameter deltas, flipped genes, and text line diffs', () => {
+  const project = createSeedProjects()[0];
+  const baseRun = project.pipelineRuns[0];
+  const baseRows = baseRun.degRows ?? [];
+  assert.ok(baseRows.length > 0);
+  const altRun = {
+    ...baseRun,
+    id: 'RUN-ALT',
+    statMethod: 'wilcoxon_ranksum' as const,
+    degRows: baseRows.map((r, i) =>
+      i === 0 ? { ...r, regulation: 'NS' as const, log2FoldChange: 0.4, padj: 0.35 } : r
+    ),
+  };
+  const diff = computeReproDiff(baseRun, altRun, project);
+  assert.ok(diff.paramDeltas.some((d) => d.key === 'statMethod'));
+  assert.equal(diff.flippedGenes.length, 1);
+  assert.equal(diff.flippedGenes[0].gene, baseRows[0].gene);
+
+  const lines = diffTextLines('a = 1\nb = 2', 'a = 1\nb = 3');
+  assert.ok(lines.some((l) => l.kind === 'removed' && l.text === 'b = 2'));
+  assert.ok(lines.some((l) => l.kind === 'added' && l.text === 'b = 3'));
+});
+
+test('buildPublicationBundleHtml embeds inline SVG figures, formulas, ledger, provenance JSON, and escapes XSS', () => {
+  const project = createSeedProjects()[0];
+  const xssProject = {
+    ...project,
+    title: 'KRAS Study <script>alert(1)</script>',
+  };
+  const html = buildPublicationBundleHtml(xssProject);
+  assert.ok(!html.includes('<script>alert(1)</script>'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(html.includes('<svg viewBox='));
+  assert.ok(html.includes('Exact Statistical Formulas'));
+  assert.ok(html.includes('Negative-Result'));
+  assert.ok(html.includes('bioos-provenance-v1'));
+  assert.ok(html.includes('id="bioos-provenance-json"'));
+});
+
+test('jacobiEigenSymmetric satisfies exact orthogonality V^T V = I and math edge cases avoid NaN', () => {
+  const sym = [
+    [4, 1, -2],
+    [1, 3, 0],
+    [-2, 0, 5],
+  ];
+  const { eigenvalues, eigenvectors } = jacobiEigenSymmetric(sym);
+  assert.equal(eigenvalues.length, 3);
+  for (let i = 0; i < 3; i += 1) {
+    for (let j = 0; j < 3; j += 1) {
+      const dot = eigenvectors[i].reduce((acc, v, k) => acc + v * eigenvectors[j][k], 0);
+      assert.ok(Math.abs(dot - (i === j ? 1 : 0)) < 1e-10, `V^T V [${i},${j}] = ${dot}`);
+    }
+  }
+  const trace = sym[0][0] + sym[1][1] + sym[2][2];
+  const eigSum = eigenvalues.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(eigSum - trace) < 1e-10);
+
+  // Welch/Student exact identity checks: df=1 (Cauchy) and df=2
+  assert.ok(Math.abs(exactStudentTwoSidedPValue(1, 1) - 0.5) < 1e-6);
+  assert.ok(Math.abs(exactStudentTwoSidedPValue(0, 2) - 1.0) < 1e-6);
+
+  // Empty, single-gene, all-zero, NaN, and extreme-outlier matrices never yield NaN/Infinity
+  assert.deepEqual(runDifferentialQuantification([], {}), []);
+  const edge = runDifferentialQuantification(
+    [
+      { gene: 'ZERO', chromosome: 'chr1', pathway: 'P', controlCounts: [0, 0, 0], treatedCounts: [0, 0, 0] },
+      { gene: 'NAN', chromosome: 'chr1', pathway: 'P', controlCounts: [Number.NaN, 10, 12], treatedCounts: [100, 120, 1e9] },
+    ],
+    {}
+  );
+  for (const r of edge) {
+    assert.ok(Number.isFinite(r.log2FoldChange));
+    assert.ok(Number.isFinite(r.pValue) && r.pValue >= 0 && r.pValue <= 1);
+    assert.ok(Number.isFinite(r.padj) && r.padj >= 0 && r.padj <= 1);
+  }
+});
+
 
 
 

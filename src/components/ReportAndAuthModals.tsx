@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Check, CheckCircle2, Copy, Download, FileCode2, Globe, Package, Printer, X } from 'lucide-react';
+import { buildPublicationBundleHtml } from '../lib/publicationBundle';
 import { buildProjectReportMarkdown } from '../lib/reportGenerator';
 import { buildRoCrateZip } from '../lib/roCrateExport';
 import {
@@ -9,7 +10,7 @@ import {
 } from '../lib/semanticExport';
 import type { AuthUser, ResearchProject } from '../lib/types';
 
-type ExportPreviewTab = 'html' | 'markdown' | 'jsonld' | 'turtle';
+type ExportPreviewTab = 'publication' | 'html' | 'markdown' | 'jsonld' | 'turtle';
 
 function triggerDownload(content: string, filename: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
@@ -33,11 +34,12 @@ export function ReportModal({
   project: ResearchProject;
 }) {
   const [exportingCrate, setExportingCrate] = useState(false);
-  const [tab, setTab] = useState<ExportPreviewTab>('html');
+  const [tab, setTab] = useState<ExportPreviewTab>('publication');
 
   const exports = useMemo(() => {
     if (!open) return null;
     return {
+      publication: buildPublicationBundleHtml(project),
       report: buildProjectReportMarkdown(project),
       html: buildInteractiveHtmlExport(project),
       jsonld: JSON.stringify(buildJsonLdExport(project), null, 2),
@@ -102,6 +104,7 @@ export function ReportModal({
         <div className="px-5 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)]/60 flex flex-wrap items-center gap-1.5">
           {(
             [
+              { id: 'publication', label: 'Publication Bundle (HTML/PDF)' },
               { id: 'html', label: 'Living HTML (Interactive Graph)' },
               { id: 'jsonld', label: 'JSON-LD (PROV-O)' },
               { id: 'turtle', label: 'RDF Turtle (.ttl)' },
@@ -124,7 +127,14 @@ export function ReportModal({
         </div>
 
         <div className="flex-1 min-h-[340px] overflow-y-auto bg-[var(--bg-canvas)]">
-          {tab === 'html' ? (
+          {tab === 'publication' ? (
+            <iframe
+              title="Publication Bundle Preview"
+              sandbox="allow-scripts allow-modals"
+              srcDoc={exports.publication}
+              className="w-full h-[56vh] border-0 bg-white"
+            />
+          ) : tab === 'html' ? (
             <iframe
               title="Interactive Living Manuscript Preview"
               sandbox="allow-scripts"
@@ -185,6 +195,16 @@ export function ReportModal({
           >
             <Download className="w-3.5 h-3.5" />
             Markdown
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              triggerDownload(exports.publication, `${slug}_publication_bundle.html`, 'text/html;charset=utf-8')
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] rounded-[2px] instrument-ease cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Publication Bundle
           </button>
           <button
             type="button"

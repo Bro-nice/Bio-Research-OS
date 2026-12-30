@@ -1,8 +1,27 @@
 node_modules/
 build/
 dist/
+dev-dist/
 coverage/
 .DS_Store
 *.log
+
+# Local environment & secrets (keep .env.example template only)
 .env*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+service-account*.json
+
+# Local runtime databases, audit ledgers, and API key stores
+.data/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
+# Local AI Studio workspace metadata
+.aistudio/

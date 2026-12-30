@@ -152,14 +152,252 @@ export class SqliteWalRepository implements ProjectRepository {
   }
 }
 
-export function createRepository(dataDir: string): ProjectRepository {
-  const databaseUrl = process.env.DATABASE_URL?.trim();
-  if (databaseUrl && /^postgres(ql)?:\/\//i.test(databaseUrl)) {
-    throw new Error(
-      'PostgreSQL DATABASE_URL detected, but this runtime ships zero-infra SQLite WAL mode. ' +
-        'Deploy with services/bio-engine/docker-compose.yml and bind the pg adapter, or unset DATABASE_URL for local SQLite WAL.'
+export interface AsyncProjectRepository {
+  init(): Promise<void>;
+  healthCheck(): Promise<{ ok: boolean; latencyMs: number; error?: string }>;
+  listUsers(): Promise<StoredUser[]>;
+  findUserByEmail(email: string): Promise<StoredUser | undefined>;
+  findUserById(id: string): Promise<StoredUser | undefined>;
+  saveUser(user: StoredUser): Promise<void>;
+  listProjects(): Promise<ResearchProject[]>;
+  findProjectById(id: string): Promise<ResearchProject | undefined>;
+  findProjectByInviteToken(token: string): Promise<ResearchProject | undefined>;
+  saveProject(project: ResearchProject): Promise<void>;
+  replaceAll(users: StoredUser[], projects: ResearchProject[]): Promise<void>;
+  getBackendName(): string;
+  close(): Promise<void>;
+}
+
+/**
+ * Production PostgreSQL 16 repository backed by node-postgres (pg) connection pool.
+ * Every query is strictly parameterized ($1..$n) and schema migrations run idempotently.
+ */
+export class PostgresRepository implements AsyncProjectRepository {
+  private pool: import('pg').Pool | null = null;
+  private readonly connectionString: string;
+
+  constructor(connectionString: string) {
+    this.connectionString = connectionString;
+  }
+
+  private async getPool(): Promise<import('pg').Pool> {
+    if (this.pool) return this.pool;
+    const { Pool } = await import('pg');
+    this.pool = new Pool({
+      connectionString: this.connectionString,
+      max: Math.max(2, Number(process.env.PG_POOL_MAX || 20)),
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5_000,
+      ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: true } : undefined,
+    });
+    return this.pool;
+  }
+
+  async init(): Promise<void> {
+    const pool = await this.getPool();
+    const migrationPath = path.resolve(process.cwd(), 'src/server/migrations/001_initial.sql');
+    if (fs.existsSync(migrationPath)) {
+      const sql = fs.readFileSync(migrationPath, 'utf8');
+      await pool.query(sql);
+    }
+  }
+
+  async healthCheck(): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+    const start = performance.now();
+    try {
+      const pool = await this.getPool();
+      await pool.query('SELECT 1');
+      return { ok: true, latencyMs: Number((performance.now() - start).toFixed(2)) };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Number((performance.now() - start).toFixed(2)),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  getBackendName(): string {
+    return 'postgresql-16';
+  }
+
+  async listUsers(): Promise<StoredUser[]> {
+    const pool = await this.getPool();
+    const res = await pool.query<{ payload: StoredUser }>('SELECT payload FROM users ORDER BY updated_at ASC');
+    return res.rows.map((r) => r.payload);
+  }
+
+  async findUserByEmail(email: string): Promise<StoredUser | undefined> {
+    const pool = await this.getPool();
+    const res = await pool.query<{ payload: StoredUser }>(
+      'SELECT payload FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+      [email]
+    );
+    return res.rows[0]?.payload;
+  }
+
+  async findUserById(id: string): Promise<StoredUser | undefined> {
+    const pool = await this.getPool();
+    const res = await pool.query<{ payload: StoredUser }>(
+      'SELECT payload FROM users WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    return res.rows[0]?.payload;
+  }
+
+  async saveUser(user: StoredUser): Promise<void> {
+    const pool = await this.getPool();
+    await pool.query(
+      `INSERT INTO users (id, email, role, payload, updated_at)
+       VALUES ($1, $2, $3, $4::jsonb, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         email = EXCLUDED.email,
+         role = EXCLUDED.role,
+         payload = EXCLUDED.payload,
+         updated_at = NOW()`,
+      [user.id, user.email.toLowerCase(), user.role, JSON.stringify(user)]
     );
   }
+
+  async listProjects(): Promise<ResearchProject[]> {
+    const pool = await this.getPool();
+    const res = await pool.query<{ payload: ResearchProject }>(
+      'SELECT payload FROM projects ORDER BY updated_at DESC'
+    );
+    return res.rows.map((r) => r.payload);
+  }
+
+  async findProjectById(id: string): Promise<ResearchProject | undefined> {
+    const pool = await this.getPool();
+    const res = await pool.query<{ payload: ResearchProject }>(
+      'SELECT payload FROM projects WHERE id = $1 LIMIT 1',
+      [id]
+    );
+    return res.rows[0]?.payload;
+  }
+
+  async findProjectByInviteToken(token: string): Promise<ResearchProject | undefined> {
+    const pool = await this.getPool();
+    const res = await pool.query<{ payload: ResearchProject }>(
+      'SELECT payload FROM projects WHERE invite_token = $1 LIMIT 1',
+      [token]
+    );
+    return res.rows[0]?.payload;
+  }
+
+  async saveProject(project: ResearchProject): Promise<void> {
+    const pool = await this.getPool();
+    await pool.query(
+      `INSERT INTO projects (id, owner_id, invite_token, is_demo_fixture, payload, updated_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+       ON CONFLICT (id) DO UPDATE SET
+         owner_id = EXCLUDED.owner_id,
+         invite_token = EXCLUDED.invite_token,
+         is_demo_fixture = EXCLUDED.is_demo_fixture,
+         payload = EXCLUDED.payload,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        project.id,
+        project.ownerId,
+        project.inviteToken,
+        Boolean(project.isDemoFixture),
+        JSON.stringify(project),
+        project.updatedAt,
+      ]
+    );
+  }
+
+  async replaceAll(users: StoredUser[], projects: ResearchProject[]): Promise<void> {
+    const pool = await this.getPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM projects');
+      await client.query('DELETE FROM users');
+      for (const u of users) {
+        await client.query(
+          'INSERT INTO users (id, email, role, payload, updated_at) VALUES ($1, $2, $3, $4::jsonb, NOW())',
+          [u.id, u.email.toLowerCase(), u.role, JSON.stringify(u)]
+        );
+      }
+      for (const p of projects) {
+        await client.query(
+          `INSERT INTO projects (id, owner_id, invite_token, is_demo_fixture, payload, updated_at)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+          [p.id, p.ownerId, p.inviteToken, Boolean(p.isDemoFixture), JSON.stringify(p), p.updatedAt]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.pool) {
+      await this.pool.end();
+      this.pool = null;
+    }
+  }
+}
+
+export function wrapSyncRepository(syncRepo: ProjectRepository): AsyncProjectRepository {
+  return {
+    async init() {},
+    async healthCheck() {
+      const start = performance.now();
+      try {
+        syncRepo.listUsers();
+        return { ok: true, latencyMs: Number((performance.now() - start).toFixed(2)) };
+      } catch (err) {
+        return {
+          ok: false,
+          latencyMs: Number((performance.now() - start).toFixed(2)),
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async listUsers() {
+      return syncRepo.listUsers();
+    },
+    async findUserByEmail(email) {
+      return syncRepo.findUserByEmail(email);
+    },
+    async findUserById(id) {
+      return syncRepo.findUserById(id);
+    },
+    async saveUser(user) {
+      syncRepo.saveUser(user);
+    },
+    async listProjects() {
+      return syncRepo.listProjects();
+    },
+    async findProjectById(id) {
+      return syncRepo.findProjectById(id);
+    },
+    async findProjectByInviteToken(token) {
+      return syncRepo.findProjectByInviteToken(token);
+    },
+    async saveProject(project) {
+      syncRepo.saveProject(project);
+    },
+    async replaceAll(users, projects) {
+      syncRepo.replaceAll(users, projects);
+    },
+    getBackendName() {
+      return syncRepo.getBackendName();
+    },
+    async close() {
+      syncRepo.close();
+    },
+  };
+}
+
+export function createRepository(dataDir: string): ProjectRepository {
+  const databaseUrl = process.env.DATABASE_URL?.trim();
   const dbPath =
     databaseUrl && databaseUrl.startsWith('file:')
       ? path.resolve(databaseUrl.slice(5))
@@ -177,4 +415,14 @@ export function createRepository(dataDir: string): ProjectRepository {
     }
     throw err;
   }
+}
+
+export async function createAsyncRepository(dataDir: string): Promise<AsyncProjectRepository> {
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  if (databaseUrl && /^postgres(ql)?:\/\//i.test(databaseUrl)) {
+    const pgRepo = new PostgresRepository(databaseUrl);
+    await pgRepo.init();
+    return pgRepo;
+  }
+  return wrapSyncRepository(createRepository(dataDir));
 }

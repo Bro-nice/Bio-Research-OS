@@ -19,8 +19,91 @@ interface PyodideInstance {
   setStderr(opts: { batched: (line: string) => void }): void;
 }
 
+const MAX_CODE_CHARS = 100_000;
+const MAX_DATASET_BYTES = 25 * 1024 * 1024; // 25 MB total bridge payload cap
+const MAX_STDOUT_CHARS = 250_000;
+const EXECUTION_TIMEOUT_MS = 30_000;
+
 let pyodideInstance: PyodideInstance | null = null;
 let pyodideLoading: Promise<PyodideInstance> | null = null;
+
+/**
+ * Restricts arbitrary outbound network access from user Python cells.
+ * Permits only Pyodide runtime package fetches from jsDelivr during bootstrap.
+ */
+const PYTHON_NETWORK_LOCKDOWN = `
+import sys as _sys
+import types as _types
+
+def _blocked_network(*args, **kwargs):
+    raise PermissionError("Outbound network access is disabled inside the isolated Bio-Research OS Pyodide sandbox.")
+
+class _BlockedUrllibRequest(_types.ModuleType):
+    def urlopen(self, *args, **kwargs):
+        _blocked_network()
+    def urlretrieve(self, *args, **kwargs):
+        _blocked_network()
+
+if "urllib.request" in _sys.modules:
+    _sys.modules["urllib.request"].urlopen = _blocked_network
+    _sys.modules["urllib.request"].urlretrieve = _blocked_network
+try:
+    import pyodide.http as _py_http
+    _py_http.pyfetch = _blocked_network
+    _py_http.open_url = _blocked_network
+except Exception:
+    pass
+try:
+    import socket as _sock
+    _sock.create_connection = _blocked_network
+except Exception:
+    pass
+`;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} exceeded the ${Math.round(ms / 1000)}s sandbox timeout and was aborted.`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function installFetchAllowlist(): () => void {
+  const originalFetch = self.fetch.bind(self);
+  const originalWs = (self as unknown as { WebSocket?: typeof WebSocket }).WebSocket;
+  const originalXhr = (self as unknown as { XMLHttpRequest?: typeof XMLHttpRequest }).XMLHttpRequest;
+  const originalEs = (self as unknown as { EventSource?: typeof EventSource }).EventSource;
+
+  (self as unknown as { fetch: typeof fetch }).fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (!urlStr.startsWith(PYODIDE_INDEX_URL)) {
+      return Promise.reject(
+        new TypeError('Blocked unauthorized network request inside Pyodide WebWorker sandbox.')
+      );
+    }
+    return originalFetch(input, init);
+  };
+  (self as unknown as { WebSocket: undefined }).WebSocket = undefined;
+  (self as unknown as { XMLHttpRequest: undefined }).XMLHttpRequest = undefined;
+  (self as unknown as { EventSource: undefined }).EventSource = undefined;
+
+  return () => {
+    (self as unknown as { fetch: typeof fetch }).fetch = originalFetch;
+    if (originalWs) (self as unknown as { WebSocket?: typeof WebSocket }).WebSocket = originalWs;
+    if (originalXhr) (self as unknown as { XMLHttpRequest?: typeof XMLHttpRequest }).XMLHttpRequest = originalXhr;
+    if (originalEs) (self as unknown as { EventSource?: typeof EventSource }).EventSource = originalEs;
+  };
+}
 
 async function sha256Hex(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
@@ -140,36 +223,57 @@ self.onmessage = async (event: MessageEvent<PyodideRunRequest>) => {
   const start = performance.now();
   const stdoutLines: string[] = [];
   const stderrLines: string[] = [];
+  let stdoutChars = 0;
 
   try {
+    if (typeof req.code !== 'string' || req.code.length > MAX_CODE_CHARS) {
+      throw new Error(`Cell code exceeds sandbox limit (${MAX_CODE_CHARS.toLocaleString()} characters).`);
+    }
+    const datasetBytes = req.datasets.reduce((acc, d) => acc + (d.rawContent?.length ?? 0), 0);
+    if (datasetBytes > MAX_DATASET_BYTES) {
+      throw new Error(
+        `Combined dataset payload (${(datasetBytes / 1024 / 1024).toFixed(1)} MB) exceeds the 25 MB browser WASM cap. Offload to bio-engine via background job queue.`
+      );
+    }
+
     const codeHash = await sha256Hex(req.code);
-    const py = await ensurePyodide(req.id);
+    const py = await withTimeout(ensurePyodide(req.id), 60_000, 'Pyodide WASM initialization');
 
-    py.setStdout({ batched: (line) => stdoutLines.push(line) });
-    py.setStderr({ batched: (line) => stderrLines.push(line) });
+    const pushStdout = (line: string) => {
+      if (stdoutChars >= MAX_STDOUT_CHARS) return;
+      const clipped = line.slice(0, Math.max(0, MAX_STDOUT_CHARS - stdoutChars));
+      stdoutChars += clipped.length;
+      stdoutLines.push(clipped);
+    };
 
-    self.postMessage({
-      id: req.id,
-      kind: 'progress',
-      message: 'Resolving Python imports (numpy / pandas / matplotlib / scipy)...',
-    });
-    await py.loadPackagesFromImports(req.code);
+    py.setStdout({ batched: pushStdout });
+    py.setStderr({ batched: (line) => stderrLines.length < 500 && stderrLines.push(line.slice(0, 2000)) });
 
-    // Also load pandas if user invokes bio_os.get_dataset or bio_os.get_deg_table
-    if (req.code.includes('bio_os.get_dataset') || req.code.includes('bio_os.get_deg_table')) {
-      await py.loadPackage('pandas');
-    }
-    if (req.code.includes('matplotlib') || req.code.includes('plt.')) {
-      await py.loadPackage('matplotlib');
-    }
+    const restoreNet = installFetchAllowlist();
+    try {
+      self.postMessage({
+        id: req.id,
+        kind: 'progress',
+        message: 'Resolving Python imports (numpy / pandas / matplotlib / scipy)...',
+      });
+      await withTimeout(py.loadPackagesFromImports(req.code), 45_000, 'Package import');
 
-    py.globals.set('_BIO_OS_DATASETS_JSON', JSON.stringify(req.datasets));
-    py.globals.set('_BIO_OS_DEG_JSON', JSON.stringify(req.degResults));
-    await py.runPythonAsync(BIO_OS_PYTHON_BRIDGE);
+      // Also load pandas if user invokes bio_os.get_dataset or bio_os.get_deg_table
+      if (req.code.includes('bio_os.get_dataset') || req.code.includes('bio_os.get_deg_table')) {
+        await withTimeout(py.loadPackage('pandas'), 45_000, 'Loading pandas');
+      }
+      if (req.code.includes('matplotlib') || req.code.includes('plt.')) {
+        await withTimeout(py.loadPackage('matplotlib'), 45_000, 'Loading matplotlib');
+      }
 
-    // Deterministic seeding when random/numpy are imported
-    const seed = Number.isFinite(req.randomSeed) ? Math.floor(req.randomSeed) : 42;
-    await py.runPythonAsync(`
+      py.globals.set('_BIO_OS_DATASETS_JSON', JSON.stringify(req.datasets));
+      py.globals.set('_BIO_OS_DEG_JSON', JSON.stringify(req.degResults));
+      await py.runPythonAsync(BIO_OS_PYTHON_BRIDGE);
+      await py.runPythonAsync(PYTHON_NETWORK_LOCKDOWN);
+
+      // Deterministic seeding when random/numpy are imported
+      const seed = Number.isFinite(req.randomSeed) ? Math.floor(req.randomSeed) : 42;
+      await py.runPythonAsync(`
 import random as _py_random
 _py_random.seed(${seed})
 try:
@@ -184,16 +288,16 @@ except Exception:
     pass
 `);
 
-    self.postMessage({
-      id: req.id,
-      kind: 'progress',
-      message: 'Executing cell in isolated CPython WebAssembly worker...',
-    });
+      self.postMessage({
+        id: req.id,
+        kind: 'progress',
+        message: 'Executing cell in network-isolated CPython WebAssembly worker...',
+      });
 
-    await py.runPythonAsync(req.code);
+      await withTimeout(py.runPythonAsync(req.code), EXECUTION_TIMEOUT_MS, 'Python cell execution');
 
-    // Auto-capture any open matplotlib figure if user forgot emit_figure()
-    await py.runPythonAsync(`
+      // Auto-capture any open matplotlib figure if user forgot emit_figure()
+      await py.runPythonAsync(`
 try:
     import matplotlib.pyplot as _plt_check
     if len(_plt_check.get_fignums()) > 0 and len(_bio_os_figures) == 0:
@@ -202,8 +306,8 @@ except Exception:
     pass
 `);
 
-    const metaJson = String(
-      await py.runPythonAsync(`
+      const metaJson = String(
+        await py.runPythonAsync(`
 _json.dumps({
     "results": _bio_os_results,
     "claims": _bio_os_claims,
@@ -211,33 +315,38 @@ _json.dumps({
     "table": _bio_os_table,
 })
 `)
-    );
-    const meta = JSON.parse(metaJson) as {
-      results: PyodideLoggedResult[];
-      claims: PyodideLoggedClaim[];
-      figures: string[];
-      table: { columns: string[]; rows: Array<Array<string | number>> } | null;
-    };
+      );
+      const meta = JSON.parse(metaJson) as {
+        results: PyodideLoggedResult[];
+        claims: PyodideLoggedClaim[];
+        figures: string[];
+        table: { columns: string[]; rows: Array<Array<string | number>> } | null;
+      };
 
-    const response: PyodideRunResponse = {
-      id: req.id,
-      kind: 'result',
-      status: 'ran',
-      runtime: 'pyodide-wasm',
-      stdout: stdoutLines.join('\n').trim(),
-      stderr: stderrLines.join('\n').trim(),
-      table: meta.table ?? undefined,
-      figureDataUrl: meta.figures[0],
-      loggedResults: meta.results,
-      loggedClaims: meta.claims,
-      codeHash,
-      randomSeed: seed,
-      durationMs: Math.round(performance.now() - start),
-    };
-    self.postMessage(response);
+      const mem = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory;
+      const response: PyodideRunResponse = {
+        id: req.id,
+        kind: 'result',
+        status: 'ran',
+        runtime: 'pyodide-wasm',
+        stdout: stdoutLines.join('\n').trim(),
+        stderr: stderrLines.join('\n').trim(),
+        table: meta.table ?? undefined,
+        figureDataUrl: meta.figures[0]?.slice(0, 2_000_000),
+        loggedResults: meta.results.slice(0, 25),
+        loggedClaims: meta.claims.slice(0, 10),
+        codeHash,
+        randomSeed: seed,
+        durationMs: Math.round(performance.now() - start),
+        memoryBytes: typeof mem?.usedJSHeapSize === 'number' ? mem.usedJSHeapSize : undefined,
+      };
+      self.postMessage(response);
+    } finally {
+      restoreNet();
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const codeHash = await sha256Hex(req.code).catch(() => '');
+    const codeHash = await sha256Hex(typeof req.code === 'string' ? req.code : '').catch(() => '');
     const response: PyodideRunResponse = {
       id: req.id,
       kind: 'result',

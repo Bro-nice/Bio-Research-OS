@@ -24,7 +24,33 @@ import {
 } from './src/lib/provenance';
 import { selectProjectStats } from './src/lib/selectors';
 import { createSeedProjects } from './src/lib/seedData';
-import { createRepository, type StoredUser } from './src/server/repository';
+import { createAsyncRepository, type AsyncProjectRepository, type StoredUser } from './src/server/repository';
+import { logger, tracingAndLoggingMiddleware } from './src/server/logger';
+import {
+  ApiKeyCreateSchema,
+  AuthDemoSchema,
+  AuthGoogleSchema,
+  AuthLoginSchema,
+  AuthRegisterSchema,
+  CopilotChatSchema,
+  CreateProjectSchema,
+  EnqueueJobSchema,
+  PresignDownloadSchema,
+  PresignUploadSchema,
+  SlidingWindowRateLimiter,
+  UploadFileSchema,
+  buildAllowedOrigins,
+  createCorsAndCsrfMiddleware,
+  createRateLimitMiddleware,
+  validateBody,
+} from './src/server/middleware';
+import { BioEngineJobQueue, invokeBioEngineHttp } from './src/server/jobQueue';
+import {
+  loadObjectStorageConfig,
+  sanitizeObjectFileName,
+  signPresignedS3Url,
+  validateProjectObjectKey,
+} from './src/server/objectStorage';
 import { performBioConnectorLookup } from './src/lib/bioConnectors';
 import { ApiKeyStore, sanitizeApiKeyScopes } from './src/lib/apiKeys';
 import { ImmutableAuditLogStore } from './src/lib/auditLog';
@@ -145,18 +171,27 @@ function verifyToken(token: string): AuthUser | null {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
-    const [header, body, sig] = parts;
+    const [headerB64, bodyB64, sig] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: unknown;
+      typ?: unknown;
+    };
+    if (header.alg !== 'HS256') return null;
+
     const expectedSig = crypto
       .createHmac('sha256', SESSION_SECRET)
-      .update(`${header}.${body}`)
+      .update(`${headerB64}.${bodyB64}`)
       .digest('base64url');
     const a = Buffer.from(sig);
     const b = Buffer.from(expectedSig);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as AuthUser & {
-      exp?: number;
+
+    const decoded = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8')) as AuthUser & {
+      exp?: unknown;
     };
-    if (decoded.exp && decoded.exp < Math.floor(Date.now() / 1000)) return null;
+    if (typeof decoded.exp !== 'number' || !Number.isFinite(decoded.exp)) return null;
+    if (decoded.exp <= Math.floor(Date.now() / 1000)) return null;
+    if (typeof decoded.id !== 'string' || !decoded.id) return null;
     return {
       id: decoded.id,
       name: decoded.name,
@@ -170,33 +205,45 @@ function verifyToken(token: string): AuthUser | null {
   }
 }
 
-// Initialize ACID SQLite WAL repository & SHA-256 hashed API key store
-const repo = createRepository(DATA_DIR);
+// Repository supports PostgreSQL 16 (DATABASE_URL=postgres://...) in prod and SQLite WAL in local dev
+let repo: AsyncProjectRepository;
 const apiKeyStore = new ApiKeyStore(DATA_DIR);
 const auditLog = new ImmutableAuditLogStore(DATA_DIR);
 
-if (repo.listProjects().length === 0) {
-  const demoUsers: StoredUser[] = [
-    {
-      id: 'usr-elena',
-      name: 'Dr. Elena Vance',
-      email: 'elena.vance@biolab.org',
-      role: 'Lead Investigator',
-      passwordHash: '',
-      salt: crypto.randomBytes(16).toString('hex'),
-      avatarUrl: '/src/assets/images/portrait_elena_archival_1798479798919.jpg',
-    },
-    {
-      id: 'usr-marcus',
-      name: 'Dr. Marcus Chen',
-      email: 'marcus.chen@biolab.org',
-      role: 'Computational Biologist',
-      passwordHash: '',
-      salt: crypto.randomBytes(16).toString('hex'),
-      avatarUrl: '/src/assets/images/portrait_marcus_archival_1798479798333.jpg',
-    },
-  ];
-  repo.replaceAll(demoUsers, createSeedProjects());
+// Decoupled background compute job queue targeting FastAPI bio-engine (PyDESeq2 / Scanpy)
+const jobQueue = new BioEngineJobQueue(async (job, ctx) => {
+  const payload = jobQueue.getPayload(job.id) ?? {};
+  ctx.reportProgress(15, `Dispatching ${job.kind} to bio-engine…`);
+  const endpoint = job.kind === 'scanpy_qc' ? '/v1/scrna/qc' : '/v1/deg/analyze';
+  const result = await invokeBioEngineHttp(endpoint, payload, ctx.signal);
+  ctx.reportProgress(90, 'Validating bio-engine output…');
+  return result;
+});
+
+async function seedIfEmpty(): Promise<void> {
+  if ((await repo.listProjects()).length === 0) {
+    const demoUsers: StoredUser[] = [
+      {
+        id: 'usr-elena',
+        name: 'Dr. Elena Vance',
+        email: 'elena.vance@biolab.org',
+        role: 'Lead Investigator',
+        passwordHash: '',
+        salt: crypto.randomBytes(16).toString('hex'),
+        avatarUrl: '/src/assets/images/portrait_elena_archival_1798479798919.jpg',
+      },
+      {
+        id: 'usr-marcus',
+        name: 'Dr. Marcus Chen',
+        email: 'marcus.chen@biolab.org',
+        role: 'Computational Biologist',
+        passwordHash: '',
+        salt: crypto.randomBytes(16).toString('hex'),
+        avatarUrl: '/src/assets/images/portrait_marcus_archival_1798479798333.jpg',
+      },
+    ];
+    await repo.replaceAll(demoUsers, createSeedProjects());
+  }
 }
 
 // Real-time SSE collaboration channels keyed by project ID
@@ -275,14 +322,24 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   next();
 }
 
-function commitProject(project: ResearchProject): void {
+async function commitProject(project: ResearchProject): Promise<void> {
   project.updatedAt = new Date().toISOString();
-  repo.saveProject(project);
+  await repo.saveProject(project);
   broadcastProjectUpdate(project.id, 'project_updated', project);
 }
 
 const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(tracingAndLoggingMiddleware);
+app.use(createCorsAndCsrfMiddleware(buildAllowedOrigins()));
 app.use(express.json({ limit: '6mb' }));
+
+// Sliding-window rate limiters (general API, auth, AI Co-Pilot)
+const apiRateLimiter = new SlidingWindowRateLimiter(180, 60_000);
+const authRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
+const copilotRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
+app.use('/api', createRateLimitMiddleware(apiRateLimiter, 'api'));
 
 // Security headers suitable for AI Studio iframe preview
 app.use((_req, res, next) => {
@@ -291,12 +348,16 @@ app.use((_req, res, next) => {
   next();
 });
 
-// ---- HEALTH & METADATA ----
+// ---- HEALTH, READINESS & METADATA ----
 app.get('/api/health', (_req, res) => {
   const auditCheck = auditLog.verifyChain();
   res.json({
     status: 'ok',
-    storage: repo.getBackendName(),
+    storage: repo ? repo.getBackendName() : 'initializing',
+    queueMode: jobQueue.getMode(),
+    objectStorageConfigured: Boolean(loadObjectStorageConfig()),
+    rateLimiting: true,
+    tracingEnabled: true,
     geminiModel: GEMINI_MODEL,
     geminiModelConfigured: Boolean(GEMINI_MODEL),
     geminiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
@@ -305,6 +366,19 @@ app.get('/api/health', (_req, res) => {
     auditEntries: auditCheck.totalEntries,
     nodeEnv: process.env.NODE_ENV || 'development',
   });
+});
+
+app.get('/api/ready', async (_req, res) => {
+  if (!repo) {
+    res.status(503).json({ ready: false, error: 'Repository not initialized.' });
+    return;
+  }
+  const dbCheck = await repo.healthCheck();
+  if (!dbCheck.ok) {
+    res.status(503).json({ ready: false, storage: repo.getBackendName(), db: dbCheck });
+    return;
+  }
+  res.json({ ready: true, storage: repo.getBackendName(), db: dbCheck });
 });
 
 // ---- OPENAPI 3.1 SPECIFICATION ----
@@ -334,19 +408,15 @@ app.get('/api/api-keys', requireAuth, (req: AuthedRequest, res) => {
   res.json({ keys: apiKeyStore.listByOwner(req.user!.id) });
 });
 
-app.post('/api/api-keys', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/api-keys', requireAuth, validateBody(ApiKeyCreateSchema), (req: AuthedRequest, res) => {
   if (req.apiKeyScopes) {
     res.status(403).json({
       error: 'API keys cannot mint new API keys. Sign in with a researcher session.',
     });
     return;
   }
-  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-  if (name.length < 1 || name.length > 80) {
-    res.status(400).json({ error: 'API key name must be between 1 and 80 characters.' });
-    return;
-  }
-  const scopes = sanitizeApiKeyScopes(req.body?.scopes);
+  const name = req.body.name as string;
+  const scopes = sanitizeApiKeyScopes(req.body.scopes);
   const created = apiKeyStore.create(req.user!, name, scopes);
   auditLog.append({
     actorId: req.user!.id,
@@ -406,9 +476,15 @@ app.get('/api/connectors/lookup', requireAuth, async (req, res) => {
 });
 
 // ---- AUTH ROUTES ----
-app.post('/api/auth/demo', (req, res) => {
+const authLimit = createRateLimitMiddleware(authRateLimiter, 'auth');
+
+app.post('/api/auth/demo', authLimit, validateBody(AuthDemoSchema), async (req, res) => {
   const profile = req.body?.profile === 'marcus' ? 'usr-marcus' : 'usr-elena';
-  const found = repo.findUserById(profile) ?? repo.listUsers()[0];
+  const found = (await repo.findUserById(profile)) ?? (await repo.listUsers())[0];
+  if (!found) {
+    res.status(503).json({ error: 'No demo user profiles available.' });
+    return;
+  }
   const publicUser: AuthUser = {
     id: found.id,
     name: found.name,
@@ -421,24 +497,13 @@ app.post('/api/auth/demo', (req, res) => {
   res.json({ token, user: publicUser });
 });
 
-app.post('/api/auth/register', (req, res) => {
-  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const roleInput = req.body?.role;
-  const role: AuthUser['role'] =
-    roleInput === 'Lead Investigator' || roleInput === 'Reviewer'
-      ? roleInput
-      : 'Computational Biologist';
+app.post('/api/auth/register', authLimit, validateBody(AuthRegisterSchema), async (req, res) => {
+  const name = req.body.name as string;
+  const email = req.body.email as string;
+  const password = req.body.password as string;
+  const role: AuthUser['role'] = req.body.role ?? 'Computational Biologist';
 
-  if (name.length < 2 || !email.includes('@') || password.length < 6) {
-    res.status(400).json({
-      error: 'Provide a valid name (2+ chars), email address, and password (6+ chars).',
-    });
-    return;
-  }
-
-  if (repo.findUserByEmail(email)) {
+  if (await repo.findUserByEmail(email)) {
     res.status(409).json({ error: 'An account with this email already exists.' });
     return;
   }
@@ -452,7 +517,7 @@ app.post('/api/auth/register', (req, res) => {
     passwordHash: hash,
     salt,
   };
-  repo.saveUser(newUser);
+  await repo.saveUser(newUser);
 
   const publicUser: AuthUser = {
     id: newUser.id,
@@ -470,14 +535,10 @@ app.post('/api/auth/register', (req, res) => {
   res.status(201).json({ token: signToken(publicUser), user: publicUser });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (!email || !password) {
-    res.status(400).json({ error: 'Email and password are required.' });
-    return;
-  }
-  const found = repo.findUserByEmail(email);
+app.post('/api/auth/login', authLimit, validateBody(AuthLoginSchema), async (req, res) => {
+  const email = req.body.email as string;
+  const password = req.body.password as string;
+  const found = await repo.findUserByEmail(email);
   if (!found || !found.passwordHash || !verifyPassword(password, found.salt, found.passwordHash)) {
     res.status(401).json({ error: 'Invalid credentials. Check email and password.' });
     return;
@@ -499,12 +560,8 @@ app.post('/api/auth/login', (req, res) => {
   res.json({ token: signToken(publicUser), user: publicUser });
 });
 
-app.post('/api/auth/google', async (req, res) => {
-  const accessToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
-  if (!accessToken || accessToken.length < 20) {
-    res.status(400).json({ error: 'A valid Google OAuth access token is required.' });
-    return;
-  }
+app.post('/api/auth/google', authLimit, validateBody(AuthGoogleSchema), async (req, res) => {
+  const accessToken = req.body.accessToken as string;
 
   try {
     const controller = new AbortController();
@@ -533,7 +590,7 @@ app.post('/api/auth/google', async (req, res) => {
       return;
     }
 
-    let userRecord = repo.findUserByEmail(email);
+    let userRecord = await repo.findUserByEmail(email);
     if (!userRecord) {
       const randomSecret = crypto.randomBytes(24).toString('base64url');
       const { hash, salt } = hashPassword(randomSecret);
@@ -546,10 +603,10 @@ app.post('/api/auth/google', async (req, res) => {
         salt,
         avatarUrl: typeof profile.picture === 'string' ? profile.picture : undefined,
       };
-      repo.saveUser(userRecord);
+      await repo.saveUser(userRecord);
     } else if (profile.picture && userRecord.avatarUrl !== profile.picture) {
       userRecord = { ...userRecord, avatarUrl: profile.picture };
-      repo.saveUser(userRecord);
+      await repo.saveUser(userRecord);
     }
 
     const publicUser: AuthUser = {
@@ -586,11 +643,10 @@ app.get('/api/compliance/audit', requireAuth, (_req, res) => {
   });
 });
 
-app.get('/api/compliance/gdpr/export', requireAuth, (req: AuthedRequest, res) => {
+app.get('/api/compliance/gdpr/export', requireAuth, async (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const userRecord = repo.findUserById(userId);
-  const ownedProjects = repo
-    .listProjects()
+  const userRecord = await repo.findUserById(userId);
+  const ownedProjects = (await repo.listProjects())
     .filter((p) => p.collaborators.some((c) => c.userId === userId || c.email.toLowerCase() === req.user!.email.toLowerCase()))
     .map((p) => ({
       id: p.id,
@@ -628,7 +684,7 @@ app.get('/api/compliance/gdpr/export', requireAuth, (req: AuthedRequest, res) =>
   });
 });
 
-app.post('/api/compliance/gdpr/erase', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/compliance/gdpr/erase', requireAuth, async (req: AuthedRequest, res) => {
   const confirmPhrase = typeof req.body?.confirmPhrase === 'string' ? req.body.confirmPhrase.trim() : '';
   if (confirmPhrase !== 'DELETE') {
     res.status(400).json({ error: 'Type DELETE exactly to confirm account anonymization and key revocation.' });
@@ -642,7 +698,7 @@ app.post('/api/compliance/gdpr/erase', requireAuth, (req: AuthedRequest, res) =>
   }
 
   const userId = req.user!.id;
-  const userRecord = repo.findUserById(userId);
+  const userRecord = await repo.findUserById(userId);
   if (!userRecord) {
     res.status(404).json({ error: 'Account record not found.' });
     return;
@@ -650,7 +706,7 @@ app.post('/api/compliance/gdpr/erase', requireAuth, (req: AuthedRequest, res) =>
 
   const actorHash = crypto.createHash('sha256').update(userId).digest('hex').slice(0, 12);
   const { hash, salt } = hashPassword(crypto.randomBytes(32).toString('hex'));
-  repo.saveUser({
+  await repo.saveUser({
     ...userRecord,
     name: `Erased User (${actorHash})`,
     email: `erased-${actorHash}@redacted.local`,
@@ -677,12 +733,12 @@ app.post('/api/compliance/gdpr/erase', requireAuth, (req: AuthedRequest, res) =>
 });
 
 // ---- PROJECTS & REAL-TIME COLLABORATION ----
-app.get('/api/projects', requireAuth, (_req, res) => {
-  res.json({ projects: repo.listProjects() });
+app.get('/api/projects', requireAuth, async (_req, res) => {
+  res.json({ projects: await repo.listProjects() });
 });
 
-app.get('/api/projects/:id', requireAuth, (req, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.get('/api/projects/:id', requireAuth, async (req, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -690,30 +746,16 @@ app.get('/api/projects/:id', requireAuth, (req, res) => {
   res.json({ project });
 });
 
-app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
-  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-  const researchQuestion =
-    typeof req.body?.researchQuestion === 'string' ? req.body.researchQuestion.trim() : '';
-  const organism =
-    typeof req.body?.organism === 'string' && req.body.organism.trim()
-      ? req.body.organism.trim()
-      : 'Homo sapiens (GRCh38)';
-  const assay =
-    typeof req.body?.assay === 'string' && req.body.assay.trim()
-      ? req.body.assay.trim()
-      : 'RNA-seq Transcriptomics';
-  const tagsRaw = Array.isArray(req.body?.tags) ? req.body.tags : [];
+app.post('/api/projects', requireAuth, validateBody(CreateProjectSchema), async (req: AuthedRequest, res) => {
+  const title = req.body.title as string;
+  const researchQuestion = req.body.researchQuestion as string;
+  const organism = (req.body.organism as string | undefined) || 'Homo sapiens (GRCh38)';
+  const assay = (req.body.assay as string | undefined) || 'RNA-seq Transcriptomics';
+  const tagsRaw = Array.isArray(req.body.tags) ? (req.body.tags as string[]) : [];
   const tags = tagsRaw
-    .filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
-    .map((t: string) => t.trim().toLowerCase())
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t.length > 0)
     .slice(0, 8);
-
-  if (title.length < 3 || researchQuestion.length < 10) {
-    res.status(400).json({
-      error: 'Provide a project title (3+ chars) and research question (10+ chars).',
-    });
-    return;
-  }
 
   const user = req.user!;
   const now = new Date().toISOString();
@@ -823,7 +865,7 @@ app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
     chatHistory: [],
   };
 
-  repo.saveProject(project);
+  await repo.saveProject(project);
   auditLog.append({
     actorId: user.id,
     actorName: user.name,
@@ -834,8 +876,8 @@ app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
   res.status(201).json({ project });
 });
 
-app.post('/api/projects/:id/invite', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/invite', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -868,7 +910,7 @@ app.post('/api/projects/:id/invite', requireAuth, (req: AuthedRequest, res) => {
       actorType: 'user',
       action: `Invited ${name} (${role}) to collaborate`,
     });
-    commitProject(project);
+    await commitProject(project);
   }
 
   res.json({
@@ -878,8 +920,8 @@ app.post('/api/projects/:id/invite', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-app.post('/api/projects/join/:token', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectByInviteToken(req.params.token);
+app.post('/api/projects/join/:token', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectByInviteToken(String(req.params.token));
   if (!project) {
     res.status(404).json({ error: 'Invite link is invalid or expired.' });
     return;
@@ -904,15 +946,15 @@ app.post('/api/projects/join/:token', requireAuth, (req: AuthedRequest, res) => 
       actorType: 'user',
       action: `Joined shared project via invite link`,
     });
-    commitProject(project);
+    await commitProject(project);
   }
   res.json({ project });
 });
 
 // Header-authenticated SSE endpoint (no JWT query parameter allowed)
-app.get('/api/projects/:id/events', requireAuth, (req, res) => {
-  const projectId = req.params.id;
-  if (!repo.findProjectById(projectId)) {
+app.get('/api/projects/:id/events', requireAuth, async (req, res) => {
+  const projectId = String(req.params.id);
+  if (!(await repo.findProjectById(projectId))) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
@@ -945,24 +987,22 @@ app.get('/api/projects/:id/events', requireAuth, (req, res) => {
 });
 
 // ---- FILE UPLOAD & DATASET INGEST ----
-app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/files', requireAuth, validateBody(UploadFileSchema), async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
 
-  const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-  const content = typeof req.body?.content === 'string' ? req.body.content : '';
-  const description =
-    typeof req.body?.description === 'string' ? req.body.description.trim() : 'Uploaded genomic dataset.';
+  const rawName = req.body.name as string;
+  const content = req.body.content as string;
+  const description = (req.body.description as string | undefined) || 'Uploaded genomic dataset.';
 
-  if (!rawName || !content) {
-    res.status(400).json({ error: 'File name and non-empty content are required.' });
+  const safeName = path.basename(rawName).replace(/^\.+/, '').replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!safeName) {
+    res.status(400).json({ error: 'Invalid filename.' });
     return;
   }
-
-  const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_');
   const ext = safeName.split('.').pop()?.toLowerCase();
   const format: DatasetFile['format'] =
     ext === 'fastq' || ext === 'fq'
@@ -1091,7 +1131,7 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
         : `Uploaded dataset ${safeName} [${dsId}] (SHA-256: ${checksum.slice(0, 10)}) · Logged ${driftAlert.id}`,
     targetNodeId: dsId,
   });
-  commitProject(project);
+  await commitProject(project);
   auditLog.append({
     actorId: req.user!.id,
     actorName: req.user!.name,
@@ -1105,8 +1145,8 @@ app.post('/api/projects/:id/files', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ---- PIPELINE YAML UPDATE (WITH LIVING GRAPH INVALIDATION) ----
-app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1165,7 +1205,7 @@ app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, (req: AuthedRequest,
     actorType: 'user',
     action: `Updated pipeline YAML "${pipe.name}" · ${inv.summary}${changeAlerts.length > 0 ? ` · Logged ${changeAlerts.length} automated drift alert(s)` : ''}`,
   });
-  commitProject(project);
+  await commitProject(project);
   res.json({
     pipeline: pipe,
     invalidationSummary: inv.summary,
@@ -1176,8 +1216,8 @@ app.put('/api/projects/:id/pipelines/:pipeId', requireAuth, (req: AuthedRequest,
 });
 
 // ---- MULTIVERSE TOGGLE & REPLICATE EXCLUSION ----
-app.post('/api/projects/:id/multiverse', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/multiverse', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1266,13 +1306,13 @@ app.post('/api/projects/:id/multiverse', requireAuth, (req: AuthedRequest, res) 
     actorType: 'user',
     action: `Multiverse re-analysis (${method === 'wilcoxon_ranksum' ? 'Wilcoxon rank-sum' : 'Welch log2-CPM'}, excluded: ${excludedReplicates.join(', ') || 'none'}) · ${inv.summary}`,
   });
-  commitProject(project);
+  await commitProject(project);
   res.json({ invalidationSummary: inv.summary, driftReport: analyzeProjectDrift(project), project });
 });
 
 // ---- NEGATIVE-RESULT & DISCARDED-BRANCH LEDGER ----
-app.post('/api/projects/:id/negative-results', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/negative-results', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1314,12 +1354,12 @@ app.post('/api/projects/:id/negative-results', requireAuth, (req: AuthedRequest,
     actorType: 'user',
     action: `Archived negative result [${entry.id}] (${entry.kind}): "${entry.title}"`,
   });
-  commitProject(project);
+  await commitProject(project);
   res.status(201).json({ entry, project });
 });
 
-app.post('/api/projects/:id/negative-results/:entryId/acknowledge', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/negative-results/:entryId/acknowledge', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1340,13 +1380,13 @@ app.post('/api/projects/:id/negative-results/:entryId/acknowledge', requireAuth,
     actorType: 'user',
     action: `Acknowledged reproducibility alert [${entry.id}]`,
   });
-  commitProject(project);
+  await commitProject(project);
   res.json({ entry, project });
 });
 
 // ---- AUTOMATED DRIFT DETECTION & BASELINE LOCK ----
-app.get('/api/projects/:id/drift', requireAuth, (req, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.get('/api/projects/:id/drift', requireAuth, async (req, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1358,8 +1398,8 @@ app.get('/api/projects/:id/drift', requireAuth, (req, res) => {
   res.json({ report, unacknowledgedAlerts });
 });
 
-app.post('/api/projects/:id/drift/baseline', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/drift/baseline', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1377,7 +1417,7 @@ app.post('/api/projects/:id/drift/baseline', requireAuth, (req: AuthedRequest, r
     actorType: 'user',
     action: `Locked provenance baseline "${project.baseline.label}" (${Object.keys(project.baseline.datasetChecksums).length} datasets, ${Object.keys(project.baseline.toolVersions).length} pipeline steps)`,
   });
-  commitProject(project);
+  await commitProject(project);
   auditLog.append({
     actorId: req.user!.id,
     actorName: req.user!.name,
@@ -1389,8 +1429,8 @@ app.post('/api/projects/:id/drift/baseline', requireAuth, (req: AuthedRequest, r
 });
 
 // ---- SEMANTIC LIVING EXPORTS (HTML, JSON-LD PROV-O, TURTLE, MARKDOWN) ----
-app.get('/api/projects/:id/export', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.get('/api/projects/:id/export', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1436,8 +1476,8 @@ app.get('/api/projects/:id/export', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ---- CLIENT-SIDE WASM PROVENANCE INGEST (BIOWASM + PYODIDE) ----
-app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1537,7 +1577,7 @@ app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, (req: Au
       action: `Logged local Biowasm run [${resId}] (${command})`,
       targetNodeId: resId,
     });
-    commitProject(project);
+    await commitProject(project);
     res.status(201).json({ nodeId: resId, project });
     return;
   }
@@ -1740,7 +1780,7 @@ app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, (req: Au
       : `Pyodide cell "${title}" finished with error`,
     targetNodeId: createdNodeId,
   });
-  commitProject(project);
+  await commitProject(project);
   res.json({ cell, nodeId: createdNodeId, project });
 });
 
@@ -1753,8 +1793,8 @@ app.post('/api/projects/:id/notebook/execute', requireAuth, (_req, res) => {
 });
 
 // ---- PIPELINE EXECUTION ----
-app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/pipelines/run', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -2141,14 +2181,14 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, (req: AuthedRequest, re
     action: `Executed ${stepRuns.length}-step run ${runId} · ${inv.summary}`,
     targetNodeId: generatedNodeIds[generatedNodeIds.length - 1],
   });
-  commitProject(project);
+  await commitProject(project);
 
   res.status(201).json({ run: runRecord, invalidationSummary: inv.summary, project });
 });
 
 // ---- KNOWLEDGE GRAPH CRUD & QUERIES ----
-app.post('/api/projects/:id/graph/query', requireAuth, (req, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/graph/query', requireAuth, async (req, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -2174,8 +2214,8 @@ app.post('/api/projects/:id/graph/query', requireAuth, (req, res) => {
   res.json({ result });
 });
 
-app.post('/api/projects/:id/graph/nodes', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.post('/api/projects/:id/graph/nodes', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -2292,13 +2332,13 @@ app.post('/api/projects/:id/graph/nodes', requireAuth, (req: AuthedRequest, res)
     action: `Added ${type} node [${id}] "${label.slice(0, 48)}"${epistemic ? ` (${epistemic.status})` : ''}`,
     targetNodeId: id,
   });
-  commitProject(project);
+  await commitProject(project);
 
   res.status(201).json({ node, project });
 });
 
-app.delete('/api/projects/:id/graph/nodes/:nodeId', requireAuth, (req: AuthedRequest, res) => {
-  const project = repo.findProjectById(req.params.id);
+app.delete('/api/projects/:id/graph/nodes/:nodeId', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -2315,8 +2355,157 @@ app.delete('/api/projects/:id/graph/nodes/:nodeId', requireAuth, (req: AuthedReq
   }
   project.nodes = project.nodes.filter((n) => n.id !== node.id);
   project.edges = project.edges.filter((e) => e.sourceId !== node.id && e.targetId !== node.id);
-  commitProject(project);
+  await commitProject(project);
   res.json({ deleted: node.id, project });
+});
+
+// ---- OBJECT STORAGE PRESIGNED URLS (DIRECT FASTQ/BAM/H5AD UPLOAD) ----
+app.post('/api/projects/:id/storage/presign-upload', requireAuth, validateBody(PresignUploadSchema), async (req: AuthedRequest, res) => {
+  const projectId = String(req.params.id);
+  const project = await repo.findProjectById(projectId);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  const storageConfig = loadObjectStorageConfig();
+  if (!storageConfig) {
+    res.status(503).json({
+      error: 'Object storage is not configured. Set S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY to enable direct large-file uploads.',
+    });
+    return;
+  }
+  try {
+    const { safeName } = sanitizeObjectFileName(req.body.fileName as string);
+    const objectKey = `projects/${project.id.replace(/[^a-zA-Z0-9_-]/g, '')}/${crypto.randomBytes(6).toString('hex')}-${safeName}`;
+    const signed = signPresignedS3Url({
+      config: storageConfig,
+      method: 'PUT',
+      objectKey,
+      expiresInSeconds: 900,
+      contentType: req.body.contentType as string,
+      sha256Checksum: req.body.sha256 as string | undefined,
+    });
+    auditLog.append({
+      actorId: req.user!.id,
+      actorName: req.user!.name,
+      action: 'storage.presign_upload',
+      resource: `${project.id}:${objectKey}`,
+      detail: `Issued signed PUT URL (${req.body.sizeBytes} bytes)`,
+    });
+    res.json({ objectKey, bucket: storageConfig.bucket, provider: storageConfig.provider, ...signed });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid file metadata.' });
+  }
+});
+
+app.post('/api/projects/:id/storage/presign-download', requireAuth, validateBody(PresignDownloadSchema), async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  const storageConfig = loadObjectStorageConfig();
+  if (!storageConfig) {
+    res.status(503).json({
+      error: 'Object storage is not configured. Set S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY.',
+    });
+    return;
+  }
+  try {
+    const objectKey = validateProjectObjectKey(project.id, req.body.objectKey as string);
+    const signed = signPresignedS3Url({
+      config: storageConfig,
+      method: 'GET',
+      objectKey,
+      expiresInSeconds: 900,
+    });
+    res.json({ objectKey, bucket: storageConfig.bucket, provider: storageConfig.provider, ...signed });
+  } catch (err) {
+    res.status(403).json({ error: err instanceof Error ? err.message : 'Object key forbidden.' });
+  }
+});
+
+// ---- BACKGROUND BIO-ENGINE JOB QUEUE (PYDESEQ2 / SCANPY + SSE PROGRESS) ----
+app.post('/api/projects/:id/jobs', requireAuth, validateBody(EnqueueJobSchema), async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  const kind = req.body.kind as 'pydeseq2_deg' | 'scanpy_qc' | 'welch_scipy';
+  const idempotencyKey =
+    (req.body.idempotencyKey as string | undefined) ||
+    (typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined);
+
+  const payload: Record<string, unknown> =
+    kind === 'scanpy_qc'
+      ? {
+          h5ad_path: req.body.objectKey ?? '',
+          project_id: project.id,
+        }
+      : {
+          rows: project.degResults.map((r) => ({
+            gene: r.gene,
+            control: r.controlCounts,
+            treated: r.treatedCounts,
+          })),
+          method: kind === 'pydeseq2_deg' ? 'pydeseq2' : 'welch_scipy',
+          lfc_threshold: req.body.lfcThreshold ?? 1.0,
+          padj_threshold: req.body.padjThreshold ?? 0.05,
+        };
+
+  const { job, deduplicated } = jobQueue.enqueue({
+    projectId: project.id,
+    actorId: req.user!.id,
+    kind,
+    payload,
+    idempotencyKey,
+  });
+  res.status(202).json({ job, deduplicated, queueMode: jobQueue.getMode() });
+});
+
+app.get('/api/projects/:id/jobs', requireAuth, async (req, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  res.json({ jobs: jobQueue.listByProject(project.id), queueMode: jobQueue.getMode() });
+});
+
+app.get('/api/projects/:id/jobs/:jobId/events', requireAuth, async (req, res) => {
+  const projectId = String(req.params.id);
+  const jobId = String(req.params.jobId);
+  const job = jobQueue.get(jobId);
+  if (!job || job.projectId !== projectId) {
+    res.status(404).json({ error: 'Job not found.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  const unsubscribe = jobQueue.subscribe(jobId, res);
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': heartbeat\n\n');
+    } catch {
+      clearInterval(heartbeat);
+    }
+  }, 15_000);
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+  });
+});
+
+app.post('/api/projects/:id/jobs/:jobId/cancel', requireAuth, async (req, res) => {
+  const cancelled = jobQueue.cancel(String(req.params.jobId), String(req.params.id));
+  if (!cancelled) {
+    res.status(404).json({ error: 'Job not found.' });
+    return;
+  }
+  res.json({ job: cancelled });
 });
 
 // ---- GROUNDED AI CO-PILOT (STRICT ENV MODEL + PII STRIPPING + CLAIM CHECK) ----
@@ -2386,19 +2575,20 @@ function buildProjectContextDigest(project: ResearchProject): string {
   });
 }
 
-app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
-  const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId : '';
-  const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+app.post(
+  '/api/copilot/chat',
+  requireAuth,
+  createRateLimitMiddleware(copilotRateLimiter, 'copilot'),
+  validateBody(CopilotChatSchema),
+  async (req: AuthedRequest, res) => {
+    const projectId = req.body.projectId as string;
+    const rawPrompt = req.body.prompt as string;
 
-  const project = repo.findProjectById(projectId);
-  if (!project) {
-    res.status(404).json({ error: 'Project not found.' });
-    return;
-  }
-  if (!rawPrompt) {
-    res.status(400).json({ error: 'Enter a question for the Bio-Research Co-Pilot.' });
-    return;
-  }
+    const project = await repo.findProjectById(projectId);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
 
   const { scrubbed, redactions } = stripPiiForExternalApi(rawPrompt);
   const contextDigest = buildProjectContextDigest(project);
@@ -2518,7 +2708,7 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
     };
 
     project.chatHistory.push(userMsg, assistantMsg);
-    commitProject(project);
+    await commitProject(project);
 
     res.json({ message: assistantMsg, project });
   } catch (err) {
@@ -2532,11 +2722,34 @@ app.post('/api/copilot/chat', requireAuth, async (req: AuthedRequest, res) => {
 });
 
 async function startServer() {
+  repo = await createAsyncRepository(DATA_DIR);
+  await seedIfEmpty();
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Vite 8 @vite/client still initializes a WebSocket transport in middlewareMode
+    // even when hmr/ws are false, causing "WebSocket closed without opened." behind
+    // HTTPS proxies. Replace only the underlying transport with a connected no-op so
+    // callers like vite-plugin-pwa's import.meta.hot.send() succeed silently without
+    // throwing SendBeforeConnectError or opening any WebSocket.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) return next();
+        const patched = result.code.replace(
+          /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);(?=\s*let willUnload = false;)/,
+          'const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, async send() {} });'
+        );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(patched);
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   } else {
@@ -2548,13 +2761,17 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `Bio-Research OS server running on http://localhost:${PORT} [storage: ${repo.getBackendName()}]`
-    );
+    logger.info('server.started', {
+      port: PORT,
+      storage: repo.getBackendName(),
+      queueMode: jobQueue.getMode(),
+      objectStorageConfigured: Boolean(loadObjectStorageConfig()),
+      env: process.env.NODE_ENV || 'development',
+    });
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Bio-Research OS server:', err);
+  logger.error('server.fatal', { error: err instanceof Error ? err.message : String(err) });
   process.exit(1);
 });

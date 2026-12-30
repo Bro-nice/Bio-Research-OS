@@ -13,7 +13,12 @@ export interface KnowledgeGraphSlice {
 }
 
 export function canDeleteNode(node: GraphNode): { allowed: boolean; reason?: string } {
-  if (node.provenance.immutable || node.type === 'result' || node.type === 'task') {
+  if (
+    node.provenance.immutable ||
+    node.type === 'result' ||
+    node.type === 'task' ||
+    node.type === 'project'
+  ) {
     return {
       allowed: false,
       reason: `Immutable provenance guard: ${node.type.toUpperCase()} node "${node.id}" cannot be deleted to preserve reproducibility.`,
@@ -174,18 +179,47 @@ export function stripPiiForExternalApi(text: string): {
     },
     {
       kind: 'mrn',
-      pattern: /\bMRN[-:\s]?\d{4,10}\b/gi,
+      pattern: /\b(?:MRN|Medical\s+Record(?:\s+Number)?)[:#\s-]*[A-Z0-9-]{4,12}\b/gi,
       placeholder: '[REDACTED_MRN]',
     },
     {
+      kind: 'clinical_id',
+      pattern:
+        /\b(?:Encounter|Admission|Case|Account|Accession|FIN|ICN|NPI|Chart)\s*(?:ID|No\.?|Number|#)?[:\s#-]*[A-Z0-9-]{4,16}\b/gi,
+      placeholder: '[REDACTED_CLINICAL_ID]',
+    },
+    {
       kind: 'patient_id',
-      pattern: /\b(?:PT|PAT|Subject|Patient)[-_:\s]?\d{3,10}\b/gi,
+      pattern: /\b(?:PT|PAT|SUBJ|Subject|Patient)[-_:\s#]+\d{3,10}\b/gi,
       placeholder: '[REDACTED_SUBJECT_ID]',
+    },
+    {
+      kind: 'dob',
+      pattern:
+        /\b(?:DOB|Date\s+of\s+Birth|Born)[:\s]+(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})\b/gi,
+      placeholder: '[REDACTED_DOB]',
+    },
+    {
+      kind: 'name',
+      pattern:
+        /\b(?:Patient\s+Name|Patient|Pt\.?|Subject\s+Name|Signed\s+by|Attending|Referring\s+MD)[:\s]+(?:Dr\.?\s+)?[A-Z][a-z]{1,24}(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]{1,24}\b/g,
+      placeholder: '[REDACTED_NAME]',
+    },
+    {
+      kind: 'address',
+      pattern:
+        /\b\d{1,5}\s+[A-Z][A-Za-z0-9.\s]{1,28}\s(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Way|Terrace|Ter|Place|Pl|Circle|Cir|Square|Sq|Trail|Trl|Highway|Hwy|Parkway|Pkwy|Loop|Commons)\.?(?:,?\s+(?:Apt|Suite|Ste|Unit)\s*[A-Za-z0-9-]+)?(?:,?\s+[A-Z][a-z]+,?\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?)?\b/g,
+      placeholder: '[REDACTED_ADDRESS]',
     },
     {
       kind: 'phone',
       pattern: /\b(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/g,
       placeholder: '[REDACTED_PHONE]',
+    },
+    {
+      kind: 'ip',
+      pattern: /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
+      placeholder: '[REDACTED_IP]',
     },
   ];
 

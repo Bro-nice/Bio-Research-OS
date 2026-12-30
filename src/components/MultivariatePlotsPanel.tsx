@@ -4,6 +4,7 @@ import {
   computeSamplePca,
   computeZScoreHeatmap,
 } from '../lib/bioinformatics';
+import { computePcaLabelLayout } from '../lib/pcaLayout';
 import type { DifferentialExpressionRow, StatisticalMethod } from '../lib/types';
 
 interface MultivariatePlotsPanelProps {
@@ -104,11 +105,26 @@ export function MultivariatePlotsPanel({
     const padB = 42;
     const plotW = w - padL - padR;
     const plotH = h - padT - padB;
-    const maxAbsX = Math.max(1, ...pca.points.map((p) => Math.abs(p.pc1))) * 1.25;
-    const maxAbsY = Math.max(1, ...pca.points.map((p) => Math.abs(p.pc2))) * 1.25;
+    const maxAbsX = Math.max(1, ...pca.points.map((p) => Math.abs(p.pc1))) * 1.38;
+    const maxAbsY = Math.max(1, ...pca.points.map((p) => Math.abs(p.pc2))) * 1.38;
     const sx = (v: number) => padL + ((v + maxAbsX) / (2 * maxAbsX)) * plotW;
     const sy = (v: number) => padT + plotH - ((v + maxAbsY) / (2 * maxAbsY)) * plotH;
-    return { w, h, padL, padR, padT, padB, plotW, plotH, maxAbsX, maxAbsY, sx, sy };
+    const labels = computePcaLabelLayout(
+      pca.points.map((pt) => ({
+        id: pt.id,
+        group: pt.group,
+        ax: sx(pt.pc1),
+        ay: sy(pt.pc2),
+      })),
+      {
+        minX: padL + 6,
+        maxX: padL + plotW - 6,
+        minY: padT + 6,
+        maxY: padT + plotH - 6,
+      },
+      6.5
+    );
+    return { w, h, padL, padR, padT, padB, plotW, plotH, maxAbsX, maxAbsY, sx, sy, labels };
   }, [pca.points]);
 
   if (degRows.length === 0) {
@@ -333,43 +349,90 @@ export function MultivariatePlotsPanel({
                   stroke="var(--border-hairline)"
                 />
 
-                {pca.points.map((pt, idx) => {
-                  const cx = pcaGeom.sx(pt.pc1);
-                  const cy = pcaGeom.sy(pt.pc2);
-                  const isTrt = pt.group === 'Treated';
-                  const isHover = hoverPcaId === pt.id;
-                  const labelY = cy < pcaGeom.padT + 22 ? cy + 16 : cy - 10;
-                  const staggerX = (idx % 2 === 0 ? -1 : 1) * 4;
+                {/* Leader lines strictly behind dots and label pills */}
+                {pcaGeom.labels.map((lbl) => {
+                  if (!lbl.needsLeader) return null;
+                  const isHover = hoverPcaId === lbl.id;
                   return (
-                    <g
-                      key={pt.id}
-                      onMouseEnter={() => setHoverPcaId(pt.id)}
-                      onMouseLeave={() => setHoverPcaId(null)}
-                      className="cursor-default"
-                    >
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={isHover ? 8 : 6.5}
-                        fill={isTrt ? 'var(--status-valid)' : 'var(--chart-neutral)'}
-                        fillOpacity={0.92}
-                        stroke="var(--bg-elevated)"
-                        strokeWidth={1.6}
-                      />
-                      <text
-                        x={cx + staggerX}
-                        y={labelY}
-                        textAnchor="middle"
-                        fill="var(--ink-primary)"
-                        fontFamily="JetBrains Mono, monospace"
-                        fontSize={10.5}
-                        fontWeight={isHover ? 600 : 400}
-                      >
-                        {pt.id}
-                      </text>
-                    </g>
+                    <line
+                      key={`leader-${lbl.id}`}
+                      x1={lbl.ax}
+                      y1={lbl.ay}
+                      x2={lbl.lx}
+                      y2={lbl.ly}
+                      stroke={isHover ? 'var(--accent-focus)' : 'var(--border-strong)'}
+                      strokeWidth={isHover ? 1.4 : 0.9}
+                      strokeOpacity={isHover ? 0.95 : 0.72}
+                    />
                   );
                 })}
+
+                {/* Sample dots */}
+                {pcaGeom.labels.map((lbl) => {
+                  const isTrt = lbl.group === 'Treated';
+                  const isHover = hoverPcaId === lbl.id;
+                  return (
+                    <circle
+                      key={`dot-${lbl.id}`}
+                      cx={lbl.ax}
+                      cy={lbl.ay}
+                      r={isHover ? 8 : 6.5}
+                      fill={isTrt ? 'var(--status-valid)' : 'var(--chart-neutral)'}
+                      fillOpacity={0.94}
+                      stroke="var(--bg-elevated)"
+                      strokeWidth={1.6}
+                      className="cursor-default"
+                      onMouseEnter={() => setHoverPcaId(lbl.id)}
+                      onMouseLeave={() => setHoverPcaId(null)}
+                    />
+                  );
+                })}
+
+                {/* Non-overlapping label pills (hovered item rendered last for top priority) */}
+                {[...pcaGeom.labels]
+                  .sort((a, b) => (a.id === hoverPcaId ? 1 : b.id === hoverPcaId ? -1 : 0))
+                  .map((lbl) => {
+                    const isHover = hoverPcaId === lbl.id;
+                    const isTrt = lbl.group === 'Treated';
+                    return (
+                      <g
+                        key={`pill-${lbl.id}`}
+                        transform={`translate(${lbl.lx}, ${lbl.ly})`}
+                        className="cursor-default"
+                        onMouseEnter={() => setHoverPcaId(lbl.id)}
+                        onMouseLeave={() => setHoverPcaId(null)}
+                      >
+                        <rect
+                          x={-lbl.width / 2}
+                          y={-lbl.height / 2}
+                          width={lbl.width}
+                          height={lbl.height}
+                          rx={3}
+                          fill={isHover ? 'var(--bg-hover)' : 'var(--bg-elevated)'}
+                          fillOpacity={0.96}
+                          stroke={
+                            isHover
+                              ? isTrt
+                                ? 'var(--status-valid)'
+                                : 'var(--accent-focus)'
+                              : 'var(--border-hairline)'
+                          }
+                          strokeWidth={isHover ? 1.2 : 0.8}
+                        />
+                        <text
+                          x={0}
+                          y={3.5}
+                          textAnchor="middle"
+                          fill="var(--ink-primary)"
+                          fontFamily="JetBrains Mono, monospace"
+                          fontSize={10.2}
+                          fontWeight={isHover ? 600 : 500}
+                        >
+                          {lbl.id}
+                        </text>
+                      </g>
+                    );
+                  })}
 
                 <text
                   x={pcaGeom.padL + pcaGeom.plotW / 2}

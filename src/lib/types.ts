@@ -219,9 +219,11 @@ export interface DifferentialExpressionRow {
   baseMean: number;
   log2FoldChange: number;
   tStat: number;
+  df?: number;
   pValue: number;
   padj: number;
   regulation: 'Up' | 'Down' | 'NS';
+  warning?: string;
   // Method-robustness multiverse fields
   wilcoxonU?: number;
   wilcoxonPValue?: number;
@@ -378,7 +380,7 @@ export interface ClaimVerificationResult {
 }
 
 export interface PiiRedaction {
-  kind: 'email' | 'phone' | 'ssn' | 'patient_id' | 'mrn';
+  kind: 'email' | 'phone' | 'ssn' | 'patient_id' | 'mrn' | 'name' | 'dob' | 'address' | 'clinical_id' | 'ip';
   placeholder: string;
   count: number;
 }

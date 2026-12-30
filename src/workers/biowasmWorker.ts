@@ -187,21 +187,52 @@ self.onmessage = async (event: MessageEvent<BiowasmRunRequest | { type: 'probe' 
   const start = performance.now();
 
   try {
+    const MAX_WASM_INPUT_BYTES = 50 * 1024 * 1024; // 50 MB local fast-path cap
+    const MAX_STDOUT_CHARS = 250_000;
+    const EXEC_TIMEOUT_MS = 30_000;
+
     const rawBytes =
       typeof req.content === 'string'
         ? new TextEncoder().encode(req.content)
         : new Uint8Array(req.content);
+    if (rawBytes.byteLength === 0) {
+      throw new Error('Input file is empty.');
+    }
+    if (rawBytes.byteLength > MAX_WASM_INPUT_BYTES) {
+      throw new Error(
+        `File size (${(rawBytes.byteLength / 1024 / 1024).toFixed(1)} MB) exceeds the 50 MB local Biowasm cap. Upload via S3/GCS signed URL for server-side processing.`
+      );
+    }
     const inputSha256 = await sha256HexFromBuffer(rawBytes);
-    const safeFileName = req.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const baseName = req.fileName.split(/[\\/]/).pop() ?? 'input.dat';
+    const safeFileName = baseName.replace(/^\.+/, '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'input.dat';
     const localFile = new File([rawBytes], safeFileName);
 
     self.postMessage({
       id: req.id,
       status: 'progress',
-      message: `Initializing ${spec.packageId} in WebWorker (SIMD: ${capabilities.simdSupported ? 'enabled' : 'scalar fallback'})…`,
+      message: `Initializing ${spec.packageId} in isolated WebWorker (SIMD: ${capabilities.simdSupported ? 'enabled' : 'scalar fallback'})…`,
     });
 
-    const cli = await getCli(tool);
+    const withExecTimeout = <T,>(p: Promise<T>, label: string) =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`${label} exceeded the ${EXEC_TIMEOUT_MS / 1000}s WebWorker timeout.`)),
+          EXEC_TIMEOUT_MS
+        );
+        p.then(
+          (v) => {
+            clearTimeout(timer);
+            resolve(v);
+          },
+          (e) => {
+            clearTimeout(timer);
+            reject(e);
+          }
+        );
+      });
+
+    const cli = await withExecTimeout(getCli(tool), `Loading ${spec.packageId}`);
     const mounted = await cli.mount(localFile);
     const filePath = mounted[0];
 
@@ -225,9 +256,9 @@ self.onmessage = async (event: MessageEvent<BiowasmRunRequest | { type: 'probe' 
       displayCmd = `seqtk ${subcmd} ${safeFileName}`;
     }
 
-    const res = await cli.exec(execCmd);
-    const stdout = typeof res === 'string' ? res : res.stdout ?? '';
-    const stderr = typeof res === 'string' ? '' : res.stderr ?? '';
+    const res = await withExecTimeout(cli.exec(execCmd), `Running ${tool}`);
+    const stdout = (typeof res === 'string' ? res : res.stdout ?? '').slice(0, MAX_STDOUT_CHARS);
+    const stderr = (typeof res === 'string' ? '' : res.stderr ?? '').slice(0, MAX_STDOUT_CHARS);
     const stdoutSha256 = await sha256HexFromText(`${stdout}\n${stderr}`);
 
     let summaryMetrics: Record<string, string | number> = {};

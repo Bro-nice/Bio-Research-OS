@@ -1096,7 +1096,7 @@ export default function App() {
           <div className="skeleton-line h-5 w-32 rounded-[2px]" />
         </div>
         <div className="flex-1 flex overflow-hidden">
-          <div className="hidden md:block w-[220px] border-r border-[var(--border-hairline)] bg-[var(--bg-panel)] p-4 space-y-3">
+          <div className="hidden md:block w-[256px] border-r border-[var(--border-hairline)] bg-[var(--bg-panel)] p-4 space-y-3">
             {Array.from({ length: 6 }).map((_, i) => (
               <div key={i} className="skeleton-line h-4 rounded-[2px]" style={{ width: `${70 + (i % 3) * 10}%` }} />
             ))}
@@ -1414,10 +1414,10 @@ export default function App() {
 
       {/* 3-Surface Body: Left Spine Rail + Main Canvas + Contextual Right Inspector */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Spine Rail (224px expanded / 52px icon mode) */}
+        {/* Left Spine Rail (256px expanded / 52px icon mode) */}
         <aside
           aria-label="Primary workspace navigation"
-          style={{ width: railCollapsed ? 52 : 224 }}
+          style={{ width: railCollapsed ? 52 : 256 }}
           className="hidden md:flex shrink-0 flex-col bg-[var(--bg-panel)] border-r border-[var(--border-hairline)] select-none instrument-panel-ease"
         >
           <div className="flex-1 py-3 overflow-y-auto flex flex-col">
@@ -1436,13 +1436,13 @@ export default function App() {
                     key={item.id}
                     type="button"
                     aria-current={active ? 'page' : undefined}
-                    title={railCollapsed ? label : undefined}
+                    title={label}
                     onClick={() => {
                       if (item.id === 'graph') setGraphFilterBroken(false);
                       setActiveView(item.id);
                     }}
-                    className={`relative w-full h-8 flex items-center gap-2.5 text-[13px] rounded-md cursor-pointer instrument-ease ${
-                      railCollapsed ? 'justify-center px-0' : 'px-2.5'
+                    className={`relative w-full h-8 flex items-center gap-2 text-[13px] rounded-md cursor-pointer instrument-ease ${
+                      railCollapsed ? 'justify-center px-0' : 'px-2'
                     } ${
                       active
                         ? 'text-[var(--ink-primary)] font-medium bg-[var(--bg-hover)]'
@@ -1452,7 +1452,7 @@ export default function App() {
                     <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />
                     {!railCollapsed && (
                       <>
-                        <span className="truncate flex-1 text-left">{label}</span>
+                        <span className="whitespace-nowrap flex-1 text-left">{label}</span>
                         {item.shortcut && (
                           <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
                             {item.shortcut}
@@ -1482,10 +1482,10 @@ export default function App() {
                     key={item.id}
                     type="button"
                     aria-current={active ? 'page' : undefined}
-                    title={railCollapsed ? label : undefined}
+                    title={label}
                     onClick={() => setActiveView(item.id)}
-                    className={`relative w-full h-8 flex items-center gap-2.5 text-[13px] rounded-md cursor-pointer instrument-ease ${
-                      railCollapsed ? 'justify-center px-0' : 'px-2.5'
+                    className={`relative w-full h-8 flex items-center gap-2 text-[13px] rounded-md cursor-pointer instrument-ease ${
+                      railCollapsed ? 'justify-center px-0' : 'px-2'
                     } ${
                       active
                         ? 'text-[var(--ink-primary)] font-medium bg-[var(--bg-hover)]'
@@ -1495,7 +1495,7 @@ export default function App() {
                     <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />
                     {!railCollapsed && (
                       <>
-                        <span className="truncate flex-1 text-left">{label}</span>
+                        <span className="whitespace-nowrap flex-1 text-left">{label}</span>
                         {item.shortcut && (
                           <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
                             {item.shortcut}
@@ -1641,6 +1641,8 @@ export default function App() {
                   onSaveYaml={handleSaveYaml}
                   onIngestClientRun={handleIngestClientRun}
                   onInspectNode={handleInspectNode}
+                  onMultiverseUpdate={handleMultiverseUpdate}
+                  onOpenDatasets={() => setActiveView('datasets')}
                   busy={busy}
                 />
               )}

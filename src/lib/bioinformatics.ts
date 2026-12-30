@@ -515,17 +515,154 @@ function normalCdf(z: number): number {
   return z > 0 ? 1 - prob : prob;
 }
 
+export const STAT_FORMULAS = {
+  cpmAndLfc:
+    'CPM = (count / libSize) × 10⁶; log2FC = log2((mean(Treated CPM) + 1) / (mean(Control CPM) + 1))',
+  welch:
+    't = (x̄_T − x̄_C) / √(s_T²/n_T + s_C²/n_C) on log2(CPM+1); df = (s_T²/n_T + s_C²/n_C)² / [(s_T²/n_T)²/(n_T−1) + (s_C²/n_C)²/(n_C−1)]; two-sided p = I_{df/(df+t²)}(df/2, 1/2)',
+  wilcoxon:
+    'U = R_C − n_C(n_C+1)/2; exact DP for untied n ≤ 8, else continuity- & tie-corrected normal z = (|U − n_C n_T/2| − 0.5) / √(n_C n_T(N+1 − Σ(t³−t)/(N(N−1)))/12)',
+  bhFdr:
+    'BH padj_(i) = min_{j≥i} clamp_{[0,1]}(m · p_(j) / j) enforcing non-decreasing monotonicity in sorted raw p',
+  pca:
+    'Dual Gram K = X_c X_cᵀ / (n−1) on gene-centered log2(CPM+1); exact Jacobi orthogonal eigendecomposition; scores = U_k √(λ_k(n−1)); var%_k = λ_k / Σλ',
+  zScore:
+    'z_{g,s} = (x_{g,s} − μ_g) / s_g on log2(CPM+1), sample SD (ddof=1), clamped to [−3, +3]; zero-SD rows set to 0 with warning',
+  pearson:
+    'r_{i,j} = Σ(x_{i,g} − x̄_i)(x_{j,g} − x̄_j) / √(Σ(x_{i,g} − x̄_i)² · Σ(x_{j,g} − x̄_j)²); constant samples flagged',
+  hypergeometric:
+    'One-sided ORA p = P(X ≥ k) = Σ_{i=k}^{min(M,n)} C(M,i)C(N−M,n−i) / C(N,n); BH FDR adjusted per direction',
+  phred:
+    'Phred Q = −10 · log10(P_error); dashed reference line indicates Study Goal minimum Q threshold',
+} as const;
+
+export function computeCpmAndLog2FoldChange(
+  controlCounts: number[],
+  treatedCounts: number[],
+  ctrlTotals: number[],
+  trtTotals: number[]
+): {
+  ctrlCpm: number[];
+  trtCpm: number[];
+  controlMeanCpm: number;
+  treatedMeanCpm: number;
+  baseMean: number;
+  log2FoldChange: number;
+  sanitizedCount: number;
+} {
+  let sanitizedCount = 0;
+  const clean = (v: number): number => {
+    if (!Number.isFinite(v) || v < 0) {
+      sanitizedCount += 1;
+      return 0;
+    }
+    return v;
+  };
+  const ctrlCpm = controlCounts.map((c, idx) => {
+    const lib = Number.isFinite(ctrlTotals[idx]) && ctrlTotals[idx] > 0 ? ctrlTotals[idx] : 1;
+    return (clean(c) / lib) * 1_000_000;
+  });
+  const trtCpm = treatedCounts.map((c, idx) => {
+    const lib = Number.isFinite(trtTotals[idx]) && trtTotals[idx] > 0 ? trtTotals[idx] : 1;
+    return (clean(c) / lib) * 1_000_000;
+  });
+  const controlMeanCpm = ctrlCpm.reduce((a, b) => a + b, 0) / Math.max(1, ctrlCpm.length);
+  const treatedMeanCpm = trtCpm.reduce((a, b) => a + b, 0) / Math.max(1, trtCpm.length);
+  const baseMean = (controlMeanCpm + treatedMeanCpm) / 2;
+  const log2FoldChange = Math.log2((treatedMeanCpm + 1) / (controlMeanCpm + 1));
+  return { ctrlCpm, trtCpm, controlMeanCpm, treatedMeanCpm, baseMean, log2FoldChange, sanitizedCount };
+}
+
+export function computeWelchTTest(
+  controlLogValues: number[],
+  treatedLogValues: number[]
+): { tStat: number; df: number; pValue: number; warning?: string } {
+  const cVals = controlLogValues.filter((v) => Number.isFinite(v));
+  const tVals = treatedLogValues.filter((v) => Number.isFinite(v));
+  const n1 = cVals.length;
+  const n2 = tVals.length;
+  const nonFiniteDropped = controlLogValues.length - n1 + (treatedLogValues.length - n2);
+
+  if (n1 < 2 || n2 < 2) {
+    return {
+      tStat: 0,
+      df: Math.max(1, n1 + n2 - 2),
+      pValue: 1,
+      warning: `Insufficient finite replicates for Welch t-test (n_ctrl=${n1}, n_trt=${n2}).`,
+    };
+  }
+
+  const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+  const sampleVar = (arr: number[], m: number) =>
+    arr.reduce((acc, v) => acc + (v - m) ** 2, 0) / (arr.length - 1);
+
+  const m1 = mean(cVals);
+  const m2 = mean(tVals);
+  const v1 = sampleVar(cVals, m1);
+  const v2 = sampleVar(tVals, m2);
+  const s1 = v1 / n1;
+  const s2 = v2 / n2;
+  const seSq = s1 + s2;
+
+  if (seSq === 0) {
+    const df = n1 + n2 - 2;
+    if (m1 === m2) {
+      return {
+        tStat: 0,
+        df,
+        pValue: 1,
+        warning:
+          nonFiniteDropped > 0
+            ? `Zero variance in both groups (${nonFiniteDropped} non-finite value(s) excluded); p=1.`
+            : 'Zero variance in both groups with equal means; p=1.',
+      };
+    }
+    return {
+      tStat: 0,
+      df,
+      pValue: 1,
+      warning: 'Degenerate zero variance in both groups with differing means; use nonparametric rank-sum test.',
+    };
+  }
+
+  const se = Math.sqrt(seSq);
+  const tStat = (m2 - m1) / se;
+  const dfNum = seSq * seSq;
+  const dfDen = (s1 * s1) / (n1 - 1) + (s2 * s2) / (n2 - 1);
+  const df = dfDen > 0 ? Math.max(1, dfNum / dfDen) : n1 + n2 - 2;
+  const pValue = exactStudentTwoSidedPValue(Math.abs(tStat), df);
+
+  return {
+    tStat,
+    df,
+    pValue,
+    warning:
+      nonFiniteDropped > 0
+        ? `${nonFiniteDropped} non-finite replicate value(s) excluded from Welch t-test.`
+        : undefined,
+  };
+}
+
 export function computeWilcoxonRankSum(
   groupA: number[],
   groupB: number[]
-): { uStat: number; pValue: number } {
-  const n1 = groupA.length;
-  const n2 = groupB.length;
-  if (n1 === 0 || n2 === 0) return { uStat: 0, pValue: 1 };
+): { uStat: number; pValue: number; tieCorrected?: boolean; warning?: string } {
+  const cleanA = groupA.filter((v) => Number.isFinite(v));
+  const cleanB = groupB.filter((v) => Number.isFinite(v));
+  const dropped = groupA.length - cleanA.length + (groupB.length - cleanB.length);
+  const n1 = cleanA.length;
+  const n2 = cleanB.length;
+  if (n1 === 0 || n2 === 0) {
+    return {
+      uStat: 0,
+      pValue: 1,
+      warning: `Insufficient finite observations for Wilcoxon rank-sum test (n1=${n1}, n2=${n2}).`,
+    };
+  }
 
   const combined = [
-    ...groupA.map((v) => ({ v, grp: 0 })),
-    ...groupB.map((v) => ({ v, grp: 1 })),
+    ...cleanA.map((v) => ({ v, grp: 0 })),
+    ...cleanB.map((v) => ({ v, grp: 1 })),
   ].sort((a, b) => a.v - b.v);
 
   let rankSumA = 0;
@@ -556,7 +693,12 @@ export function computeWilcoxonRankSum(
       tail += mannWhitneyExactCount(n1, n2, u);
     }
     const pTwoSided = Math.min(1, (2 * tail) / totalWays);
-    return { uStat: uMin, pValue: Math.max(1e-30, pTwoSided) };
+    return {
+      uStat: uMin,
+      pValue: Math.max(1e-30, pTwoSided),
+      tieCorrected: false,
+      warning: dropped > 0 ? `${dropped} non-finite value(s) excluded.` : undefined,
+    };
   }
 
   const nTotal = n1 + n2;
@@ -574,15 +716,30 @@ export function computeWilcoxonRankSum(
     nTotal > 1 ? nTotal + 1 - tieCorrection / (nTotal * (nTotal - 1)) : nTotal + 1;
   const varU = Math.max(0, (n1 * n2 * varTerm) / 12);
   const sdU = Math.sqrt(varU);
-  if (sdU === 0) return { uStat: uMin, pValue: 1 };
-  const z = (Math.abs(uA - meanU) - 0.5) / sdU;
-  return { uStat: uMin, pValue: Math.max(1e-30, Math.min(1, 2 * (1 - normalCdf(Math.max(0, z))))) };
+  if (sdU === 0) {
+    return {
+      uStat: uMin,
+      pValue: 1,
+      tieCorrected: hasTies,
+      warning: 'All observations are tied; rank-sum variance is 0 (p=1).',
+    };
+  }
+  const z = Math.max(0, (Math.abs(uA - meanU) - 0.5) / sdU);
+  return {
+    uStat: uMin,
+    pValue: Math.max(1e-30, Math.min(1, 2 * (1 - normalCdf(z)))),
+    tieCorrected: hasTies,
+    warning: dropped > 0 ? `${dropped} non-finite value(s) excluded.` : undefined,
+  };
 }
 
-function adjustBh(pValues: number[]): number[] {
+export function adjustBh(pValues: number[]): number[] {
   const m = pValues.length;
   if (m === 0) return [];
-  const indexed = pValues.map((p, index) => ({ index, p }));
+  const indexed = pValues.map((p, index) => ({
+    index,
+    p: Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 1,
+  }));
   indexed.sort((a, b) => a.p - b.p);
   const adjusted = new Array<number>(m);
   let runningMin = 1;
@@ -590,7 +747,7 @@ function adjustBh(pValues: number[]): number[] {
     const rank = i + 1;
     const bh = (indexed[i].p * m) / rank;
     runningMin = Math.min(runningMin, bh);
-    adjusted[indexed[i].index] = Math.max(1e-30, Math.min(1, runningMin));
+    adjusted[indexed[i].index] = Math.max(0, Math.min(1, runningMin));
   }
   return adjusted;
 }
@@ -616,64 +773,56 @@ export function runDifferentialQuantification(
 
   if (entries.length === 0) return [];
 
-  const ctrlIndices = entries[0].controlCounts
-    .map((_, idx) => idx)
-    .filter((idx) => !excluded.has(`ctrl_${idx + 1}`));
-  const trtIndices = entries[0].treatedCounts
-    .map((_, idx) => idx)
-    .filter((idx) => !excluded.has(`trt_${idx + 1}`));
+  const nCtrlAll = entries[0].controlCounts.length;
+  const nTrtAll = entries[0].treatedCounts.length;
+  const ctrlIndices = Array.from({ length: nCtrlAll }, (_, idx) => idx).filter(
+    (idx) => !excluded.has(`ctrl_${idx + 1}`)
+  );
+  const trtIndices = Array.from({ length: nTrtAll }, (_, idx) => idx).filter(
+    (idx) => !excluded.has(`trt_${idx + 1}`)
+  );
 
-  const activeCtrlIdx = ctrlIndices.length >= 2 ? ctrlIndices : entries[0].controlCounts.map((_, i) => i);
-  const activeTrtIdx = trtIndices.length >= 2 ? trtIndices : entries[0].treatedCounts.map((_, i) => i);
+  const activeCtrlIdx = ctrlIndices.length >= 2 ? ctrlIndices : Array.from({ length: nCtrlAll }, (_, i) => i);
+  const activeTrtIdx = trtIndices.length >= 2 ? trtIndices : Array.from({ length: nTrtAll }, (_, i) => i);
+
+  const safeCount = (v: number | undefined): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
 
   const ctrlTotals = activeCtrlIdx.map((cIdx) =>
-    Math.max(1, entries.reduce((sum, e) => sum + (e.controlCounts[cIdx] ?? 0), 0))
+    Math.max(1, entries.reduce((sum, e) => sum + safeCount(e.controlCounts[cIdx]), 0))
   );
   const trtTotals = activeTrtIdx.map((tIdx) =>
-    Math.max(1, entries.reduce((sum, e) => sum + (e.treatedCounts[tIdx] ?? 0), 0))
+    Math.max(1, entries.reduce((sum, e) => sum + safeCount(e.treatedCounts[tIdx]), 0))
   );
 
   const rawRows: DifferentialExpressionRow[] = entries.map((entry) => {
-    const ctrlSub = activeCtrlIdx.map((idx) => entry.controlCounts[idx] ?? 0);
-    const trtSub = activeTrtIdx.map((idx) => entry.treatedCounts[idx] ?? 0);
+    const ctrlSub = activeCtrlIdx.map((idx) => entry.controlCounts[idx] ?? Number.NaN);
+    const trtSub = activeTrtIdx.map((idx) => entry.treatedCounts[idx] ?? Number.NaN);
 
-    const ctrlCpm = ctrlSub.map((c, idx) => (c / ctrlTotals[idx]) * 1_000_000);
-    const trtCpm = trtSub.map((c, idx) => (c / trtTotals[idx]) * 1_000_000);
-
-    const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length);
-    const variance = (arr: number[], m: number) =>
-      arr.length > 1
-        ? arr.reduce((acc, v) => acc + (v - m) ** 2, 0) / (arr.length - 1)
-        : 0;
-
-    const cMean = mean(ctrlCpm);
-    const tMean = mean(trtCpm);
-    const baseMean = (cMean + tMean) / 2;
-
-    // Log2 fold change with pseudocount of 1 CPM
-    const log2FoldChange = Math.log2((tMean + 1) / (cMean + 1));
+    const norm = computeCpmAndLog2FoldChange(ctrlSub, trtSub, ctrlTotals, trtTotals);
+    const allZero =
+      norm.ctrlCpm.every((v) => v === 0) && norm.trtCpm.every((v) => v === 0);
 
     // Lens 1: Exact Welch's t-test with Welch-Satterthwaite df on log2(CPM + 1)
-    const cLog = ctrlCpm.map((v) => Math.log2(v + 1));
-    const tLog = trtCpm.map((v) => Math.log2(v + 1));
-    const cLogM = mean(cLog);
-    const tLogM = mean(tLog);
-    const n1 = Math.max(1, cLog.length);
-    const n2 = Math.max(1, tLog.length);
-    const v1 = Math.max(1e-8, variance(cLog, cLogM));
-    const v2 = Math.max(1e-8, variance(tLog, tLogM));
-    const s1 = v1 / n1;
-    const s2 = v2 / n2;
-    const se = Math.sqrt(s1 + s2);
-    const tStat = (tLogM - cLogM) / se;
-    const dfNum = (s1 + s2) ** 2;
-    const dfDen =
-      (n1 > 1 ? (s1 * s1) / (n1 - 1) : 0) + (n2 > 1 ? (s2 * s2) / (n2 - 1) : 0);
-    const df = dfDen > 0 ? Math.max(1, dfNum / dfDen) : Math.max(1, n1 + n2 - 2);
-    const pValue = exactStudentTwoSidedPValue(Math.abs(tStat), df);
+    const cLog = norm.ctrlCpm.map((v) => Math.log2(v + 1));
+    const tLog = norm.trtCpm.map((v) => Math.log2(v + 1));
+    const welch = computeWelchTTest(cLog, tLog);
 
     // Lens 2: Exact Mann-Whitney U (Wilcoxon rank-sum) nonparametric test on CPM
-    const wilcox = computeWilcoxonRankSum(ctrlCpm, trtCpm);
+    const wilcox = computeWilcoxonRankSum(norm.ctrlCpm, norm.trtCpm);
+
+    const rowWarnings: string[] = [];
+    if (norm.sanitizedCount > 0) {
+      rowWarnings.push(`${norm.sanitizedCount} missing/negative/non-finite count(s) sanitized to 0.`);
+    }
+    if (allZero) {
+      rowWarnings.push('All-zero expression across active replicates.');
+    } else if (welch.warning) {
+      rowWarnings.push(welch.warning);
+    }
+    if (wilcox.warning && !allZero) {
+      rowWarnings.push(wilcox.warning);
+    }
 
     return {
       gene: entry.gene,
@@ -681,14 +830,16 @@ export function runDifferentialQuantification(
       pathway: entry.pathway,
       controlCounts: entry.controlCounts,
       treatedCounts: entry.treatedCounts,
-      controlMeanCpm: Number(cMean.toFixed(1)),
-      treatedMeanCpm: Number(tMean.toFixed(1)),
-      baseMean: Number(baseMean.toFixed(1)),
-      log2FoldChange: Number(log2FoldChange.toFixed(3)),
-      tStat: Number(tStat.toFixed(3)),
-      pValue: Number(pValue.toExponential(3)),
-      padj: pValue,
+      controlMeanCpm: Number(norm.controlMeanCpm.toFixed(1)),
+      treatedMeanCpm: Number(norm.treatedMeanCpm.toFixed(1)),
+      baseMean: Number(norm.baseMean.toFixed(1)),
+      log2FoldChange: Number(norm.log2FoldChange.toFixed(3)),
+      tStat: Number(welch.tStat.toFixed(3)),
+      df: Number(welch.df.toFixed(2)),
+      pValue: Number(welch.pValue.toExponential(3)),
+      padj: welch.pValue,
       regulation: 'NS' as 'Up' | 'Down' | 'NS',
+      warning: rowWarnings.length > 0 ? rowWarnings.join(' ') : undefined,
       wilcoxonU: wilcox.uStat,
       wilcoxonPValue: Number(wilcox.pValue.toExponential(3)),
       wilcoxonPadj: wilcox.pValue,
@@ -1003,6 +1154,7 @@ export function serializeDegCsv(degRows: DifferentialExpressionRow[]): string {
     'baseMean',
     'log2FoldChange',
     'tStat',
+    'df',
     'pValue',
     'padj',
     'regulation',
@@ -1011,6 +1163,7 @@ export function serializeDegCsv(degRows: DifferentialExpressionRow[]): string {
     'wilcoxonPadj',
     'wilcoxonRegulation',
     'robustness',
+    'warning',
   ].join(',');
   const lines = degRows.map((r) =>
     [
@@ -1022,6 +1175,7 @@ export function serializeDegCsv(degRows: DifferentialExpressionRow[]): string {
       r.baseMean,
       r.log2FoldChange,
       r.tStat,
+      r.df ?? '',
       r.pValue,
       r.padj,
       csvCell(r.regulation),
@@ -1030,6 +1184,7 @@ export function serializeDegCsv(degRows: DifferentialExpressionRow[]): string {
       r.wilcoxonPadj ?? '',
       csvCell(r.wilcoxonRegulation ?? ''),
       csvCell(r.robustness ?? ''),
+      csvCell(r.warning ?? ''),
     ].join(',')
   );
   return [header, ...lines].join('\n') + '\n';
@@ -1093,7 +1248,7 @@ function buildActiveSampleLogCpm(
 }
 
 // Exact Jacobi eigendecomposition for real symmetric matrices (guaranteed orthogonal eigenvectors)
-function jacobiEigenSymmetric(matrix: number[][]): { eigenvalues: number[]; eigenvectors: number[][] } {
+export function jacobiEigenSymmetric(matrix: number[][]): { eigenvalues: number[]; eigenvectors: number[][] } {
   const n = matrix.length;
   const A = matrix.map((row) => [...row]);
   const V: number[][] = Array.from({ length: n }, (_, i) =>

@@ -384,15 +384,23 @@ export function KnowledgeGraphView({
       {/* Full-Bleed Dot-Grid Infinite DAG Canvas */}
       <div
         ref={canvasRef}
-        className="flex-1 overflow-auto evidence-dot-grid flex items-start justify-center p-4"
+        className="flex-1 overflow-auto relative isolate flex items-start justify-center p-4 bg-[var(--bg-canvas)]"
       >
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 z-0 pointer-events-none evidence-dot-grid"
+          style={{
+            minWidth: Math.round(layout.width * effectiveScale) + 32,
+            minHeight: Math.round(layout.height * effectiveScale) + 32,
+          }}
+        />
         <svg
           width={Math.round(layout.width * effectiveScale)}
           height={Math.round(layout.height * effectiveScale)}
           viewBox={`0 0 ${layout.width} ${layout.height}`}
           role="img"
           aria-label="Interactive Bio-Research OS Causal Evidence Graph"
-          className="block shrink-0"
+          className="block shrink-0 relative z-10"
         >
           {COLUMN_ORDER.map((col, idx) => (
             <text
@@ -449,92 +457,116 @@ export function KnowledgeGraphView({
             );
           })}
 
-          {project.nodes.map((node) => {
-            const pos = layout.positions.get(node.id);
-            if (!pos) return null;
+          {[...project.nodes]
+            .sort((a, b) => {
+              const aSelf = activeFocusId === a.id;
+              const bSelf = activeFocusId === b.id;
+              const aActive =
+                aSelf ||
+                ((!brokenIds || brokenIds.has(a.id)) &&
+                  (activeFocusId === null || lineage.upstream.has(a.id) || lineage.downstream.has(a.id)));
+              const bActive =
+                bSelf ||
+                ((!brokenIds || brokenIds.has(b.id)) &&
+                  (activeFocusId === null || lineage.upstream.has(b.id) || lineage.downstream.has(b.id)));
+              if (aActive !== bActive) return aActive ? 1 : -1;
+              if (aSelf !== bSelf) return aSelf ? 1 : -1;
+              return 0;
+            })
+            .map((node) => {
+              const pos = layout.positions.get(node.id);
+              if (!pos) return null;
 
-            const isSelf = activeFocusId === node.id;
-            const isUp = lineage.upstream.has(node.id);
-            const isDown = lineage.downstream.has(node.id);
-            const passesBrokenFilter = !brokenIds || brokenIds.has(node.id);
-            const dimmed =
-              (!passesBrokenFilter && !isSelf) ||
-              (activeFocusId !== null && !isSelf && !isUp && !isDown);
+              const isSelf = activeFocusId === node.id;
+              const isUp = lineage.upstream.has(node.id);
+              const isDown = lineage.downstream.has(node.id);
+              const passesBrokenFilter = !brokenIds || brokenIds.has(node.id);
+              const dimmed =
+                (!passesBrokenFilter && !isSelf) ||
+                (activeFocusId !== null && !isSelf && !isUp && !isDown);
 
-            const borderColor = isSelf
-              ? 'var(--accent-focus)'
-              : isUp
-                ? 'var(--status-valid)'
-                : isDown
-                  ? 'var(--status-stale)'
-                  : node.epistemic?.status === 'INVALIDATED'
-                    ? 'var(--status-invalid)'
-                    : node.epistemic?.status === 'STALE'
-                      ? 'var(--status-stale)'
-                      : 'var(--border-strong)';
+              const borderColor = isSelf
+                ? 'var(--accent-focus)'
+                : isUp
+                  ? 'var(--status-valid)'
+                  : isDown
+                    ? 'var(--status-stale)'
+                    : node.epistemic?.status === 'INVALIDATED'
+                      ? 'var(--status-invalid)'
+                      : node.epistemic?.status === 'STALE'
+                        ? 'var(--status-stale)'
+                        : 'var(--border-strong)';
 
-            const lines = wrapTitle(node.label, 21);
+              const lines = wrapTitle(node.label, 21);
 
-            return (
-              <g
-                key={node.id}
-                transform={`translate(${pos.x}, ${pos.y})`}
-                opacity={dimmed ? 0.18 : 1}
-                className="cursor-pointer instrument-graph-ease"
-                onMouseEnter={() => setHoveredId(node.id)}
-                onMouseLeave={() => setHoveredId(null)}
-                onClick={() => onInspectNode(node.id)}
-                role="button"
-                tabIndex={0}
-                aria-label={`Inspect ${node.id}: ${node.label}`}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onInspectNode(node.id);
-                  }
-                }}
-              >
-                <title>{`${node.id} — ${node.label}`}</title>
-                <rect
-                  width={layout.nodeWidth}
-                  height={layout.nodeHeight}
-                  rx={2}
-                  fill="var(--bg-elevated)"
-                  stroke={borderColor}
-                  strokeWidth={isSelf || isUp || isDown ? 1.5 : 1}
-                />
-                <circle cx={12} cy={17} r={3.5} fill={statusDotColor(node)} />
-                <text
-                  x={22}
-                  y={20.5}
-                  fontFamily="JetBrains Mono, monospace"
-                  fontSize={10.5}
-                  fontWeight={500}
-                  fill="var(--ink-muted)"
+              return (
+                <g
+                  key={node.id}
+                  transform={`translate(${pos.x}, ${pos.y})`}
+                  className="cursor-pointer instrument-graph-ease"
+                  onMouseEnter={() => setHoveredId(node.id)}
+                  onMouseLeave={() => setHoveredId(null)}
+                  onClick={() => onInspectNode(node.id)}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Inspect ${node.id}: ${node.label}`}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onInspectNode(node.id);
+                    }
+                  }}
                 >
-                  {node.id}
-                </text>
-                {lines.map((line, i) => (
-                  <text
-                    key={i}
-                    x={11}
-                    y={40 + i * 16}
-                    fontFamily="Inter, sans-serif"
-                    fontSize={12}
-                    fontWeight={500}
-                    fill="var(--ink-primary)"
-                  >
-                    {line}
-                  </text>
-                ))}
-              </g>
-            );
-          })}
+                  <title>{`${node.id} — ${node.label}`}</title>
+                  {/* Solid opaque backing keeps dot-grid strictly behind dimmed cards */}
+                  <rect
+                    width={layout.nodeWidth}
+                    height={layout.nodeHeight}
+                    rx={2}
+                    fill="var(--bg-canvas)"
+                  />
+                  <g opacity={dimmed ? 0.28 : 1} className="instrument-graph-ease">
+                    <rect
+                      width={layout.nodeWidth}
+                      height={layout.nodeHeight}
+                      rx={2}
+                      fill="var(--bg-elevated)"
+                      stroke={borderColor}
+                      strokeWidth={isSelf || isUp || isDown ? 1.5 : 1}
+                    />
+                    <circle cx={12} cy={17} r={3.5} fill={statusDotColor(node)} />
+                    <text
+                      x={22}
+                      y={20.5}
+                      fontFamily="JetBrains Mono, monospace"
+                      fontSize={10.5}
+                      fontWeight={500}
+                      fill="var(--ink-muted)"
+                    >
+                      {node.id}
+                    </text>
+                    {lines.map((line, i) => (
+                      <text
+                        key={i}
+                        x={11}
+                        y={40 + i * 16}
+                        fontFamily="Inter, sans-serif"
+                        fontSize={12}
+                        fontWeight={500}
+                        fill="var(--ink-primary)"
+                      >
+                        {line}
+                      </text>
+                    ))}
+                  </g>
+                </g>
+              );
+            })}
         </svg>
       </div>
 
       {/* Discreet Bottom-Left Zoom Controls */}
-      <div className="absolute bottom-4 left-4 inline-flex items-center bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] divide-x divide-[var(--border-hairline)] text-[12px] font-mono">
+      <div className="absolute bottom-4 left-4 z-20 inline-flex items-center bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] divide-x divide-[var(--border-hairline)] text-[12px] font-mono">
         <button
           type="button"
           aria-label="Zoom out"

@@ -11,29 +11,81 @@ Production companion service for workloads that exceed browser WebAssembly:
 from __future__ import annotations
 
 import hashlib
+import hmac
+import json
 import os
+import time
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
+ALLOWED_DATA_DIR = os.path.realpath(os.getenv("BIO_ENGINE_DATA_DIR", "/data"))
+BIO_ENGINE_TOKEN = os.getenv("BIO_ENGINE_TOKEN", "").strip()
+
 app = FastAPI(
     title="Bio-Research OS Scientific Core & Provenance API",
-    version="1.1.0",
+    version="1.2.0",
     description=(
         "Containerized Python control plane for PyDESeq2, Scanpy, R/Bioconductor bridges, "
         "Pydantic RO-Crate 1.1 validation, and optional Rust PyO3 hot paths."
     ),
 )
 
+_raw_origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",") if o.strip() and o.strip() != "*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(","),
+    allow_origins=_raw_origins or ["http://localhost:3000"],
     allow_credentials=True,
     allow_methods=["GET", "POST"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-Id", "Traceparent"],
 )
+
+
+def require_service_token(authorization: Optional[str] = Header(default=None)) -> None:
+    """When BIO_ENGINE_TOKEN is set, require constant-time Bearer token authentication on compute routes."""
+    if not BIO_ENGINE_TOKEN:
+        return
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing service Bearer token.")
+    provided = authorization[7:].strip()
+    if not hmac.compare_digest(provided, BIO_ENGINE_TOKEN):
+        raise HTTPException(status_code=403, detail="Invalid service Bearer token.")
+
+
+def _confine_data_path(user_path: str, allowed_ext: str) -> str:
+    if "\x00" in user_path:
+        raise HTTPException(status_code=400, detail="Invalid file path.")
+    candidate = user_path.strip()
+    if not candidate.lower().endswith(allowed_ext):
+        raise HTTPException(status_code=400, detail=f"Only {allowed_ext} files are permitted.")
+    joined = candidate if os.path.isabs(candidate) else os.path.join(ALLOWED_DATA_DIR, candidate)
+    resolved = os.path.realpath(joined)
+    if not resolved.startswith(ALLOWED_DATA_DIR + os.sep):
+        raise HTTPException(status_code=403, detail="Access denied: file path escapes configured data directory.")
+    return resolved
+
+
+@app.middleware("http")
+async def structured_logging_middleware(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+    print(
+        json.dumps(
+            {
+                "service": "bio-engine",
+                "method": request.method,
+                "path": request.url.path,
+                "status": response.status_code,
+                "durationMs": duration_ms,
+                "requestId": request.headers.get("x-request-id", ""),
+            }
+        ),
+        flush=True,
+    )
+    return response
 
 
 class CountRow(BaseModel):
@@ -43,11 +95,11 @@ class CountRow(BaseModel):
 
 
 class DeseqRequest(BaseModel):
-    project_id: str
-    dataset_sha256: str
-    rows: List[CountRow] = Field(..., min_length=2)
-    lfc_threshold: float = 1.0
-    padj_threshold: float = 0.05
+    project_id: str = Field(..., min_length=1, max_length=80)
+    dataset_sha256: str = Field(..., min_length=1, max_length=128)
+    rows: List[CountRow] = Field(..., min_length=2, max_length=60_000)
+    lfc_threshold: float = Field(default=1.0, gt=0.0, le=20.0)
+    padj_threshold: float = Field(default=0.05, gt=0.0, le=1.0)
     method: Literal["pydeseq2", "welch_scipy", "r_deseq2_script"] = "pydeseq2"
 
 
@@ -218,8 +270,9 @@ def verify_claim(req: ClaimVerifyRequest) -> ClaimVerifyResponse:
     )
 
 
-@app.post("/v1/scrna/qc")
+@app.post("/v1/scrna/qc", dependencies=[Depends(require_service_token)])
 def scrna_qc(req: ScanpyQcRequest) -> Dict[str, Any]:
+    safe_path = _confine_data_path(req.h5ad_path, ".h5ad")
     try:
         import scanpy as sc  # noqa: F401
     except Exception as exc:
@@ -231,12 +284,12 @@ def scrna_qc(req: ScanpyQcRequest) -> Dict[str, Any]:
             ),
         ) from exc
 
-    if not os.path.exists(req.h5ad_path):
-        raise HTTPException(status_code=404, detail=f"AnnData file not found: {req.h5ad_path}")
+    if not os.path.exists(safe_path):
+        raise HTTPException(status_code=404, detail="AnnData file not found inside data directory.")
 
     import scanpy as sc
 
-    adata = sc.read_h5ad(req.h5ad_path)
+    adata = sc.read_h5ad(safe_path)
     adata.var["mt"] = adata.var_names.str.startswith("MT-")
     sc.pp.calculate_qc_metrics(adata, qc_vars=["mt"], inplace=True)
     initial_cells = int(adata.n_obs)
@@ -251,7 +304,7 @@ def scrna_qc(req: ScanpyQcRequest) -> Dict[str, Any]:
     }
 
 
-@app.post("/v1/deg/analyze", response_model=DeseqResponse)
+@app.post("/v1/deg/analyze", response_model=DeseqResponse, dependencies=[Depends(require_service_token)])
 def analyze_deg(req: DeseqRequest) -> DeseqResponse:
     import numpy as np
     import pandas as pd
@@ -272,6 +325,11 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
             raise HTTPException(
                 status_code=400,
                 detail="All genes must have identical replicate counts for control and treated groups.",
+            )
+        if any(c < 0 for c in r.control_counts) or any(c < 0 for c in r.treated_counts):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Gene '{r.gene}' contains negative counts; RNA-seq raw counts must be >= 0.",
             )
 
     samples = [f"ctrl_{i+1}" for i in range(n_ctrl)] + [f"trt_{i+1}" for i in range(n_trt)]
@@ -304,7 +362,7 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
             engine_label = "pydeseq2-nb-glm"
             for gene, rec in df.iterrows():
                 lfc = float(rec["log2FoldChange"])
-                padj = float(rec["padj"])
+                padj = float(min(1.0, max(0.0, rec["padj"])))
                 reg: Literal["Up", "Down", "NS"] = (
                     "Up"
                     if padj <= req.padj_threshold and lfc >= req.lfc_threshold
@@ -317,7 +375,7 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
                         gene=str(gene),
                         base_mean=round(float(rec["baseMean"]), 2),
                         log2_fold_change=round(lfc, 4),
-                        pvalue=float(rec["pvalue"]),
+                        pvalue=float(min(1.0, max(0.0, rec["pvalue"]))),
                         padj=padj,
                         regulation=reg,
                     )
@@ -331,17 +389,23 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
                 ),
             ) from exc
     else:
-        warning = "Executed SciPy Welch t-test on log2(CPM+1); NOT a negative-binomial DESeq2 model."
+        zero_var_genes = 0
         lib_sizes = count_matrix.sum(axis=1).replace(0, 1)
         cpm = count_matrix.div(lib_sizes, axis=0) * 1_000_000.0
         log_cpm = np.log2(cpm + 1.0)
         pvals: List[float] = []
         temp: List[Dict[str, float | str]] = []
         for gene in count_matrix.columns:
-            c_vals = log_cpm.loc[samples[:n_ctrl], gene].to_numpy()
-            t_vals = log_cpm.loc[samples[n_ctrl:], gene].to_numpy()
-            _, pval = stats.ttest_ind(t_vals, c_vals, equal_var=False)
-            pval = float(1.0 if np.isnan(pval) else pval)
+            c_vals = log_cpm.loc[samples[:n_ctrl], gene].to_numpy(dtype=float)
+            t_vals = log_cpm.loc[samples[n_ctrl:], gene].to_numpy(dtype=float)
+            c_var = float(np.var(c_vals, ddof=1)) if len(c_vals) > 1 else 0.0
+            t_var = float(np.var(t_vals, ddof=1)) if len(t_vals) > 1 else 0.0
+            if c_var == 0.0 and t_var == 0.0:
+                zero_var_genes += 1
+                pval = 1.0
+            else:
+                _, raw_p = stats.ttest_ind(t_vals, c_vals, equal_var=False)
+                pval = float(1.0 if not np.isfinite(raw_p) else min(1.0, max(0.0, raw_p)))
             c_mean = float(cpm.loc[samples[:n_ctrl], gene].mean())
             t_mean = float(cpm.loc[samples[n_ctrl:], gene].mean())
             lfc = float(np.log2((t_mean + 1.0) / (c_mean + 1.0)))
@@ -354,10 +418,10 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
                     "pvalue": pval,
                 }
             )
-        padjs = stats.false_discovery_control(pvals, method="bh")
+        padjs = stats.false_discovery_control(pvals, method="bh") if pvals else []
         for item, padj in zip(temp, padjs):
             lfc = float(item["log2_fold_change"])
-            padj_f = float(padj)
+            padj_f = float(min(1.0, max(0.0, padj))) if np.isfinite(padj) else 1.0
             reg = (
                 "Up"
                 if padj_f <= req.padj_threshold and lfc >= req.lfc_threshold
@@ -375,6 +439,10 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
                     regulation=reg,
                 )
             )
+        warn_parts = ["Executed SciPy Welch t-test on log2(CPM+1); NOT a negative-binomial DESeq2 model."]
+        if zero_var_genes > 0:
+            warn_parts.append(f"{zero_var_genes} zero-variance gene(s) set to p=1.0.")
+        warning = " ".join(warn_parts)
 
     results_digest = _sha256_bytes(
         ",".join(f"{r.gene}:{r.log2_fold_change}:{r.padj}" for r in out_rows).encode("utf-8")

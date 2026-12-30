@@ -46,6 +46,7 @@ export interface PyodideRunResponse {
   codeHash: string;
   randomSeed: number;
   durationMs: number;
+  memoryBytes?: number;
 }
 
 export function buildPyodidePreludeDocs(): string {
