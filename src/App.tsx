@@ -1414,10 +1414,10 @@ export default function App() {
 
       {/* 3-Surface Body: Left Spine Rail + Main Canvas + Contextual Right Inspector */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Spine Rail (256px expanded / 52px icon mode) */}
+        {/* Left Spine Rail (268px expanded / 52px icon mode) */}
         <aside
           aria-label="Primary workspace navigation"
-          style={{ width: railCollapsed ? 52 : 256 }}
+          style={{ width: railCollapsed ? 52 : 268 }}
           className="hidden md:flex shrink-0 flex-col bg-[var(--bg-panel)] border-r border-[var(--border-hairline)] select-none instrument-panel-ease"
         >
           <div className="flex-1 py-3 overflow-y-auto flex flex-col">
@@ -1452,9 +1452,9 @@ export default function App() {
                     <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />
                     {!railCollapsed && (
                       <>
-                        <span className="whitespace-nowrap flex-1 text-left">{label}</span>
+                        <span className="whitespace-nowrap min-w-0 flex-1 text-left">{label}</span>
                         {item.shortcut && (
-                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
+                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0 pl-1">
                             {item.shortcut}
                           </span>
                         )}
@@ -1495,9 +1495,9 @@ export default function App() {
                     <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />
                     {!railCollapsed && (
                       <>
-                        <span className="whitespace-nowrap flex-1 text-left">{label}</span>
+                        <span className="whitespace-nowrap min-w-0 flex-1 text-left">{label}</span>
                         {item.shortcut && (
-                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
+                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0 pl-1">
                             {item.shortcut}
                           </span>
                         )}

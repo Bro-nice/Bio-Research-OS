@@ -95,6 +95,19 @@ export function NotebookView({
   const watchdogRef = useRef<number | null>(null);
   const [runningCellId, setRunningCellId] = useState<string | null>(null);
   const [runtimeMessage, setRuntimeMessage] = useState('');
+  const [liveMeta, setLiveMeta] = useState<
+    Record<string, { verified: boolean; durationMs: number; memoryBytes?: number }>
+  >({});
+
+  const computeBrowserSha256 = async (text: string): Promise<string> => {
+    const bytes = new TextEncoder().encode(text);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  };
 
   const clearWatchdog = () => {
     if (watchdogRef.current !== null) {
@@ -161,8 +174,22 @@ export function NotebookView({
       clearWatchdog();
       worker.removeEventListener('message', handleMsg);
       const res = event.data as PyodideRunResponse;
+      const expectedDigest = await computeBrowserSha256(code);
+      const digestVerified = Boolean(res.codeHash) && res.codeHash.toLowerCase() === expectedDigest;
+      setLiveMeta((prev) => ({
+        ...prev,
+        [cellId]: {
+          verified: digestVerified,
+          durationMs: res.durationMs,
+          memoryBytes: res.memoryBytes,
+        },
+      }));
       setRunningCellId(null);
-      setRuntimeMessage('');
+      setRuntimeMessage(
+        digestVerified
+          ? ''
+          : 'Warning: Pyodide worker returned a code SHA-256 digest mismatch; cell output could not be verified.'
+      );
 
       await onIngestClientRun({
         engine: 'pyodide',
@@ -176,7 +203,7 @@ export function NotebookView({
         figureDataUrl: res.figureDataUrl,
         loggedResults: res.loggedResults,
         loggedClaims: res.loggedClaims,
-        codeHash: res.codeHash,
+        codeHash: digestVerified ? expectedDigest : res.codeHash,
         randomSeed: res.randomSeed,
       });
     };
@@ -362,6 +389,79 @@ export function NotebookView({
                       className="w-16 px-2 py-0.5 bg-[var(--bg-elevated)] border border-[var(--border-hairline)] rounded-[2px] text-[var(--ink-primary)] tabular-nums"
                     />
                   </label>
+                  {(() => {
+                    const isFixtureSnapshot = cell.status === 'ran' && !cell.codeHash;
+                    const isCodeModified = Boolean(cell.codeHash) && draft.code !== cell.code;
+                    const isLiveVerified =
+                      cell.status === 'ran' && Boolean(cell.codeHash) && draft.code === cell.code;
+                    const meta = liveMeta[cell.id];
+
+                    if (isFixtureSnapshot) {
+                      return (
+                        <span
+                          className="px-2 py-0.5 text-[10.5px] font-mono font-medium border rounded-[2px] whitespace-nowrap"
+                          style={{
+                            color: 'var(--status-stale)',
+                            borderColor: 'var(--status-stale)',
+                            backgroundColor: 'var(--status-stale-bg)',
+                          }}
+                          title="Pre-computed seed fixture snapshot. Click Run Cell to execute live inside Pyodide CPython WASM."
+                        >
+                          PRE-COMPUTED SNAPSHOT
+                        </span>
+                      );
+                    }
+                    if (isCodeModified) {
+                      return (
+                        <span
+                          className="px-2 py-0.5 text-[10.5px] font-mono font-medium border rounded-[2px] whitespace-nowrap"
+                          style={{
+                            color: 'var(--status-stale)',
+                            borderColor: 'var(--status-stale)',
+                            backgroundColor: 'var(--status-stale-bg)',
+                          }}
+                          title="Source code edited since last Pyodide run. Re-run to verify SHA-256 digest."
+                        >
+                          EDITED · RE-RUN TO VERIFY
+                        </span>
+                      );
+                    }
+                    if (isLiveVerified) {
+                      return (
+                        <span
+                          className="px-2 py-0.5 text-[10.5px] font-mono font-medium border rounded-[2px] whitespace-nowrap"
+                          style={{
+                            color: 'var(--status-valid)',
+                            borderColor: 'var(--status-valid)',
+                            backgroundColor: 'var(--status-valid-bg)',
+                          }}
+                          title={`Live Pyodide WASM execution · SHA-256: ${cell.codeHash}`}
+                        >
+                          LIVE WASM · SHA-256 VERIFIED
+                          {meta ? ` (${meta.durationMs}ms)` : ''}
+                        </span>
+                      );
+                    }
+                    if (cell.status === 'error') {
+                      return (
+                        <span
+                          className="px-2 py-0.5 text-[10.5px] font-mono font-medium border rounded-[2px] whitespace-nowrap"
+                          style={{
+                            color: 'var(--status-invalid)',
+                            borderColor: 'var(--status-invalid)',
+                            backgroundColor: 'var(--status-invalid-bg)',
+                          }}
+                        >
+                          EXECUTION ERROR
+                        </span>
+                      );
+                    }
+                    return (
+                      <span className="px-2 py-0.5 text-[10.5px] font-mono border border-[var(--border-hairline)] text-[var(--ink-muted)] rounded-[2px] whitespace-nowrap">
+                        NOT EXECUTED
+                      </span>
+                    );
+                  })()}
                   {cell.codeHash && (
                     <span className="text-[12px] font-mono text-[var(--ink-muted)] tabular-nums" title={cell.codeHash}>
                       sha:{truncateHashMiddle(cell.codeHash, 6, 4)}

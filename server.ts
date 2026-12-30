@@ -1589,7 +1589,13 @@ app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, async (r
   const status = req.body?.status === 'error' ? 'error' : 'ran';
   const stdout = typeof req.body?.stdout === 'string' ? req.body.stdout : '';
   const stderr = typeof req.body?.stderr === 'string' ? req.body.stderr : '';
-  const codeHash = typeof req.body?.codeHash === 'string' ? req.body.codeHash : sha256(code);
+  const expectedCodeHash = sha256(code);
+  const suppliedCodeHash = typeof req.body?.codeHash === 'string' ? req.body.codeHash.trim().toLowerCase() : '';
+  if (suppliedCodeHash && suppliedCodeHash !== expectedCodeHash) {
+    res.status(400).json({ error: 'Code SHA-256 digest mismatch — client execution integrity check failed.' });
+    return;
+  }
+  const codeHash = expectedCodeHash;
   const randomSeed = Number.isFinite(Number(req.body?.randomSeed)) ? Number(req.body.randomSeed) : 42;
   const table = req.body?.table && Array.isArray(req.body.table.columns) ? req.body.table : undefined;
   const figureDataUrl =

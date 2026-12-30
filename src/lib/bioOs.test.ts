@@ -726,6 +726,39 @@ test('serializeDegCsv and serializeEnrichmentCsv neutralize CSV formula injectio
 
 test('computePcaLabelLayout avoids all overlaps deterministically for clustered and coincident replicates', () => {
   const bounds = { minX: 60, maxX: 490, minY: 24, maxY: 242 };
+  const assertCleanLayout = (
+    name: string,
+    placed: ReturnType<typeof computePcaLabelLayout>,
+    dotRadius = 6.5
+  ) => {
+    for (let i = 0; i < placed.length; i += 1) {
+      const a = placed[i];
+      assert.ok(a.lx - a.width / 2 >= bounds.minX - 0.1, `${name} ${a.id} left OOB`);
+      assert.ok(a.lx + a.width / 2 <= bounds.maxX + 0.1, `${name} ${a.id} right OOB`);
+      assert.ok(a.ly - a.height / 2 >= bounds.minY - 0.1, `${name} ${a.id} top OOB`);
+      assert.ok(a.ly + a.height / 2 <= bounds.maxY + 0.1, `${name} ${a.id} bottom OOB`);
+      for (let j = i + 1; j < placed.length; j += 1) {
+        const b = placed[j];
+        const overlapX = (a.width + b.width) / 2 - Math.abs(a.lx - b.lx);
+        const overlapY = (a.height + b.height) / 2 - Math.abs(a.ly - b.ly);
+        assert.ok(
+          !(overlapX > 0 && overlapY > 0),
+          `${name}: Labels ${a.id} and ${b.id} overlap (${overlapX.toFixed(1)}×${overlapY.toFixed(1)})`
+        );
+      }
+      for (let d = 0; d < placed.length; d += 1) {
+        const dot = placed[d];
+        const cx = Math.max(a.lx - a.width / 2, Math.min(a.lx + a.width / 2, dot.ax));
+        const cy = Math.max(a.ly - a.height / 2, Math.min(a.ly + a.height / 2, dot.ay));
+        const dist = Math.hypot(dot.ax - cx, dot.ay - cy);
+        assert.ok(
+          dist >= dotRadius,
+          `${name}: Label ${a.id} covers dot ${dot.id} (dist=${dist.toFixed(2)})`
+        );
+      }
+    }
+  };
+
   const clustered = [
     { id: 'ctrl_1', group: 'Control' as const, ax: 140, ay: 120 },
     { id: 'ctrl_2', group: 'Control' as const, ax: 142, ay: 121 },
@@ -734,28 +767,37 @@ test('computePcaLabelLayout avoids all overlaps deterministically for clustered 
     { id: 'trt_2', group: 'Treated' as const, ax: 391, ay: 119 },
     { id: 'trt_3', group: 'Treated' as const, ax: 390, ay: 118 },
   ];
-
   const run1 = computePcaLabelLayout(clustered, bounds, 6.5);
   const run2 = computePcaLabelLayout(clustered, bounds, 6.5);
   assert.deepEqual(run1, run2, 'Layout must be deterministic');
   assert.equal(run1.length, 6);
+  assertCleanLayout('clustered', run1, 6.5);
 
-  for (let i = 0; i < run1.length; i += 1) {
-    const a = run1[i];
-    assert.ok(a.lx - a.width / 2 >= bounds.minX - 0.1);
-    assert.ok(a.lx + a.width / 2 <= bounds.maxX + 0.1);
-    assert.ok(a.ly - a.height / 2 >= bounds.minY - 0.1);
-    assert.ok(a.ly + a.height / 2 <= bounds.maxY + 0.1);
-    for (let j = i + 1; j < run1.length; j += 1) {
-      const b = run1[j];
-      const overlapX = (a.width + b.width) / 2 - Math.abs(a.lx - b.lx);
-      const overlapY = (a.height + b.height) / 2 - Math.abs(a.ly - b.ly);
-      assert.ok(
-        !(overlapX > 0 && overlapY > 0),
-        `Labels ${a.id} and ${b.id} overlap (${overlapX.toFixed(1)}×${overlapY.toFixed(1)})`
-      );
-    }
-  }
+  // Identical coordinates clustered directly at the top-right viewport boundary
+  const identicalCorner = ['ctrl_1', 'ctrl_2', 'ctrl_3', 'trt_1', 'trt_2', 'trt_3'].map((id) => ({
+    id,
+    group: id.startsWith('trt') ? ('Treated' as const) : ('Control' as const),
+    ax: 480,
+    ay: 30,
+  }));
+  assertCleanLayout('identicalCorner', computePcaLabelLayout(identicalCorner, bounds, 6.5), 6.5);
+
+  // Real PRJ-KRAS-01 seed PCA coordinates
+  const seed = createSeedProjects()[0];
+  const pca = computeSamplePca(seed.degResults, []);
+  const maxAbsX = Math.max(1, ...pca.points.map((p) => Math.abs(p.pc1))) * 1.38;
+  const maxAbsY = Math.max(1, ...pca.points.map((p) => Math.abs(p.pc2))) * 1.38;
+  const sx = (v: number) => 54 + ((v + maxAbsX) / (2 * maxAbsX)) * 442;
+  const sy = (v: number) => 18 + 230 - ((v + maxAbsY) / (2 * maxAbsY)) * 230;
+  assertCleanLayout(
+    'seed_kras',
+    computePcaLabelLayout(
+      pca.points.map((p) => ({ id: p.id, group: p.group, ax: sx(p.pc1), ay: sy(p.pc2) })),
+      bounds,
+      6.5
+    ),
+    6.5
+  );
 });
 
 test('stripPiiForExternalApi redacts comprehensive PII/PHI while preserving gene symbols', () => {
@@ -999,6 +1041,7 @@ test('jacobiEigenSymmetric satisfies exact orthogonality V^T V = I and math edge
     [
       { gene: 'ZERO', chromosome: 'chr1', pathway: 'P', controlCounts: [0, 0, 0], treatedCounts: [0, 0, 0] },
       { gene: 'NAN', chromosome: 'chr1', pathway: 'P', controlCounts: [Number.NaN, 10, 12], treatedCounts: [100, 120, 1e9] },
+      { gene: 'CONST_DIFF', chromosome: 'chr1', pathway: 'P', controlCounts: [10, 10, 10], treatedCounts: [80, 80, 80] },
     ],
     {}
   );
@@ -1006,6 +1049,49 @@ test('jacobiEigenSymmetric satisfies exact orthogonality V^T V = I and math edge
     assert.ok(Number.isFinite(r.log2FoldChange));
     assert.ok(Number.isFinite(r.pValue) && r.pValue >= 0 && r.pValue <= 1);
     assert.ok(Number.isFinite(r.padj) && r.padj >= 0 && r.padj <= 1);
+  }
+
+  // Multivariate PCA, Z-Score Heatmap, and Pearson Correlation sanitize NaN/negative counts cleanly
+  const pcaEdge = computeSamplePca(edge, []);
+  assert.equal(pcaEdge.points.length, 6);
+  for (const pt of pcaEdge.points) {
+    assert.ok(Number.isFinite(pt.pc1) && Number.isFinite(pt.pc2));
+  }
+  const heatEdge = computeZScoreHeatmap(edge, 10, []);
+  for (const row of heatEdge.rows) {
+    assert.ok(row.zScores.every((z) => Number.isFinite(z)));
+    assert.ok(row.cpms.every((c) => Number.isFinite(c)));
+  }
+  const corrEdge = computeSampleCorrelationMatrix(edge, []);
+  for (const row of corrEdge.matrix) {
+    assert.ok(row.every((v) => Number.isFinite(v) && v >= -1 && v <= 1));
+  }
+
+  // Wilcoxon all-tied observations & unbalanced replicate edge cases
+  const allTied = computeWilcoxonRankSum([5, 5, 5], [5, 5, 5]);
+  assert.equal(allTied.pValue, 1);
+  assert.ok(allTied.warning?.includes('variance is 0'));
+
+  const unbal1v3 = runDifferentialQuantification(
+    [
+      { gene: 'G1', chromosome: 'chr1', pathway: 'P', controlCounts: [10], treatedCounts: [100, 110, 120] },
+      { gene: 'G2', chromosome: 'chr1', pathway: 'P', controlCounts: [20], treatedCounts: [20, 22, 19] },
+    ],
+    {}
+  );
+  assert.equal(unbal1v3[0].pValue, 1);
+  assert.ok(unbal1v3[0].warning?.includes('Insufficient finite replicates'));
+
+  const unbal2v5 = runDifferentialQuantification(
+    [
+      { gene: 'G1', chromosome: 'chr1', pathway: 'P', controlCounts: [10, 12], treatedCounts: [200, 220, 210, 230, 215] },
+      { gene: 'G2', chromosome: 'chr1', pathway: 'P', controlCounts: [50, 52], treatedCounts: [48, 51, 50, 49, 52] },
+    ],
+    {}
+  );
+  for (const r of unbal2v5) {
+    assert.ok(Number.isFinite(r.pValue) && r.pValue >= 0 && r.pValue <= 1);
+    assert.ok(Number.isFinite(r.wilcoxonPValue ?? 1));
   }
 });
 

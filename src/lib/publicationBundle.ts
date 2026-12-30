@@ -1,4 +1,5 @@
 import { STAT_FORMULAS, computeSamplePca } from './bioinformatics';
+import { computePcaLabelLayout } from './pcaLayout';
 import { selectProjectStats } from './selectors';
 import type { ResearchProject } from './types';
 
@@ -115,14 +116,42 @@ function buildPcaSvg(project: ResearchProject): string {
   const sx = (x: number) => pad.l + ((x + maxX * 1.2) / (2.4 * maxX)) * iw;
   const sy = (y: number) => pad.t + ih - ((y + maxY * 1.2) / (2.4 * maxY)) * ih;
 
-  const dots = pca.points
-    .map((p, idx) => {
-      const cx = sx(p.pc1).toFixed(1);
-      const cy = sy(p.pc2).toFixed(1);
-      const fill = p.group === 'Treated' ? '#b91c1c' : '#1d4ed8';
-      const dy = idx % 2 === 0 ? -9 : 14;
-      return `<circle cx="${cx}" cy="${cy}" r="5" fill="${fill}"/><text x="${cx}" y="${(Number(cy) + dy).toFixed(1)}" text-anchor="middle" font-size="10" fill="#0f172a">${esc(p.id)}</text>`;
+  const labels = computePcaLabelLayout(
+    pca.points.map((p) => ({
+      id: p.id,
+      group: p.group,
+      ax: sx(p.pc1),
+      ay: sy(p.pc2),
+    })),
+    {
+      minX: pad.l + 6,
+      maxX: pad.l + iw - 6,
+      minY: pad.t + 6,
+      maxY: pad.t + ih - 6,
+    },
+    5
+  );
+
+  const leaders = labels
+    .filter((l) => l.needsLeader)
+    .map(
+      (l) =>
+        `<line x1="${l.ax.toFixed(1)}" y1="${l.ay.toFixed(1)}" x2="${l.lx.toFixed(1)}" y2="${l.ly.toFixed(1)}" stroke="#94a3b8" stroke-width="0.9"/>`
+    )
+    .join('');
+
+  const dots = labels
+    .map((l) => {
+      const fill = l.group === 'Treated' ? '#b91c1c' : '#1d4ed8';
+      return `<circle cx="${l.ax.toFixed(1)}" cy="${l.ay.toFixed(1)}" r="5" fill="${fill}" stroke="#ffffff" stroke-width="1.2"/>`;
     })
+    .join('');
+
+  const pills = labels
+    .map(
+      (l) =>
+        `<g transform="translate(${l.lx.toFixed(1)}, ${l.ly.toFixed(1)})"><rect x="${(-l.width / 2).toFixed(1)}" y="${(-l.height / 2).toFixed(1)}" width="${l.width.toFixed(1)}" height="${l.height.toFixed(1)}" rx="3" fill="#ffffff" fill-opacity="0.95" stroke="#cbd5e1" stroke-width="0.8"/><text x="0" y="3.5" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#0f172a">${esc(l.id)}</text></g>`
+    )
     .join('');
 
   return `<svg viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Figure 3 Sample PCA">
@@ -130,7 +159,9 @@ function buildPcaSvg(project: ResearchProject): string {
     <line x1="${sx(0).toFixed(1)}" y1="${pad.t}" x2="${sx(0).toFixed(1)}" y2="${pad.t + ih}" stroke="#cbd5e1" stroke-dasharray="3 3"/>
     <line x1="${pad.l}" y1="${sy(0).toFixed(1)}" x2="${w - pad.r}" y2="${sy(0).toFixed(1)}" stroke="#cbd5e1" stroke-dasharray="3 3"/>
     <rect x="${pad.l}" y="${pad.t}" width="${iw}" height="${ih}" fill="none" stroke="#334155"/>
+    ${leaders}
     ${dots}
+    ${pills}
     <text x="${w / 2}" y="${h - 10}" text-anchor="middle" font-size="11" fill="#334155">PC1 (${pca.pc1VariancePct}% variance)</text>
     <text x="16" y="${h / 2}" text-anchor="middle" font-size="11" fill="#334155" transform="rotate(-90 16 ${h / 2})">PC2 (${pca.pc2VariancePct}% variance)</text>
   </svg>`;

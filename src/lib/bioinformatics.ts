@@ -1222,20 +1222,29 @@ function buildActiveSampleLogCpm(
   const groups: Array<'Control' | 'Treated'> = [];
   const logCpmBySample: number[][] = [];
 
+  const safeSampleCount = (v: number | undefined): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+
   for (const idx of activeCtrl) {
-    const libSize = Math.max(1, degRows.reduce((acc, r) => acc + (r.controlCounts[idx] ?? 0), 0));
+    const libSize = Math.max(
+      1,
+      degRows.reduce((acc, r) => acc + safeSampleCount(r.controlCounts[idx]), 0)
+    );
     sampleIds.push(`ctrl_${idx + 1}`);
     groups.push('Control');
     logCpmBySample.push(
-      degRows.map((r) => Math.log2(((r.controlCounts[idx] ?? 0) / libSize) * 1_000_000 + 1))
+      degRows.map((r) => Math.log2((safeSampleCount(r.controlCounts[idx]) / libSize) * 1_000_000 + 1))
     );
   }
   for (const idx of activeTrt) {
-    const libSize = Math.max(1, degRows.reduce((acc, r) => acc + (r.treatedCounts[idx] ?? 0), 0));
+    const libSize = Math.max(
+      1,
+      degRows.reduce((acc, r) => acc + safeSampleCount(r.treatedCounts[idx]), 0)
+    );
     sampleIds.push(`trt_${idx + 1}`);
     groups.push('Treated');
     logCpmBySample.push(
-      degRows.map((r) => Math.log2(((r.treatedCounts[idx] ?? 0) / libSize) * 1_000_000 + 1))
+      degRows.map((r) => Math.log2((safeSampleCount(r.treatedCounts[idx]) / libSize) * 1_000_000 + 1))
     );
   }
 

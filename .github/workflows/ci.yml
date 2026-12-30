@@ -14,8 +14,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: bun install --frozen-lockfile
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - run: python3 -m py_compile services/bio-engine/main.py

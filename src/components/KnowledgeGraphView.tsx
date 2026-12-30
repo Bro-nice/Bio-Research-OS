@@ -384,12 +384,14 @@ export function KnowledgeGraphView({
       {/* Full-Bleed Dot-Grid Infinite DAG Canvas */}
       <div
         ref={canvasRef}
-        className="flex-1 overflow-auto relative isolate flex items-start justify-center p-4 bg-[var(--bg-canvas)]"
+        className="flex-1 overflow-auto relative isolate p-4 bg-[var(--bg-canvas)]"
       >
         <div
           aria-hidden="true"
-          className="absolute inset-0 z-0 pointer-events-none evidence-dot-grid"
+          className="absolute top-0 left-0 z-0 pointer-events-none evidence-dot-grid"
           style={{
+            width: '100%',
+            height: '100%',
             minWidth: Math.round(layout.width * effectiveScale) + 32,
             minHeight: Math.round(layout.height * effectiveScale) + 32,
           }}
@@ -400,7 +402,7 @@ export function KnowledgeGraphView({
           viewBox={`0 0 ${layout.width} ${layout.height}`}
           role="img"
           aria-label="Interactive Bio-Research OS Causal Evidence Graph"
-          className="block shrink-0 relative z-10"
+          className="block mx-auto shrink-0 relative z-10"
         >
           {COLUMN_ORDER.map((col, idx) => (
             <text
@@ -436,7 +438,9 @@ export function KnowledgeGraphView({
               activeFocusId !== null &&
               (edge.sourceId === activeFocusId || lineage.downstream.has(edge.sourceId)) &&
               lineage.downstream.has(edge.targetId);
-            const connected = !activeFocusId || isUp || isDown;
+            const matchesBrokenFilter =
+              !brokenIds || brokenIds.has(edge.sourceId) || brokenIds.has(edge.targetId);
+            const connected = matchesBrokenFilter && (!activeFocusId || isUp || isDown);
 
             const stroke = isUp
               ? 'var(--status-valid)'
@@ -451,7 +455,7 @@ export function KnowledgeGraphView({
                 fill="none"
                 stroke={stroke}
                 strokeWidth={isUp || isDown ? 1.8 : 1.1}
-                opacity={connected ? 1 : 0.18}
+                opacity={connected ? 1 : 0.16}
                 className="instrument-graph-ease"
               />
             );
@@ -503,6 +507,7 @@ export function KnowledgeGraphView({
                 <g
                   key={node.id}
                   transform={`translate(${pos.x}, ${pos.y})`}
+                  style={{ isolation: 'isolate' }}
                   className="cursor-pointer instrument-graph-ease"
                   onMouseEnter={() => setHoveredId(node.id)}
                   onMouseLeave={() => setHoveredId(null)}
@@ -518,12 +523,16 @@ export function KnowledgeGraphView({
                   }}
                 >
                   <title>{`${node.id} — ${node.label}`}</title>
-                  {/* Solid opaque backing keeps dot-grid strictly behind dimmed cards */}
+                  {/* Solid opaque backing keeps dot-grid and edges strictly behind dimmed cards */}
                   <rect
-                    width={layout.nodeWidth}
-                    height={layout.nodeHeight}
+                    x={-0.5}
+                    y={-0.5}
+                    width={layout.nodeWidth + 1}
+                    height={layout.nodeHeight + 1}
                     rx={2}
                     fill="var(--bg-canvas)"
+                    fillOpacity={1}
+                    stroke="none"
                   />
                   <g opacity={dimmed ? 0.28 : 1} className="instrument-graph-ease">
                     <rect
