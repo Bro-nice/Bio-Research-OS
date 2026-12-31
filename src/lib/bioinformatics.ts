@@ -517,19 +517,19 @@ function normalCdf(z: number): number {
 
 export const STAT_FORMULAS = {
   cpmAndLfc:
-    'CPM = (count / libSize) × 10⁶; log2FC = log2((mean(Treated CPM) + 1) / (mean(Control CPM) + 1))',
+    'CPM = (count / libSize) × 10⁶; log2FC = log2((mean(Treated CPM) + 1) / (mean(Control CPM) + 1)) — exploratory only; use PyDESeq2 median-of-ratios NB-GLM for confirmatory bulk RNA-seq DE',
   welch:
-    't = (x̄_T − x̄_C) / √(s_T²/n_T + s_C²/n_C) on log2(CPM+1); df = (s_T²/n_T + s_C²/n_C)² / [(s_T²/n_T)²/(n_T−1) + (s_C²/n_C)²/(n_C−1)]; two-sided p = I_{df/(df+t²)}(df/2, 1/2)',
+    'Exploratory sensitivity check (NOT equivalent to NB-GLM / PyDESeq2): t = (x̄_T − x̄_C) / √(s_T²/n_T + s_C²/n_C) on log2(CPM+1); df = (s_T²/n_T + s_C²/n_C)² / [(s_T²/n_T)²/(n_T−1) + (s_C²/n_C)²/(n_C−1)]; two-sided p = I_{df/(df+t²)}(df/2, 1/2)',
   wilcoxon:
-    'U = R_C − n_C(n_C+1)/2; exact DP for untied n ≤ 8, else continuity- & tie-corrected normal z = (|U − n_C n_T/2| − 0.5) / √(n_C n_T(N+1 − Σ(t³−t)/(N(N−1)))/12)',
+    'Exploratory sensitivity check (NOT equivalent to NB-GLM / PyDESeq2): U = R_C − n_C(n_C+1)/2; exact DP for untied n ≤ 8, else continuity- & tie-corrected normal z = (|U − n_C n_T/2| − 0.5) / √(n_C n_T(N+1 − Σ(t³−t)/(N(N−1)))/12)',
   bhFdr:
     'BH padj_(i) = min_{j≥i} clamp_{[0,1]}(m · p_(j) / j) enforcing non-decreasing monotonicity in sorted raw p',
   pca:
-    'Dual Gram K = X_c X_cᵀ / (n−1) on gene-centered log2(CPM+1); exact Jacobi orthogonal eigendecomposition; scores = U_k √(λ_k(n−1)); var%_k = λ_k / Σλ',
+    'Dual Gram K = X_c X_cᵀ / (n−1) on gene-centered log2(CPM+1) (VST/rlog recommended where PyDESeq2 runs); exact Jacobi orthogonal eigendecomposition; scores = U_k √(λ_k(n−1)); var%_k = λ_k / Σλ',
   zScore:
-    'z_{g,s} = (x_{g,s} − μ_g) / s_g on log2(CPM+1), sample SD (ddof=1), clamped to [−3, +3]; zero-SD rows set to 0 with warning',
+    'z_{g,s} = (x_{g,s} − μ_g) / s_g on log2(CPM+1), sample SD (ddof=1), clamped to [−3, +3]; zero-SD rows set to 0 with zero NaN/Infinity leaks',
   pearson:
-    'r_{i,j} = Σ(x_{i,g} − x̄_i)(x_{j,g} − x̄_j) / √(Σ(x_{i,g} − x̄_i)² · Σ(x_{j,g} − x̄_j)²); constant samples flagged',
+    'r_{i,j} = Σ(x_{i,g} − x̄_i)(x_{j,g} − x̄_j) / √(Σ(x_{i,g} − x̄_i)² · Σ(x_{j,g} − x̄_j)²); constant/zero-norm samples return 0 off-diagonal',
   hypergeometric:
     'One-sided ORA p = P(X ≥ k) = Σ_{i=k}^{min(M,n)} C(M,i)C(N−M,n−i) / C(N,n); BH FDR adjusted per direction',
   phred:
@@ -1259,7 +1259,7 @@ function buildActiveSampleLogCpm(
 // Exact Jacobi eigendecomposition for real symmetric matrices (guaranteed orthogonal eigenvectors)
 export function jacobiEigenSymmetric(matrix: number[][]): { eigenvalues: number[]; eigenvectors: number[][] } {
   const n = matrix.length;
-  const A = matrix.map((row) => [...row]);
+  const A = matrix.map((row) => row.map((v) => (Number.isFinite(v) ? v : 0)));
   const V: number[][] = Array.from({ length: n }, (_, i) =>
     Array.from({ length: n }, (_, j) => (i === j ? 1 : 0))
   );
@@ -1337,6 +1337,7 @@ export interface SamplePcaResult {
   points: PcaSamplePoint[];
   pc1VariancePct: number;
   pc2VariancePct: number;
+  explainedVariancePcts?: number[];
   totalGenesUsed: number;
 }
 
@@ -1348,16 +1349,28 @@ export function computeSamplePca(
   const nSamples = mat.sampleIds.length;
   const nGenes = mat.genes.length;
   if (nSamples < 2 || nGenes < 2) {
-    return { points: [], pc1VariancePct: 0, pc2VariancePct: 0, totalGenesUsed: nGenes };
+    return {
+      points: [],
+      pc1VariancePct: 0,
+      pc2VariancePct: 0,
+      explainedVariancePcts: [],
+      totalGenesUsed: nGenes,
+    };
   }
 
-  // Gene-center the nSamples × nGenes log2(CPM+1) matrix
+  // Gene-center the nSamples × nGenes log2(CPM+1) matrix (sanitize non-finite values safely)
   const centered: number[][] = Array.from({ length: nSamples }, () => new Array<number>(nGenes).fill(0));
   for (let g = 0; g < nGenes; g += 1) {
     let sum = 0;
-    for (let s = 0; s < nSamples; s += 1) sum += mat.logCpmBySample[s][g];
+    for (let s = 0; s < nSamples; s += 1) {
+      const v = mat.logCpmBySample[s]?.[g];
+      sum += Number.isFinite(v) ? v : 0;
+    }
     const mean = sum / nSamples;
-    for (let s = 0; s < nSamples; s += 1) centered[s][g] = mat.logCpmBySample[s][g] - mean;
+    for (let s = 0; s < nSamples; s += 1) {
+      const v = mat.logCpmBySample[s]?.[g];
+      centered[s][g] = (Number.isFinite(v) ? v : mean) - mean;
+    }
   }
 
   // Build exact nSamples × nSamples dual Gram matrix K = (X X^T) / (nSamples - 1)
@@ -1367,16 +1380,17 @@ export function computeSamplePca(
     for (let j = i; j < nSamples; j += 1) {
       let dot = 0;
       for (let g = 0; g < nGenes; g += 1) dot += centered[i][g] * centered[j][g];
-      const val = dot / denom;
+      const val = Number.isFinite(dot / denom) ? dot / denom : 0;
       gram[i][j] = val;
       gram[j][i] = val;
     }
   }
 
   const { eigenvalues, eigenvectors } = jacobiEigenSymmetric(gram);
-  const totalVar = eigenvalues.reduce((acc, v) => acc + v, 0);
-  const l1 = eigenvalues[0] ?? 0;
-  const l2 = eigenvalues[1] ?? 0;
+  const safeEigenvalues = eigenvalues.map((v) => (Number.isFinite(v) && v > 0 ? v : 0));
+  const totalVar = safeEigenvalues.reduce((acc, v) => acc + v, 0);
+  const l1 = safeEigenvalues[0] ?? 0;
+  const l2 = safeEigenvalues[1] ?? 0;
   const v1 = eigenvectors[0] ?? new Array<number>(nSamples).fill(0);
   const v2 = eigenvectors[1] ?? new Array<number>(nSamples).fill(0);
 
@@ -1384,17 +1398,25 @@ export function computeSamplePca(
   const scale1 = Math.sqrt(Math.max(0, l1 * denom));
   const scale2 = Math.sqrt(Math.max(0, l2 * denom));
 
-  const points: PcaSamplePoint[] = mat.sampleIds.map((id, i) => ({
-    id,
-    group: mat.groups[i],
-    pc1: Number((v1[i] * scale1).toFixed(3)),
-    pc2: Number((v2[i] * scale2).toFixed(3)),
-  }));
+  const points: PcaSamplePoint[] = mat.sampleIds.map((id, i) => {
+    const raw1 = (v1[i] ?? 0) * scale1;
+    const raw2 = (v2[i] ?? 0) * scale2;
+    return {
+      id,
+      group: mat.groups[i],
+      pc1: Number.isFinite(raw1) ? Number(raw1.toFixed(3)) : 0,
+      pc2: Number.isFinite(raw2) ? Number(raw2.toFixed(3)) : 0,
+    };
+  });
+
+  const explainedVariancePcts =
+    totalVar > 0 ? safeEigenvalues.map((ev) => (ev / totalVar) * 100) : safeEigenvalues.map(() => 0);
 
   return {
     points,
     pc1VariancePct: totalVar > 0 ? Number(((l1 / totalVar) * 100).toFixed(1)) : 0,
     pc2VariancePct: totalVar > 0 ? Number(((l2 / totalVar) * 100).toFixed(1)) : 0,
+    explainedVariancePcts,
     totalGenesUsed: nGenes,
   };
 }
@@ -1425,20 +1447,28 @@ export function computeZScoreHeatmap(
 
   const rows = ranked.map((r) => {
     const gIdx = geneIndexMap.get(r.gene) ?? 0;
-    const vals = mat.sampleIds.map((_, sIdx) => mat.logCpmBySample[sIdx]?.[gIdx] ?? 0);
+    const vals = mat.sampleIds.map((_, sIdx) => {
+      const v = mat.logCpmBySample[sIdx]?.[gIdx];
+      return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+    });
     const mean = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
     const variance =
       vals.length > 1
         ? vals.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (vals.length - 1)
         : 0;
-    const sd = Math.sqrt(variance);
-    const zScores = vals.map((v) =>
-      sd > 1e-8 ? Number(Math.max(-3, Math.min(3, (v - mean) / sd)).toFixed(2)) : 0
-    );
-    const cpms = vals.map((v) => Number((Math.pow(2, v) - 1).toFixed(1)));
+    const sd = Math.sqrt(Math.max(0, variance));
+    const zScores = vals.map((v) => {
+      if (!Number.isFinite(sd) || sd <= 1e-8) return 0;
+      const z = (v - mean) / sd;
+      return Number.isFinite(z) ? Number(Math.max(-3, Math.min(3, z)).toFixed(2)) : 0;
+    });
+    const cpms = vals.map((v) => {
+      const cpm = Math.pow(2, v) - 1;
+      return Number.isFinite(cpm) ? Number(Math.max(0, cpm).toFixed(1)) : 0;
+    });
     return {
       gene: r.gene,
-      log2FoldChange: r.log2FoldChange,
+      log2FoldChange: Number.isFinite(r.log2FoldChange) ? r.log2FoldChange : 0,
       zScores,
       cpms,
     };
@@ -1466,22 +1496,26 @@ export function computeSampleCorrelationMatrix(
   const gLen = mat.genes.length;
   if (n === 0 || gLen === 0) return { sampleIds: [], groups: [], matrix: [] };
 
-  const means = mat.logCpmBySample.map(
-    (vec) => vec.reduce((a, b) => a + b, 0) / gLen
+  const safeVecs = mat.logCpmBySample.map((vec) =>
+    vec.map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0))
   );
-  const norms = mat.logCpmBySample.map((vec, i) =>
+  const means = safeVecs.map((vec) => vec.reduce((a, b) => a + b, 0) / gLen);
+  const norms = safeVecs.map((vec, i) =>
     Math.sqrt(vec.reduce((acc, v) => acc + (v - means[i]) ** 2, 0))
   );
 
   const matrix: number[][] = Array.from({ length: n }, (_, i) =>
     Array.from({ length: n }, (_, j) => {
       if (i === j) return 1;
-      if (norms[i] === 0 || norms[j] === 0) return 0;
+      if (!Number.isFinite(norms[i]) || !Number.isFinite(norms[j]) || norms[i] <= 1e-12 || norms[j] <= 1e-12) {
+        return 0;
+      }
       let cov = 0;
       for (let g = 0; g < gLen; g += 1) {
-        cov += (mat.logCpmBySample[i][g] - means[i]) * (mat.logCpmBySample[j][g] - means[j]);
+        cov += (safeVecs[i][g] - means[i]) * (safeVecs[j][g] - means[j]);
       }
-      return Number(Math.max(-1, Math.min(1, cov / (norms[i] * norms[j]))).toFixed(4));
+      const r = cov / (norms[i] * norms[j]);
+      return Number.isFinite(r) ? Number(Math.max(-1, Math.min(1, r)).toFixed(4)) : 0;
     })
   );
 
@@ -1500,4 +1534,131 @@ export function getAvailableReplicateIds(degRows: DifferentialExpressionRow[]): 
     ...Array.from({ length: nCtrl }, (_, i) => `ctrl_${i + 1}`),
     ...Array.from({ length: nTrt }, (_, i) => `trt_${i + 1}`),
   ];
+}
+
+export interface RawCountValidationIssue {
+  gene: string;
+  group: 'control' | 'treated';
+  replicateIndex: number;
+  value: unknown;
+  reason: 'non_numeric' | 'non_finite' | 'negative' | 'non_integer';
+}
+
+export interface RawCountValidationResult {
+  valid: boolean;
+  errors: string[];
+  issues: RawCountValidationIssue[];
+  totalValues: number;
+  nonIntegerCount: number;
+  negativeCount: number;
+  nonFiniteCount: number;
+}
+
+/**
+ * Strict raw-count gate for PyDESeq2 negative-binomial GLM analysis.
+ * Rejects normalized floats, negative counts, NaN/Infinity, non-numeric entries,
+ * misaligned replicate widths, and <2 replicates per condition.
+ */
+export function validateRawIntegerCountsForPyDeseq2(
+  rows: ReadonlyArray<{ gene: string; controlCounts: ReadonlyArray<unknown>; treatedCounts: ReadonlyArray<unknown> }>
+): RawCountValidationResult {
+  const errors: string[] = [];
+  const issues: RawCountValidationIssue[] = [];
+  let totalValues = 0;
+  let nonIntegerCount = 0;
+  let negativeCount = 0;
+  let nonFiniteCount = 0;
+
+  if (rows.length < 2) {
+    errors.push('PyDESeq2 requires at least 2 gene rows with raw unnormalized integer counts.');
+    return { valid: false, errors, issues, totalValues, nonIntegerCount, negativeCount, nonFiniteCount };
+  }
+
+  const nCtrl = rows[0].controlCounts.length;
+  const nTrt = rows[0].treatedCounts.length;
+  if (nCtrl < 2 || nTrt < 2) {
+    errors.push(
+      `PyDESeq2 requires at least 2 biological replicates per condition (got n_ctrl=${nCtrl}, n_trt=${nTrt}).`
+    );
+  }
+
+  for (const row of rows) {
+    if (row.controlCounts.length !== nCtrl || row.treatedCounts.length !== nTrt) {
+      errors.push(
+        `Gene '${row.gene}' has mismatched replicate count (expected ${nCtrl} control / ${nTrt} treated).`
+      );
+    }
+    const groups: Array<['control' | 'treated', ReadonlyArray<unknown>]> = [
+      ['control', row.controlCounts],
+      ['treated', row.treatedCounts],
+    ];
+    for (const [grp, vals] of groups) {
+      for (let i = 0; i < vals.length; i += 1) {
+        totalValues += 1;
+        const v = vals[i];
+        if (typeof v !== 'number') {
+          nonFiniteCount += 1;
+          if (issues.length < 25) {
+            issues.push({ gene: row.gene, group: grp, replicateIndex: i, value: v, reason: 'non_numeric' });
+          }
+          continue;
+        }
+        if (!Number.isFinite(v)) {
+          nonFiniteCount += 1;
+          if (issues.length < 25) {
+            issues.push({ gene: row.gene, group: grp, replicateIndex: i, value: v, reason: 'non_finite' });
+          }
+          continue;
+        }
+        if (v < 0) {
+          negativeCount += 1;
+          if (issues.length < 25) {
+            issues.push({ gene: row.gene, group: grp, replicateIndex: i, value: v, reason: 'negative' });
+          }
+          continue;
+        }
+        if (!Number.isInteger(v)) {
+          nonIntegerCount += 1;
+          if (issues.length < 25) {
+            issues.push({ gene: row.gene, group: grp, replicateIndex: i, value: v, reason: 'non_integer' });
+          }
+        }
+      }
+    }
+  }
+
+  if (nonFiniteCount > 0) {
+    errors.push(
+      `Found ${nonFiniteCount} non-finite or non-numeric count entry(ies) (NaN/Infinity/text). Clean the count matrix before running PyDESeq2.`
+    );
+  }
+  if (negativeCount > 0) {
+    errors.push(
+      `Found ${negativeCount} negative count value(s). PyDESeq2 requires raw non-negative integer counts (not z-scores or log-transformed values).`
+    );
+  }
+  if (nonIntegerCount > 0) {
+    errors.push(
+      `Found ${nonIntegerCount} fractional/normalized float value(s) (e.g. TPM/FPKM/CPM). PyDESeq2 requires raw unnormalized integer counts; provide raw counts or switch explicitly to an exploratory sensitivity check (Welch/Wilcoxon on log2-CPM).`
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    issues,
+    totalValues,
+    nonIntegerCount,
+    negativeCount,
+    nonFiniteCount,
+  };
+}
+
+export function assertRawIntegerCountsForPyDeseq2(
+  rows: ReadonlyArray<{ gene: string; controlCounts: ReadonlyArray<unknown>; treatedCounts: ReadonlyArray<unknown> }>
+): void {
+  const res = validateRawIntegerCountsForPyDeseq2(rows);
+  if (!res.valid) {
+    throw new Error(res.errors.join(' '));
+  }
 }

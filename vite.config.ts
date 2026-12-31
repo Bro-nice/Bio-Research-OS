@@ -1,12 +1,35 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+function resolveGitShortSha(): string {
+  const fromEnv =
+    process.env.VITE_GIT_SHA?.trim() ||
+    process.env.GITHUB_SHA?.trim() ||
+    process.env.SOURCE_VERSION?.trim();
+  if (fromEnv) return fromEnv.slice(0, 7);
+  try {
+    return execSync('git rev-parse --short=7 HEAD', { stdio: ['ignore', 'pipe', 'ignore'] })
+      .toString()
+      .trim();
+  } catch {
+    return 'unknown';
+  }
+}
+
 export default defineConfig(() => {
+  const gitSha = resolveGitShortSha();
+  const buildTime = process.env.VITE_BUILD_TIME?.trim() || new Date().toISOString();
+
   return {
+    define: {
+      'import.meta.env.VITE_GIT_SHA': JSON.stringify(gitSha),
+      'import.meta.env.VITE_BUILD_TIME': JSON.stringify(buildTime),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -88,6 +111,22 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
+        },
+      },
+      {
+        name: 'emit-build-provenance-manifest',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          fs.mkdirSync(distDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(distDir, 'build-info.json'),
+            JSON.stringify({ buildSha: gitSha, buildTime }, null, 2) + '\n',
+            'utf8'
+          );
         },
       },
     ],

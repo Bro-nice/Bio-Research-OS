@@ -13,12 +13,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import time
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 ALLOWED_DATA_DIR = os.path.realpath(os.getenv("BIO_ENGINE_DATA_DIR", "/data"))
@@ -26,7 +29,7 @@ BIO_ENGINE_TOKEN = os.getenv("BIO_ENGINE_TOKEN", "").strip()
 
 app = FastAPI(
     title="Bio-Research OS Scientific Core & Provenance API",
-    version="1.2.0",
+    version="1.3.0",
     description=(
         "Containerized Python control plane for PyDESeq2, Scanpy, R/Bioconductor bridges, "
         "Pydantic RO-Crate 1.1 validation, and optional Rust PyO3 hot paths."
@@ -41,6 +44,47 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Authorization", "Content-Type", "X-Request-Id", "Traceparent"],
 )
+
+
+def _structured_error_payload(status: int, code: str, message: str, details: Any = None) -> Dict[str, Any]:
+    return {
+        "error": {
+            "code": code,
+            "status": status,
+            "message": message,
+            "details": details,
+        },
+        "detail": message,
+    }
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+    if isinstance(exc.detail, dict):
+        code = str(exc.detail.get("code") or f"BIO_ENGINE_HTTP_{exc.status_code}")
+        message = str(exc.detail.get("message") or exc.detail)
+        details = exc.detail.get("details")
+    else:
+        code = f"BIO_ENGINE_HTTP_{exc.status_code}"
+        message = str(exc.detail)
+        details = None
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=_structured_error_payload(exc.status_code, code, message, details),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content=_structured_error_payload(
+            422,
+            "BIO_ENGINE_VALIDATION_ERROR",
+            "Request payload failed schema validation.",
+            exc.errors(),
+        ),
+    )
 
 
 def require_service_token(authorization: Optional[str] = Header(default=None)) -> None:
@@ -67,6 +111,110 @@ def _confine_data_path(user_path: str, allowed_ext: str) -> str:
     return resolved
 
 
+def validate_raw_integer_counts(
+    rows: Sequence[Any],
+    method: str,
+) -> List[str]:
+    """Validate replicate alignment and strict raw unnormalized non-negative integer counts for PyDESeq2.
+
+    Returns a list of actionable warning strings (for non-fatal issues in exploratory methods).
+    Raises ValueError on invalid inputs.
+    """
+    if len(rows) < 2:
+        raise ValueError("Differential expression requires at least 2 gene rows.")
+
+    first_ctrl = getattr(rows[0], "control_counts", None)
+    first_trt = getattr(rows[0], "treated_counts", None)
+    if first_ctrl is None or first_trt is None:
+        raise ValueError("Each row must provide control_counts and treated_counts arrays.")
+
+    n_ctrl = len(first_ctrl)
+    n_trt = len(first_trt)
+    if n_ctrl < 2 or n_trt < 2:
+        raise ValueError(
+            f"At least 2 replicates per condition are required (got n_ctrl={n_ctrl}, n_trt={n_trt})."
+        )
+
+    fractional_count = 0
+    for r in rows:
+        gene = str(getattr(r, "gene", "unknown"))
+        ctrl_vals = getattr(r, "control_counts", [])
+        trt_vals = getattr(r, "treated_counts", [])
+        if len(ctrl_vals) != n_ctrl or len(trt_vals) != n_trt:
+            raise ValueError("All genes must have identical replicate counts for control and treated groups.")
+
+        for grp_name, vals in (("control", ctrl_vals), ("treated", trt_vals)):
+            for idx, v in enumerate(vals):
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise ValueError(
+                        f"Gene '{gene}' ({grp_name}[{idx}]) has non-numeric count {v!r}; raw counts must be non-negative integers."
+                    )
+                if not math.isfinite(float(v)):
+                    raise ValueError(
+                        f"Gene '{gene}' ({grp_name}[{idx}]) has non-finite value {v!r}; remove NaN/Infinity before DE analysis."
+                    )
+                if v < 0:
+                    raise ValueError(
+                        f"Gene '{gene}' ({grp_name}[{idx}]) contains negative count {v}; RNA-seq raw counts must be >= 0."
+                    )
+                if isinstance(v, float):
+                    fractional_count += 1
+                    if method == "pydeseq2":
+                        raise ValueError(
+                            f"PyDESeq2 requires raw unnormalized integer counts. Gene '{gene}' ({grp_name}[{idx}]) "
+                            f"supplied float/normalized value {v}. Provide raw integer counts (e.g. featureCounts/tximport rounded) "
+                            "or explicitly run method='welch_scipy' as an exploratory sensitivity check."
+                        )
+
+    warnings: List[str] = []
+    if fractional_count > 0 and method != "pydeseq2":
+        warnings.append(
+            f"Detected {fractional_count} fractional/float value(s); exploratory sensitivity check only."
+        )
+    return warnings
+
+
+def build_design_warnings(
+    n_ctrl: int,
+    n_trt: int,
+    lib_sizes: Sequence[float],
+    top5_shares: Sequence[float],
+    method: str,
+) -> List[str]:
+    """Emit deterministic scientific guardrails (small-sample power, imbalance, library/composition skew)."""
+    warnings: List[str] = []
+    min_arm = min(n_ctrl, n_trt)
+    max_arm = max(n_ctrl, n_trt)
+
+    if min_arm < 6:
+        warnings.append(
+            f"Small replicate count (n={n_ctrl} vs n={n_trt}): Schurch et al. (2016) showed n=3 detects only "
+            "~20-40% of true DE genes; >=6 replicates per condition are recommended (>=12 for small fold changes)."
+        )
+    if min_arm >= 1 and max_arm / min_arm >= 2.0:
+        warnings.append(
+            f"Unbalanced replicate design ({n_ctrl}:{n_trt}); unequal group sizes can distort power and dispersion estimation."
+        )
+    positive_libs = [float(x) for x in lib_sizes if math.isfinite(float(x)) and float(x) > 0]
+    if len(positive_libs) >= 2:
+        ratio = max(positive_libs) / min(positive_libs)
+        if ratio >= 3.0:
+            warnings.append(
+                f"Extreme library-size imbalance detected (max/min depth ratio {ratio:.2f}x). "
+                "Prefer PyDESeq2 median-of-ratios normalization over naive CPM."
+            )
+    if top5_shares and max(top5_shares) >= 0.45:
+        warnings.append(
+            f"Composition skew warning: top 5 genes account for {max(top5_shares) * 100:.1f}% of counts in at least one sample. "
+            "Naive CPM/log2-CPM can induce false positives."
+        )
+    if method == "welch_scipy":
+        warnings.append(
+            "Exploratory sensitivity check only: SciPy Welch's t-test on log2(CPM+1) is NOT equivalent to PyDESeq2 negative-binomial GLM."
+        )
+    return warnings
+
+
 @app.middleware("http")
 async def structured_logging_middleware(request: Request, call_next):
     start = time.perf_counter()
@@ -90,8 +238,9 @@ async def structured_logging_middleware(request: Request, call_next):
 
 class CountRow(BaseModel):
     gene: str = Field(..., min_length=1, max_length=64)
-    control_counts: List[int] = Field(..., min_length=2)
-    treated_counts: List[int] = Field(..., min_length=2)
+    # Kept as Any so float values (including 10.0) are NOT silently coerced to int by Pydantic v2
+    control_counts: List[Any] = Field(..., min_length=2)
+    treated_counts: List[Any] = Field(..., min_length=2)
 
 
 class DeseqRequest(BaseModel):
@@ -121,6 +270,8 @@ class DeseqResponse(BaseModel):
     significant_genes: int
     rows: List[DeseqGeneResult]
     warning: Optional[str] = None
+    warnings: List[str] = Field(default_factory=list)
+    pca_recommendation: Optional[str] = None
 
 
 class RoCrateEntity(BaseModel):
@@ -176,17 +327,18 @@ class ScanpyQcRequest(BaseModel):
 
 
 @app.get("/health")
-def health() -> Dict[str, str]:
-    def check_module(name: str) -> str:
+def health() -> Dict[str, Any]:
+    def check_module(name: str) -> bool:
         try:
             __import__(name)
-            return "true"
+            return True
         except Exception:
-            return "false"
+            return False
 
     return {
         "status": "ok",
         "service": "bio-research-os-engine",
+        "version": "1.3.0",
         "pydeseq2_available": check_module("pydeseq2"),
         "scanpy_available": check_module("scanpy"),
         "polars_available": check_module("polars"),
@@ -318,20 +470,19 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
             detail="Invoke services/bio-engine/deseq2_bridge.R inside a Bioconductor container for native R DESeq2/edgeR.",
         )
 
+    try:
+        validation_warnings = validate_raw_integer_counts(req.rows, req.method)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_RAW_COUNTS" if req.method == "pydeseq2" else "INVALID_COUNT_MATRIX",
+                "message": str(exc),
+            },
+        ) from exc
+
     n_ctrl = len(req.rows[0].control_counts)
     n_trt = len(req.rows[0].treated_counts)
-    for r in req.rows:
-        if len(r.control_counts) != n_ctrl or len(r.treated_counts) != n_trt:
-            raise HTTPException(
-                status_code=400,
-                detail="All genes must have identical replicate counts for control and treated groups.",
-            )
-        if any(c < 0 for c in r.control_counts) or any(c < 0 for c in r.treated_counts):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Gene '{r.gene}' contains negative counts; RNA-seq raw counts must be >= 0.",
-            )
-
     samples = [f"ctrl_{i+1}" for i in range(n_ctrl)] + [f"trt_{i+1}" for i in range(n_trt)]
     conditions = ["control"] * n_ctrl + ["treated"] * n_trt
     count_matrix = pd.DataFrame(
@@ -339,6 +490,27 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
         index=samples,
     )
     metadata = pd.DataFrame({"condition": conditions}, index=samples)
+
+    lib_sizes_raw = count_matrix.sum(axis=1).to_numpy(dtype=float)
+    top5_shares: List[float] = []
+    for s_idx in range(count_matrix.shape[0]):
+        row_vals = np.sort(count_matrix.iloc[s_idx].to_numpy(dtype=float))[::-1]
+        total = float(row_vals.sum())
+        if total > 0:
+            top5_shares.append(float(row_vals[:5].sum() / total))
+
+    design_warnings = validation_warnings + build_design_warnings(
+        n_ctrl=n_ctrl,
+        n_trt=n_trt,
+        lib_sizes=lib_sizes_raw.tolist(),
+        top5_shares=top5_shares,
+        method=req.method,
+    )
+
+    pca_recommendation = (
+        "Use variance-stabilizing transformation (VST) or regularized log (rlog) from DESeq2/PyDESeq2 "
+        "for PCA and sample clustering rather than naive raw log counts."
+    )
 
     engine_label = "scipy-welch-fdr"
     warning: Optional[str] = None
@@ -383,10 +555,14 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
         except Exception as exc:
             raise HTTPException(
                 status_code=503,
-                detail=(
-                    f"PyDESeq2 execution unavailable ({exc}). Install pydeseq2 via "
-                    "services/bio-engine/Dockerfile or explicitly pass method='welch_scipy'."
-                ),
+                detail={
+                    "code": "PYDESEQ2_UNAVAILABLE",
+                    "message": (
+                        f"PyDESeq2 execution unavailable ({exc}). Install pydeseq2 via "
+                        "services/bio-engine/Dockerfile or explicitly pass method='welch_scipy' "
+                        "for an exploratory sensitivity check."
+                    ),
+                },
             ) from exc
     else:
         zero_var_genes = 0
@@ -439,10 +615,11 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
                     regulation=reg,
                 )
             )
-        warn_parts = ["Executed SciPy Welch t-test on log2(CPM+1); NOT a negative-binomial DESeq2 model."]
         if zero_var_genes > 0:
-            warn_parts.append(f"{zero_var_genes} zero-variance gene(s) set to p=1.0.")
-        warning = " ".join(warn_parts)
+            design_warnings.append(f"{zero_var_genes} zero-variance gene(s) set to p=1.0.")
+
+    if design_warnings:
+        warning = " ".join(design_warnings)
 
     results_digest = _sha256_bytes(
         ",".join(f"{r.gene}:{r.log2_fold_change}:{r.padj}" for r in out_rows).encode("utf-8")
@@ -457,4 +634,6 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
         significant_genes=sum(1 for r in out_rows if r.regulation != "NS"),
         rows=out_rows,
         warning=warning,
+        warnings=design_warnings,
+        pca_recommendation=pca_recommendation,
     )

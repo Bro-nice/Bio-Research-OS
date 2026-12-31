@@ -301,7 +301,10 @@ export default function App() {
     void listQueuedActions().then((items) => setQueuedSyncCount(items.length));
   }, []);
 
+  const bootstrappedRef = useRef(false);
   useEffect(() => {
+    if (bootstrappedRef.current) return;
+    bootstrappedRef.current = true;
     let mounted = true;
     const bootstrap = async () => {
       try {
@@ -331,7 +334,8 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, [loadWorkspace]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const flushOfflineQueue = useCallback(async () => {
     if (!token || !isOnline || syncingQueue) return;
@@ -1558,7 +1562,10 @@ export default function App() {
                 railCollapsed ? 'justify-center px-0' : 'justify-between px-3.5'
               }`}
             >
-              <div className="inline-flex items-center gap-2" title={`Sync: ${syncState}`}>
+              <div
+                className="inline-flex items-center gap-2"
+                title={`Sync: ${syncState} · Build ${import.meta.env.VITE_GIT_SHA ?? 'unknown'} (${import.meta.env.VITE_BUILD_TIME ?? 'dev'})`}
+              >
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     syncState === 'live' ? 'animate-pulse' : ''

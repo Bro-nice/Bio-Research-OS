@@ -449,6 +449,7 @@ export interface ApiKeySummary {
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
+  isDemoKey?: boolean;
 }
 
 export interface GraphQueryResult {

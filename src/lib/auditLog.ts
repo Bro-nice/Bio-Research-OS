@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { assertSqliteWalVersion } from '../server/sqliteSafety';
 
 export interface ImmutableAuditEntry {
   seq: number;
@@ -66,6 +67,7 @@ export class ImmutableAuditLogStore {
       this.db = new DatabaseSync(fallback);
     }
 
+    assertSqliteWalVersion(this.db);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = FULL;');
     this.db.exec(`

@@ -375,7 +375,9 @@ export function ManuscriptView({
                 <p>
                   Under{' '}
                   <span className="font-sans text-[13px] font-medium px-1 py-0.5 bg-[var(--bg-panel)] border border-[var(--border-hairline)] rounded-[2px]">
-                    {method === 'wilcoxon_ranksum' ? 'Wilcoxon rank-sum (exact)' : 'Welch log2-CPM (BH FDR)'}
+                    {method === 'wilcoxon_ranksum'
+                      ? 'Wilcoxon rank-sum (exact exploratory check)'
+                      : 'Welch log2-CPM (BH FDR exploratory check)'}
                   </span>
                   ,{' '}
                   <span className="font-mono text-[14px] tabular-nums">

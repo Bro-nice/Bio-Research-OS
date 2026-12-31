@@ -378,6 +378,17 @@ export function CommandPalette({
             })
           )}
         </div>
+
+        <div className="px-4 py-2 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)] flex items-center justify-between text-[11px] font-mono text-[var(--ink-muted)]">
+          <span>↑↓ navigate · ↵ select · Esc close</span>
+          <span
+            data-testid="build-provenance"
+            title={`Commit ${import.meta.env.VITE_GIT_SHA ?? 'unknown'} built at ${import.meta.env.VITE_BUILD_TIME ?? 'dev'}`}
+          >
+            build {import.meta.env.VITE_GIT_SHA ?? 'unknown'} ·{' '}
+            {(import.meta.env.VITE_BUILD_TIME ?? '').slice(0, 16).replace('T', ' ')}
+          </span>
+        </div>
       </div>
     </div>
   );

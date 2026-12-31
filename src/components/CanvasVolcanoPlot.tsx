@@ -397,7 +397,7 @@ export function CanvasVolcanoPlot({
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(
-      activeMethod === 'wilcoxon_ranksum' ? '−log10 (exact Wilcoxon p)' : '−log10 (BH padj)',
+      activeMethod === 'wilcoxon_ranksum' ? '−log10 (exact Wilcoxon p · exploratory)' : '−log10 (BH padj · exploratory)',
       0,
       0
     );

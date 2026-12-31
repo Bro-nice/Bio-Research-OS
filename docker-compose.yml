@@ -11,8 +11,32 @@ services:
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./src/server/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
+      - ./src/server/migrations/002_production_indexes.sql:/docker-entrypoint-initdb.d/002_production_indexes.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bioos} -d ${POSTGRES_DB:-bio_research_os}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Optional PgBouncer transaction-mode connection pooler.
+  # Enable with: docker compose --profile pooler up
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    profiles: ["pooler"]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-bioos}:${POSTGRES_PASSWORD:-change_me_local_only}@postgres:5432/${POSTGRES_DB:-bio_research_os}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 200
+      DEFAULT_POOL_SIZE: 20
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+    ports:
+      - "6432:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U ${POSTGRES_USER:-bioos} -d ${POSTGRES_DB:-bio_research_os}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -80,13 +104,24 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:-generate_a_32_byte_hex_secret_for_prod}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-bioos}:${POSTGRES_PASSWORD:-change_me_local_only}@postgres:5432/${POSTGRES_DB:-bio_research_os}
-      PG_POOL_MAX: ${PG_POOL_MAX:-20}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-bioos}:${POSTGRES_PASSWORD:-change_me_local_only}@postgres:5432/${POSTGRES_DB:-bio_research_os}}
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      PG_IDLE_TIMEOUT_MS: ${PG_IDLE_TIMEOUT_MS:-30000}
+      PG_CONNECTION_TIMEOUT_MS: ${PG_CONNECTION_TIMEOUT_MS:-5000}
+      PG_STATEMENT_TIMEOUT_MS: ${PG_STATEMENT_TIMEOUT_MS:-15000}
+      PG_POOLER_MODE: ${PG_POOLER_MODE:-transaction}
       PG_SSL: ${PG_SSL:-false}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       BIO_ENGINE_URL: http://bio-engine:8000
       BIO_ENGINE_TOKEN: ${BIO_ENGINE_TOKEN:-}
       OBJECT_STORAGE_PROVIDER: ${OBJECT_STORAGE_PROVIDER:-s3}
+      OBJECT_STORAGE_MAX_FILE_BYTES: ${OBJECT_STORAGE_MAX_FILE_BYTES:-10737418240}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_PUBLIC_ENDPOINT: ${R2_PUBLIC_ENDPOINT:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
       S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
       S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
       S3_BUCKET: ${S3_BUCKET:-bioos-genomics}
@@ -111,7 +146,7 @@ services:
       bio-engine:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/ready >/dev/null 2>&1 || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health >/dev/null 2>&1 || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5

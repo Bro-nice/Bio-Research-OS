@@ -523,26 +523,18 @@ export function KnowledgeGraphView({
                   }}
                 >
                   <title>{`${node.id} — ${node.label}`}</title>
-                  {/* Solid opaque backing keeps dot-grid and edges strictly behind dimmed cards */}
+                  {/* Solid opaque card surface prevents dot-grid or edges from ever bleeding through */}
                   <rect
-                    x={-0.5}
-                    y={-0.5}
-                    width={layout.nodeWidth + 1}
-                    height={layout.nodeHeight + 1}
+                    width={layout.nodeWidth}
+                    height={layout.nodeHeight}
                     rx={2}
-                    fill="var(--bg-canvas)"
+                    fill={dimmed ? 'var(--bg-panel)' : 'var(--bg-elevated)'}
                     fillOpacity={1}
-                    stroke="none"
+                    stroke={dimmed ? 'var(--border-hairline)' : borderColor}
+                    strokeWidth={isSelf || isUp || isDown ? 1.5 : 1}
+                    className="instrument-graph-ease"
                   />
-                  <g opacity={dimmed ? 0.28 : 1} className="instrument-graph-ease">
-                    <rect
-                      width={layout.nodeWidth}
-                      height={layout.nodeHeight}
-                      rx={2}
-                      fill="var(--bg-elevated)"
-                      stroke={borderColor}
-                      strokeWidth={isSelf || isUp || isDown ? 1.5 : 1}
-                    />
+                  <g opacity={dimmed ? 0.36 : 1} className="instrument-graph-ease">
                     <circle cx={12} cy={17} r={3.5} fill={statusDotColor(node)} />
                     <text
                       x={22}

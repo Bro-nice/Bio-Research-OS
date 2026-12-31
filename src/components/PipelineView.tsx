@@ -457,6 +457,10 @@ export function PipelineView({
 
       {/* Guided Statistical Guardrails Pre-Flight Strip */}
       <section className="space-y-2" aria-label="Pre-flight statistical guardrails">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[var(--ink-muted)]">
+          <span>Pre-flight statistical guardrails · PyDESeq2 (NB-GLM) requires raw integer counts</span>
+          <span>Local Welch / Wilcoxon = exploratory sensitivity checks only</span>
+        </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
           {guardrails.map((g) => (
             <div

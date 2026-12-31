@@ -90,13 +90,13 @@ export function runStatisticalGuardrails(
   const nCtrl = ctrlIndices.length;
   const nTrt = trtIndices.length;
 
-  // 2. Insufficient replicates
+  // 2. Insufficient replicates & small-sample power limits (Schurch et al. 2016)
   if (nCtrl < 2 || nTrt < 2) {
     checks.push({
       id: 'replicates-critical',
       severity: 'critical',
       title: 'Insufficient biological replicates for variance estimation',
-      explanation: `Active design has n=${nCtrl} Control vs n=${nTrt} Treated. Welch's t-test requires at least 2 replicates per arm; consider restoring excluded samples or uploading additional replicates.`,
+      explanation: `Active design has n=${nCtrl} Control vs n=${nTrt} Treated. Parametric DE and Welch sensitivity checks require at least 2 replicates per arm; consider restoring excluded samples or uploading additional replicates.`,
       metric: `${nCtrl}v${nTrt}`,
       fixLabel: 'Inspect datasets',
       fixAction: { type: 'open_datasets' },
@@ -106,10 +106,18 @@ export function runStatisticalGuardrails(
       id: 'replicates-low',
       severity: 'warning',
       title: 'Low replicate count (n < 3 in at least one group)',
-      explanation: `With n=${nCtrl} vs n=${nTrt}, parametric t-test variance estimates have very few degrees of freedom. Switch to a more conservative cutoff or add a third replicate per arm.`,
+      explanation: `With n=${nCtrl} vs n=${nTrt}, variance estimates have very few degrees of freedom. Switch to a more conservative cutoff or add replicates.`,
       metric: `${nCtrl}v${nTrt}`,
       fixLabel: 'Use stricter FDR ≤ 0.01',
       fixAction: { type: 'set_thresholds', lfcThreshold: Math.max(1.5, lfc), padjThreshold: Math.min(0.01, padj) },
+    });
+  } else if (nCtrl < 6 || nTrt < 6) {
+    checks.push({
+      id: 'replicates-power-limit',
+      severity: 'warning',
+      title: 'Small-sample detection power limit (n < 6 per group)',
+      explanation: `Design has n=${nCtrl} vs n=${nTrt} replicates. Per Schurch et al. (2016), n=3 detects only ~20–40% of true DE genes; ≥6 replicates per condition are recommended (≥12 for small fold changes).`,
+      metric: `${nCtrl}v${nTrt}`,
     });
   }
 
@@ -129,28 +137,33 @@ export function runStatisticalGuardrails(
     });
   }
 
-  // 4. Negative or non-integer (already normalized) counts
+  // 4. Negative, NaN/missing, or non-integer (already normalized) counts
   let negativeValues = 0;
+  let nonFiniteValues = 0;
   let fractionalValues = 0;
   let totalValues = 0;
   for (const row of degRows) {
     const activeVals = [
-      ...ctrlIndices.map((i) => row.controlCounts[i] ?? 0),
-      ...trtIndices.map((i) => row.treatedCounts[i] ?? 0),
+      ...ctrlIndices.map((i) => row.controlCounts[i]),
+      ...trtIndices.map((i) => row.treatedCounts[i]),
     ];
     for (const v of activeVals) {
       totalValues += 1;
-      if (!Number.isFinite(v) || v < 0) negativeValues += 1;
+      if (typeof v !== 'number' || !Number.isFinite(v)) nonFiniteValues += 1;
+      else if (v < 0) negativeValues += 1;
       else if (Math.abs(v - Math.round(v)) > 1e-6) fractionalValues += 1;
     }
   }
-  if (negativeValues > 0) {
+  if (negativeValues > 0 || nonFiniteValues > 0) {
+    const parts: string[] = [];
+    if (negativeValues > 0) parts.push(`${negativeValues} negative`);
+    if (nonFiniteValues > 0) parts.push(`${nonFiniteValues} NaN/missing`);
     checks.push({
       id: 'negative-counts',
       severity: 'critical',
-      title: 'Negative or non-finite count values detected',
-      explanation: `${negativeValues} value(s) are negative or NaN/Infinity. Raw RNA-seq counts must be non-negative before CPM and log2(CPM+1) transformation; z-scored or log-transformed inputs will produce invalid fold changes.`,
-      metric: `${negativeValues} bad`,
+      title: 'Negative or NaN/missing count values detected',
+      explanation: `${parts.join(' and ')} value(s) detected. Raw RNA-seq counts must be finite non-negative integers for PyDESeq2; downstream PCA/Z-score/correlation sanitize non-finite cells safely to prevent NaN leaks.`,
+      metric: `${negativeValues + nonFiniteValues} bad`,
       fixLabel: 'Review source CSV',
       fixAction: { type: 'open_datasets' },
     });
@@ -159,8 +172,8 @@ export function runStatisticalGuardrails(
     checks.push({
       id: 'non-integer-counts',
       severity: 'warning',
-      title: 'Non-integer values passed to CPM normalization',
-      explanation: `${Math.round((fractionalValues / totalValues) * 100)}% of matrix entries are fractional (looks like TPM/FPKM/RPKM or pre-normalized counts). Re-normalizing already scaled values can shift library-size factors.`,
+      title: 'Non-integer values rejected by PyDESeq2 raw-count gate',
+      explanation: `${Math.round((fractionalValues / totalValues) * 100)}% of matrix entries are fractional (looks like TPM/FPKM/RPKM or pre-normalized counts). PyDESeq2 requires raw unnormalized integer counts; re-normalizing scaled values can distort dispersion and fold changes.`,
       metric: `${Math.round((fractionalValues / totalValues) * 100)}% float`,
       fixLabel: activeMethod === 'welch_log2cpm' ? 'Compare rank-based test' : undefined,
       fixAction:
@@ -168,21 +181,53 @@ export function runStatisticalGuardrails(
     });
   }
 
-  // 5. High-dropout / low-depth sample detection
-  const sampleStats: Array<{ id: string; depth: number; zeroFrac: number }> = [];
+  // 5. High-dropout / low-depth & composition skew detection
+  const safePositive = (v: number | undefined): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+  const sampleStats: Array<{ id: string; depth: number; zeroFrac: number; top5Share: number }> = [];
   for (const idx of ctrlIndices) {
-    const vals = degRows.map((r) => Math.max(0, r.controlCounts[idx] ?? 0));
+    const vals = degRows.map((r) => safePositive(r.controlCounts[idx]));
     const depth = vals.reduce((a, b) => a + b, 0);
     const zeros = vals.filter((v) => v === 0).length;
-    sampleStats.push({ id: `ctrl_${idx + 1}`, depth, zeroFrac: zeros / Math.max(1, vals.length) });
+    const sorted = [...vals].sort((a, b) => b - a);
+    const top5Share = depth > 0 ? sorted.slice(0, 5).reduce((a, b) => a + b, 0) / depth : 0;
+    sampleStats.push({ id: `ctrl_${idx + 1}`, depth, zeroFrac: zeros / Math.max(1, vals.length), top5Share });
   }
   for (const idx of trtIndices) {
-    const vals = degRows.map((r) => Math.max(0, r.treatedCounts[idx] ?? 0));
+    const vals = degRows.map((r) => safePositive(r.treatedCounts[idx]));
     const depth = vals.reduce((a, b) => a + b, 0);
     const zeros = vals.filter((v) => v === 0).length;
-    sampleStats.push({ id: `trt_${idx + 1}`, depth, zeroFrac: zeros / Math.max(1, vals.length) });
+    const sorted = [...vals].sort((a, b) => b - a);
+    const top5Share = depth > 0 ? sorted.slice(0, 5).reduce((a, b) => a + b, 0) / depth : 0;
+    sampleStats.push({ id: `trt_${idx + 1}`, depth, zeroFrac: zeros / Math.max(1, vals.length), top5Share });
   }
   const medianDepth = median(sampleStats.map((s) => s.depth));
+  const positiveDepths = sampleStats.map((s) => s.depth).filter((d) => d > 0);
+  if (positiveDepths.length >= 2) {
+    const depthRatio = Math.max(...positiveDepths) / Math.min(...positiveDepths);
+    if (depthRatio >= 3.0) {
+      checks.push({
+        id: 'library-size-skew',
+        severity: depthRatio >= 5.0 ? 'critical' : 'warning',
+        title: 'Extreme library-size imbalance across samples',
+        explanation: `Max/min sequencing depth ratio is ${depthRatio.toFixed(1)}×. Naive CPM/log2-CPM suffers composition bias under large depth differences; use PyDESeq2 median-of-ratios size factors.`,
+        metric: `${depthRatio.toFixed(1)}× ratio`,
+      });
+    }
+  }
+  if (degRows.length >= 10) {
+    const maxTop5 = Math.max(0, ...sampleStats.map((s) => s.top5Share));
+    const minTop5 = sampleStats.length > 0 ? Math.min(...sampleStats.map((s) => s.top5Share)) : 0;
+    if (maxTop5 >= 0.45 || maxTop5 - minTop5 >= 0.25) {
+      checks.push({
+        id: 'composition-skew',
+        severity: 'warning',
+        title: 'Expression composition skew detected',
+        explanation: `Top 5 genes consume up to ${Math.round(maxTop5 * 100)}% of total library counts (spread ${Math.round((maxTop5 - minTop5) * 100)} pts). Highly abundant transcripts can skew CPM/log2-CPM fold changes.`,
+        metric: `${Math.round(maxTop5 * 100)}% top5`,
+      });
+    }
+  }
   for (const s of sampleStats) {
     const lowDepth = medianDepth > 0 && s.depth < medianDepth * 0.35;
     const highDropout = s.zeroFrac > 0.5;
@@ -263,7 +308,8 @@ export function runStatisticalGuardrails(
     });
   }
 
-  if (checks.length === 0) {
+  const hasWarnOrCrit = checks.some((c) => c.severity === 'critical' || c.severity === 'warning');
+  if (!hasWarnOrCrit) {
     checks.push({
       id: 'all-clear',
       severity: 'pass',
@@ -272,6 +318,28 @@ export function runStatisticalGuardrails(
       metric: `${degRows.length} genes`,
     });
   }
+
+  // 9. Method framing: Welch / Wilcoxon on log2-CPM are exploratory sensitivity checks only
+  checks.push({
+    id: 'exploratory-method-note',
+    severity: 'pass',
+    title: 'Exploratory sensitivity lens active (not NB-GLM)',
+    explanation:
+      activeMethod === 'wilcoxon_ranksum'
+        ? 'Mann–Whitney U (Wilcoxon) on CPM is strictly an exploratory sensitivity check and is not equivalent to PyDESeq2 negative-binomial GLM with Empirical Bayes shrinkage.'
+        : "Welch's t-test on log2(CPM+1) is strictly an exploratory sensitivity check and suffers composition bias / lower power vs. PyDESeq2 negative-binomial GLM.",
+    metric: activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon' : 'Welch',
+  });
+
+  // 10. Variance-stabilizing PCA/clustering recommendation
+  checks.push({
+    id: 'pca-transform-recommendation',
+    severity: 'pass',
+    title: 'PCA/clustering transform recommendation',
+    explanation:
+      'Use variance-stabilizing transformation (VST) or regularized log (rlog) when running PyDESeq2 rather than naive raw log counts for PCA and sample clustering.',
+    metric: 'VST / rlog',
+  });
 
   return checks;
 }

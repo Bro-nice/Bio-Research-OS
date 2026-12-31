@@ -95,7 +95,7 @@ export function VisualsView({
               Precision Visualizations
             </h1>
             <p className="text-[13px] text-[var(--ink-muted)]">
-              Welch log2-CPM (BH FDR) vs. exact Wilcoxon rank-sum sensitivity. Click any locus to open the inspector.
+              Exploratory sensitivity checks: Welch log2-CPM (BH FDR) vs. exact Wilcoxon rank-sum (not equivalent to PyDESeq2 NB-GLM). Click any locus to open the inspector.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -139,7 +139,7 @@ export function VisualsView({
                     : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)] border border-transparent'
                 }`}
               >
-                Welch log2-CPM
+                Welch log2-CPM (exploratory)
               </button>
               <button
                 type="button"
@@ -151,7 +151,7 @@ export function VisualsView({
                     : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)] border border-transparent'
                 }`}
               >
-                Wilcoxon Exact
+                Wilcoxon Exact (exploratory)
               </button>
             </div>
             <span className="font-mono text-[var(--ink-muted)] tabular-nums">

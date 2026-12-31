@@ -1,3 +1,10 @@
+# Branch Protection Checklist (configure in GitHub -> Settings -> Branches -> main):
+# [ ] Require a pull request before merging
+# [ ] Require status check `verify` (CI 1/1 green) to pass before merge/deploy
+# [ ] Require branches to be up to date before merging
+# [ ] Do not allow bypassing branch protection rules on `main`
+# [ ] Verify live `/health` buildSha matches the merged `main` short SHA after deploy
+
 name: CI
 
 on:
@@ -11,15 +18,60 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
       - uses: oven-sh/setup-bun@v2
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: bun install --frozen-lockfile
-      - run: npm run lint
-      - run: npm test
-      - run: npm run build
-      - run: python3 -m py_compile services/bio-engine/main.py
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Validate required .env.example keys
+        run: |
+          test -f .env.example
+          for key in GEMINI_API_KEY GEMINI_MODEL SESSION_SECRET DATABASE_URL APP_URL ALLOWED_ORIGINS; do
+            grep -qE "^${key}=" .env.example || { echo "Missing required env var template: ${key}" >&2; exit 1; }
+          done
+
+      - name: Validate Docker Compose syntax
+        run: |
+          if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+            docker compose -f docker-compose.yml config --quiet
+            POSTGRES_PASSWORD=ci-check docker compose -f services/bio-engine/docker-compose.yml config --quiet
+          else
+            echo "::warning::docker compose not available; skipping compose config validation"
+          fi
+
+      - name: TypeScript lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build with injected provenance
+        env:
+          VITE_GIT_SHA: ${{ github.sha }}
+        run: |
+          export VITE_GIT_SHA="${VITE_GIT_SHA:0:7}"
+          export VITE_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          npm run build
+          test -f dist/build-info.json
+          grep -q "\"buildSha\": \"${VITE_GIT_SHA}\"" dist/build-info.json
+          grep -rq "${VITE_GIT_SHA}" dist/assets/*.js
+
+      - name: Python syntax & unit checks (services/bio-engine)
+        run: |
+          python3 -m py_compile services/bio-engine/main.py
+          python3 -m unittest discover -s services/bio-engine -p 'test_*.py' -v
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: End-to-end smoke tests
+        run: npm run test:e2e

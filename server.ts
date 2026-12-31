@@ -11,6 +11,7 @@ import {
   runFastqQc,
   runPseudoAlignment,
   serializePipelineYaml,
+  validateRawIntegerCountsForPyDeseq2,
 } from './src/lib/bioinformatics';
 import {
   evaluateClaimAssertion,
@@ -25,6 +26,7 @@ import {
 import { selectProjectStats } from './src/lib/selectors';
 import { createSeedProjects } from './src/lib/seedData';
 import { createAsyncRepository, type AsyncProjectRepository, type StoredUser } from './src/server/repository';
+import { resolveBuildProvenance } from './src/server/buildProvenance';
 import { logger, tracingAndLoggingMiddleware } from './src/server/logger';
 import {
   ApiKeyCreateSchema,
@@ -33,6 +35,7 @@ import {
   AuthLoginSchema,
   AuthRegisterSchema,
   CopilotChatSchema,
+  ConfirmUploadSchema,
   CreateProjectSchema,
   EnqueueJobSchema,
   PresignDownloadSchema,
@@ -44,12 +47,18 @@ import {
   createRateLimitMiddleware,
   validateBody,
 } from './src/server/middleware';
-import { BioEngineJobQueue, invokeBioEngineHttp } from './src/server/jobQueue';
+import {
+  BioEngineJobQueue,
+  JobQueueCapacityError,
+  checkBioEngineHealth,
+  invokeBioEngineHttp,
+} from './src/server/jobQueue';
 import {
   loadObjectStorageConfig,
-  sanitizeObjectFileName,
   signPresignedS3Url,
+  validatePresignUploadPolicy,
   validateProjectObjectKey,
+  verifyObjectUploadChecksum,
 } from './src/server/objectStorage';
 import { performBioConnectorLookup } from './src/lib/bioConnectors';
 import { ApiKeyStore, sanitizeApiKeyScopes } from './src/lib/apiKeys';
@@ -84,12 +93,24 @@ import type {
   StatisticalMethod,
 } from './src/lib/types';
 
-const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = path.resolve(process.cwd(), '.data');
 const IS_PROD = process.env.NODE_ENV === 'production';
+
+function resolveServerPort(): number {
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT) || 3000;
+  const rawPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  if (Number.isFinite(nginxPort) && nginxPort > 0 && rawPort === nginxPort) {
+    return defaultAppPort;
+  }
+  return Number.isFinite(rawPort) && rawPort > 0 ? rawPort : defaultAppPort;
+}
+
+const PORT = resolveServerPort();
+const DATA_DIR = path.resolve(process.cwd(), process.env.BIO_DATA_DIR?.trim() || '.data');
 
 // Read GEMINI_MODEL from env with GA fallback (zero hardcoded non-standard model IDs)
 const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+const BUILD_PROVENANCE = resolveBuildProvenance();
 
 // Prefer an explicit SESSION_SECRET (>= 16 chars); fall back to a CSPRNG per-boot secret so containers stay healthy
 function resolveSessionSecret(): string {
@@ -207,7 +228,7 @@ function verifyToken(token: string): AuthUser | null {
 
 // Repository supports PostgreSQL 16 (DATABASE_URL=postgres://...) in prod and SQLite WAL in local dev
 let repo: AsyncProjectRepository;
-const apiKeyStore = new ApiKeyStore(DATA_DIR);
+const apiKeyStore = new ApiKeyStore(DATA_DIR, { isProduction: IS_PROD });
 const auditLog = new ImmutableAuditLogStore(DATA_DIR);
 
 // Decoupled background compute job queue targeting FastAPI bio-engine (PyDESeq2 / Scanpy)
@@ -215,7 +236,10 @@ const jobQueue = new BioEngineJobQueue(async (job, ctx) => {
   const payload = jobQueue.getPayload(job.id) ?? {};
   ctx.reportProgress(15, `Dispatching ${job.kind} to bio-engine…`);
   const endpoint = job.kind === 'scanpy_qc' ? '/v1/scrna/qc' : '/v1/deg/analyze';
-  const result = await invokeBioEngineHttp(endpoint, payload, ctx.signal);
+  const result = await invokeBioEngineHttp(endpoint, payload, ctx.signal, {
+    timeoutMs: job.timeoutMs,
+    requestId: job.id,
+  });
   ctx.reportProgress(90, 'Validating bio-engine output…');
   return result;
 });
@@ -266,12 +290,14 @@ interface AuthedRequest extends Request {
   user?: AuthUser;
   apiKeyScopes?: ApiKeyScope[];
   apiKeyId?: string;
+  isDemoApiKey?: boolean;
 }
 
 interface ResolvedAuth {
   user: AuthUser;
   apiKeyScopes?: ApiKeyScope[];
   apiKeyId?: string;
+  isDemoKey?: boolean;
 }
 
 function resolveUser(req: Request): ResolvedAuth | null {
@@ -279,7 +305,12 @@ function resolveUser(req: Request): ResolvedAuth | null {
   if (typeof apiKeyHeader === 'string' && apiKeyHeader.trim().startsWith('bios_')) {
     const matched = apiKeyStore.authenticate(apiKeyHeader.trim());
     if (matched) {
-      return { user: matched.user, apiKeyScopes: matched.scopes, apiKeyId: matched.keyId };
+      return {
+        user: matched.user,
+        apiKeyScopes: matched.scopes,
+        apiKeyId: matched.keyId,
+        isDemoKey: matched.isDemoKey,
+      };
     }
     return null;
   }
@@ -289,7 +320,12 @@ function resolveUser(req: Request): ResolvedAuth | null {
     if (token.startsWith('bios_')) {
       const matched = apiKeyStore.authenticate(token);
       if (matched) {
-        return { user: matched.user, apiKeyScopes: matched.scopes, apiKeyId: matched.keyId };
+        return {
+          user: matched.user,
+          apiKeyScopes: matched.scopes,
+          apiKeyId: matched.keyId,
+          isDemoKey: matched.isDemoKey,
+        };
       }
       return null;
     }
@@ -305,6 +341,16 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Authentication required. Sign in or provide a valid API key header.' });
     return;
   }
+  if (resolved.isDemoKey) {
+    if (IS_PROD) {
+      res.status(403).json({ error: 'Demo API keys are disabled in production.' });
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(403).json({ error: 'Demo API keys are strictly scoped to read-only access.' });
+      return;
+    }
+  }
   if (resolved.apiKeyScopes) {
     const isExportRoute = req.path.endsWith('/export') && (req.method === 'GET' || req.method === 'HEAD');
     const isRead = req.method === 'GET' || req.method === 'HEAD';
@@ -319,7 +365,22 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   req.user = resolved.user;
   req.apiKeyScopes = resolved.apiKeyScopes;
   req.apiKeyId = resolved.apiKeyId;
+  req.isDemoApiKey = resolved.isDemoKey;
   next();
+}
+
+function ensureDemoKeyProjectAccess(
+  req: AuthedRequest,
+  res: Response,
+  project: ResearchProject
+): boolean {
+  if (req.isDemoApiKey && !project.isDemoFixture) {
+    res.status(403).json({
+      error: 'Demo API keys are quarantined to synthetic demo fixtures only.',
+    });
+    return false;
+  }
+  return true;
 }
 
 async function commitProject(project: ResearchProject): Promise<void> {
@@ -349,10 +410,12 @@ app.use((_req, res, next) => {
 });
 
 // ---- HEALTH, READINESS & METADATA ----
-app.get('/api/health', (_req, res) => {
+function buildHealthPayload() {
   const auditCheck = auditLog.verifyChain();
-  res.json({
+  return {
     status: 'ok',
+    buildSha: BUILD_PROVENANCE.buildSha,
+    buildTime: BUILD_PROVENANCE.buildTime,
     storage: repo ? repo.getBackendName() : 'initializing',
     queueMode: jobQueue.getMode(),
     objectStorageConfigured: Boolean(loadObjectStorageConfig()),
@@ -365,7 +428,15 @@ app.get('/api/health', (_req, res) => {
     auditChainValid: auditCheck.valid,
     auditEntries: auditCheck.totalEntries,
     nodeEnv: process.env.NODE_ENV || 'development',
-  });
+  };
+}
+
+app.get('/health', (_req, res) => {
+  res.json(buildHealthPayload());
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json(buildHealthPayload());
 });
 
 app.get('/api/ready', async (_req, res) => {
@@ -416,6 +487,12 @@ app.post('/api/api-keys', requireAuth, validateBody(ApiKeyCreateSchema), (req: A
     return;
   }
   const name = req.body.name as string;
+  if (IS_PROD && (req.user?.isDemo || name === 'Export Test' || name === 'ReadOnly Test')) {
+    res.status(403).json({
+      error: 'Demo API keys cannot be created when NODE_ENV=production.',
+    });
+    return;
+  }
   const scopes = sanitizeApiKeyScopes(req.body.scopes);
   const created = apiKeyStore.create(req.user!, name, scopes);
   auditLog.append({
@@ -647,6 +724,7 @@ app.get('/api/compliance/gdpr/export', requireAuth, async (req: AuthedRequest, r
   const userId = req.user!.id;
   const userRecord = await repo.findUserById(userId);
   const ownedProjects = (await repo.listProjects())
+    .filter((p) => !req.isDemoApiKey || Boolean(p.isDemoFixture))
     .filter((p) => p.collaborators.some((c) => c.userId === userId || c.email.toLowerCase() === req.user!.email.toLowerCase()))
     .map((p) => ({
       id: p.id,
@@ -733,16 +811,21 @@ app.post('/api/compliance/gdpr/erase', requireAuth, async (req: AuthedRequest, r
 });
 
 // ---- PROJECTS & REAL-TIME COLLABORATION ----
-app.get('/api/projects', requireAuth, async (_req, res) => {
-  res.json({ projects: await repo.listProjects() });
+app.get('/api/projects', requireAuth, async (req: AuthedRequest, res) => {
+  const allProjects = await repo.listProjects();
+  const visible = req.isDemoApiKey
+    ? allProjects.filter((p) => Boolean(p.isDemoFixture))
+    : allProjects;
+  res.json({ projects: visible });
 });
 
-app.get('/api/projects/:id', requireAuth, async (req, res) => {
+app.get('/api/projects/:id', requireAuth, async (req: AuthedRequest, res) => {
   const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
   res.json({ project });
 });
 
@@ -952,12 +1035,14 @@ app.post('/api/projects/join/:token', requireAuth, async (req: AuthedRequest, re
 });
 
 // Header-authenticated SSE endpoint (no JWT query parameter allowed)
-app.get('/api/projects/:id/events', requireAuth, async (req, res) => {
+app.get('/api/projects/:id/events', requireAuth, async (req: AuthedRequest, res) => {
   const projectId = String(req.params.id);
-  if (!(await repo.findProjectById(projectId))) {
+  const project = await repo.findProjectById(projectId);
+  if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -1385,12 +1470,13 @@ app.post('/api/projects/:id/negative-results/:entryId/acknowledge', requireAuth,
 });
 
 // ---- AUTOMATED DRIFT DETECTION & BASELINE LOCK ----
-app.get('/api/projects/:id/drift', requireAuth, async (req, res) => {
+app.get('/api/projects/:id/drift', requireAuth, async (req: AuthedRequest, res) => {
   const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
   const report = analyzeProjectDrift(project);
   const unacknowledgedAlerts = (project.discardedBranches ?? []).filter(
     (e) => e.autoGenerated && !e.acknowledged
@@ -1435,6 +1521,7 @@ app.get('/api/projects/:id/export', requireAuth, async (req: AuthedRequest, res)
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
   const format = String(req.query.format ?? 'html').toLowerCase();
   const safeSlug = project.shortCode.toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'study';
   if (req.user) {
@@ -2365,7 +2452,7 @@ app.delete('/api/projects/:id/graph/nodes/:nodeId', requireAuth, async (req: Aut
   res.json({ deleted: node.id, project });
 });
 
-// ---- OBJECT STORAGE PRESIGNED URLS (DIRECT FASTQ/BAM/H5AD UPLOAD) ----
+// ---- OBJECT STORAGE PRESIGNED URLS (DIRECT CLOUDFLARE R2 / S3 / GCS UPLOAD) ----
 app.post('/api/projects/:id/storage/presign-upload', requireAuth, validateBody(PresignUploadSchema), async (req: AuthedRequest, res) => {
   const projectId = String(req.params.id);
   const project = await repo.findProjectById(projectId);
@@ -2376,31 +2463,118 @@ app.post('/api/projects/:id/storage/presign-upload', requireAuth, validateBody(P
   const storageConfig = loadObjectStorageConfig();
   if (!storageConfig) {
     res.status(503).json({
-      error: 'Object storage is not configured. Set S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY to enable direct large-file uploads.',
+      error: 'Object storage is not configured. Set R2_* (or S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY) to enable direct large-file uploads.',
     });
     return;
   }
   try {
-    const { safeName } = sanitizeObjectFileName(req.body.fileName as string);
-    const objectKey = `projects/${project.id.replace(/[^a-zA-Z0-9_-]/g, '')}/${crypto.randomBytes(6).toString('hex')}-${safeName}`;
+    const policy = validatePresignUploadPolicy({
+      fileName: req.body.fileName as string,
+      contentType: req.body.contentType as string,
+      sizeBytes: req.body.sizeBytes as number,
+      maxFileSizeBytes: storageConfig.maxFileSizeBytes,
+      sha256: req.body.sha256 as string | undefined,
+    });
+    const objectKey = `projects/${project.id.replace(/[^a-zA-Z0-9_-]/g, '')}/${crypto.randomBytes(6).toString('hex')}-${policy.safeName}`;
     const signed = signPresignedS3Url({
       config: storageConfig,
       method: 'PUT',
       objectKey,
       expiresInSeconds: 900,
-      contentType: req.body.contentType as string,
-      sha256Checksum: req.body.sha256 as string | undefined,
+      contentType: policy.normalizedContentType,
+      sha256Checksum: policy.normalizedSha256,
     });
     auditLog.append({
       actorId: req.user!.id,
       actorName: req.user!.name,
       action: 'storage.presign_upload',
       resource: `${project.id}:${objectKey}`,
-      detail: `Issued signed PUT URL (${req.body.sizeBytes} bytes)`,
+      detail: `Issued signed PUT URL (${req.body.sizeBytes} bytes, ${storageConfig.provider}, .${policy.ext})`,
     });
-    res.json({ objectKey, bucket: storageConfig.bucket, provider: storageConfig.provider, ...signed });
+    res.json({
+      objectKey,
+      bucket: storageConfig.bucket,
+      provider: storageConfig.provider,
+      maxFileSizeBytes: storageConfig.maxFileSizeBytes,
+      ...signed,
+    });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid file metadata.' });
+  }
+});
+
+app.post('/api/projects/:id/storage/confirm-upload', requireAuth, validateBody(ConfirmUploadSchema), async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  const storageConfig = loadObjectStorageConfig();
+  if (!storageConfig) {
+    res.status(503).json({
+      error: 'Object storage is not configured. Set R2_* (or S3_*) environment variables.',
+    });
+    return;
+  }
+  let objectKey: string;
+  try {
+    objectKey = validateProjectObjectKey(project.id, req.body.objectKey as string);
+  } catch (err) {
+    res.status(403).json({ error: err instanceof Error ? err.message : 'Object key forbidden.' });
+    return;
+  }
+  try {
+    const headSigned = signPresignedS3Url({
+      config: storageConfig,
+      method: 'HEAD',
+      objectKey,
+      expiresInSeconds: 120,
+    });
+    // Metadata-only HEAD check — large FASTQ/BAM/H5AD payloads never stream through Express memory.
+    const headRes = await fetch(headSigned.url, { method: 'HEAD' });
+    if (!headRes.ok) {
+      res.status(404).json({ error: `Uploaded object could not be verified (HTTP ${headRes.status}).` });
+      return;
+    }
+    const remoteSize = Number(headRes.headers.get('content-length') || 0);
+    if (remoteSize > storageConfig.maxFileSizeBytes) {
+      res.status(413).json({
+        error: `Uploaded object (${remoteSize} bytes) exceeds tenant limit (${storageConfig.maxFileSizeBytes} bytes).`,
+      });
+      return;
+    }
+    const actualSha256 =
+      headRes.headers.get('x-amz-meta-sha256') ||
+      headRes.headers.get('x-amz-checksum-sha256') ||
+      '';
+    const verification = verifyObjectUploadChecksum({
+      expectedSha256: req.body.expectedSha256 as string,
+      actualSha256,
+    });
+    if (!verification.ok) {
+      res.status(409).json({ error: verification.error });
+      return;
+    }
+    auditLog.append({
+      actorId: req.user!.id,
+      actorName: req.user!.name,
+      action: 'storage.confirm_upload',
+      resource: `${project.id}:${objectKey}`,
+      detail: `Verified SHA-256 checksum via HEAD (${remoteSize} bytes, ${storageConfig.provider})`,
+    });
+    res.json({
+      verified: true,
+      objectKey,
+      provider: storageConfig.provider,
+      sizeBytes: remoteSize,
+      sha256: (req.body.expectedSha256 as string).toLowerCase(),
+    });
+  } catch (err) {
+    logger.warn('storage.confirm_upload_failed', {
+      projectId: project.id,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Object storage verification request failed.' });
   }
 });
 
@@ -2413,7 +2587,7 @@ app.post('/api/projects/:id/storage/presign-download', requireAuth, validateBody
   const storageConfig = loadObjectStorageConfig();
   if (!storageConfig) {
     res.status(503).json({
-      error: 'Object storage is not configured. Set S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY.',
+      error: 'Object storage is not configured. Set R2_* (or S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY).',
     });
     return;
   }
@@ -2432,58 +2606,182 @@ app.post('/api/projects/:id/storage/presign-download', requireAuth, validateBody
 });
 
 // ---- BACKGROUND BIO-ENGINE JOB QUEUE (PYDESEQ2 / SCANPY + SSE PROGRESS) ----
+app.get('/api/bio-engine/health', requireAuth, async (_req, res) => {
+  const status = await checkBioEngineHealth({ timeoutMs: 2500 });
+  res.status(status.reachable ? 200 : 503).json({
+    ...status,
+    queueMode: jobQueue.getMode(),
+    limits: jobQueue.getLimits(),
+  });
+});
+
 app.post('/api/projects/:id/jobs', requireAuth, validateBody(EnqueueJobSchema), async (req: AuthedRequest, res) => {
   const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
+  if (req.isDemoApiKey) {
+    res.status(403).json({ error: 'Demo API keys are read-only and cannot enqueue compute jobs.' });
+    return;
+  }
+
   const kind = req.body.kind as 'pydeseq2_deg' | 'scanpy_qc' | 'welch_scipy';
   const idempotencyKey =
     (req.body.idempotencyKey as string | undefined) ||
     (typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined);
 
-  const payload: Record<string, unknown> =
-    kind === 'scanpy_qc'
-      ? {
-          h5ad_path: req.body.objectKey ?? '',
-          project_id: project.id,
-        }
-      : {
-          rows: project.degResults.map((r) => ({
-            gene: r.gene,
-            control: r.controlCounts,
-            treated: r.treatedCounts,
-          })),
-          method: kind === 'pydeseq2_deg' ? 'pydeseq2' : 'welch_scipy',
-          lfc_threshold: req.body.lfcThreshold ?? 1.0,
-          padj_threshold: req.body.padjThreshold ?? 0.05,
-        };
+  let payload: Record<string, unknown>;
+  if (kind === 'scanpy_qc') {
+    const rawObjectKey = typeof req.body.objectKey === 'string' ? req.body.objectKey.trim() : '';
+    if (!rawObjectKey) {
+      res.status(400).json({
+        error: {
+          code: 'MISSING_OBJECT_KEY',
+          status: 400,
+          message: 'scanpy_qc requires a valid project objectKey pointing to an .h5ad file.',
+        },
+      });
+      return;
+    }
+    try {
+      const safeKey = validateProjectObjectKey(project.id, rawObjectKey);
+      payload = {
+        h5ad_path: safeKey,
+        project_id: project.id,
+      };
+    } catch (err) {
+      res.status(403).json({
+        error: {
+          code: 'INVALID_OBJECT_KEY',
+          status: 403,
+          message: err instanceof Error ? err.message : 'Object key forbidden.',
+        },
+      });
+      return;
+    }
+  } else {
+    const inputRows = Array.isArray(req.body.rows)
+      ? (req.body.rows as Array<{ gene: string; controlCounts: number[]; treatedCounts: number[] }>)
+      : project.degResults.map((r) => ({
+          gene: r.gene,
+          controlCounts: r.controlCounts,
+          treatedCounts: r.treatedCounts,
+        }));
 
-  const { job, deduplicated } = jobQueue.enqueue({
-    projectId: project.id,
-    actorId: req.user!.id,
-    kind,
-    payload,
-    idempotencyKey,
-  });
-  res.status(202).json({ job, deduplicated, queueMode: jobQueue.getMode() });
+    if (kind === 'pydeseq2_deg') {
+      const gate = validateRawIntegerCountsForPyDeseq2(inputRows);
+      if (!gate.valid) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_RAW_COUNTS',
+            status: 400,
+            message: gate.errors.join(' '),
+            details: {
+              nonIntegerCount: gate.nonIntegerCount,
+              negativeCount: gate.negativeCount,
+              nonFiniteCount: gate.nonFiniteCount,
+              sampleIssues: gate.issues.slice(0, 10),
+            },
+          },
+        });
+        return;
+      }
+    }
+
+    const latestMatrixDs = [...project.datasets]
+      .reverse()
+      .find((d) => d.format === 'csv' || d.format === 'tsv');
+    const datasetSha256 =
+      latestMatrixDs?.checksumSha256 ||
+      crypto.createHash('sha256').update(JSON.stringify(inputRows)).digest('hex');
+
+    // Matches services/bio-engine/main.py DeseqRequest contract strictly
+    payload = {
+      project_id: project.id,
+      dataset_sha256: datasetSha256,
+      rows: inputRows.map((r) => ({
+        gene: r.gene,
+        control_counts: r.controlCounts,
+        treated_counts: r.treatedCounts,
+      })),
+      method: kind === 'pydeseq2_deg' ? 'pydeseq2' : 'welch_scipy',
+      lfc_threshold: req.body.lfcThreshold ?? 1.0,
+      padj_threshold: req.body.padjThreshold ?? 0.05,
+    };
+  }
+
+  try {
+    const { job, deduplicated } = jobQueue.enqueue({
+      projectId: project.id,
+      actorId: req.user!.id,
+      kind,
+      payload,
+      idempotencyKey,
+      maxAttempts: req.body.maxAttempts,
+      timeoutMs: req.body.timeoutMs,
+    });
+    res.status(202).json({ job, deduplicated, queueMode: jobQueue.getMode() });
+  } catch (err) {
+    if (err instanceof JobQueueCapacityError) {
+      res.status(429).json({
+        error: {
+          code: 'JOB_QUEUE_CAPACITY_EXCEEDED',
+          status: 429,
+          message: err.message,
+        },
+      });
+      return;
+    }
+    res.status(503).json({
+      error: {
+        code: 'JOB_QUEUE_UNAVAILABLE',
+        status: 503,
+        message: err instanceof Error ? err.message : 'Unable to enqueue job.',
+      },
+    });
+  }
 });
 
-app.get('/api/projects/:id/jobs', requireAuth, async (req, res) => {
+app.get('/api/projects/:id/jobs', requireAuth, async (req: AuthedRequest, res) => {
   const project = await repo.findProjectById(String(req.params.id));
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
   res.json({ jobs: jobQueue.listByProject(project.id), queueMode: jobQueue.getMode() });
 });
 
-app.get('/api/projects/:id/jobs/:jobId/events', requireAuth, async (req, res) => {
+app.get('/api/projects/:id/jobs/:jobId', requireAuth, async (req: AuthedRequest, res) => {
   const projectId = String(req.params.id);
   const jobId = String(req.params.jobId);
-  const job = jobQueue.get(jobId);
-  if (!job || job.projectId !== projectId) {
+  const project = await repo.findProjectById(projectId);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
+  const job = jobQueue.getForProject(jobId, projectId);
+  if (!job) {
+    res.status(404).json({ error: 'Job not found.' });
+    return;
+  }
+  res.json({ job, queueMode: jobQueue.getMode() });
+});
+
+app.get('/api/projects/:id/jobs/:jobId/events', requireAuth, async (req: AuthedRequest, res) => {
+  const projectId = String(req.params.id);
+  const jobId = String(req.params.jobId);
+  const project = await repo.findProjectById(projectId);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
+  const job = jobQueue.getForProject(jobId, projectId);
+  if (!job) {
     res.status(404).json({ error: 'Job not found.' });
     return;
   }
@@ -2505,8 +2803,33 @@ app.get('/api/projects/:id/jobs/:jobId/events', requireAuth, async (req, res) =>
   });
 });
 
-app.post('/api/projects/:id/jobs/:jobId/cancel', requireAuth, async (req, res) => {
-  const cancelled = jobQueue.cancel(String(req.params.jobId), String(req.params.id));
+app.post('/api/projects/:id/jobs/:jobId/cancel', requireAuth, async (req: AuthedRequest, res) => {
+  const projectId = String(req.params.id);
+  const jobId = String(req.params.jobId);
+  const project = await repo.findProjectById(projectId);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
+  if (req.isDemoApiKey) {
+    res.status(403).json({ error: 'Demo API keys are read-only and cannot cancel jobs.' });
+    return;
+  }
+  const existing = jobQueue.getForProject(jobId, projectId);
+  if (!existing) {
+    res.status(404).json({ error: 'Job not found.' });
+    return;
+  }
+  const isAuthorized =
+    existing.actorId === req.user!.id ||
+    project.ownerId === req.user!.id ||
+    req.user!.role === 'Lead Investigator';
+  if (!isAuthorized) {
+    res.status(403).json({ error: 'Not authorized to cancel this job.' });
+    return;
+  }
+  const cancelled = jobQueue.cancel(jobId, projectId);
   if (!cancelled) {
     res.status(404).json({ error: 'Job not found.' });
     return;
@@ -2727,8 +3050,48 @@ app.post(
   }
 });
 
+// Global JSON error handler so malformed payloads or forwarded errors never leak HTML stack traces
+app.use((err: Error & { status?: number; statusCode?: number; type?: string }, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const status =
+    err.type === 'entity.too.large'
+      ? 413
+      : err.type === 'entity.parse.failed' || err instanceof SyntaxError
+        ? 400
+        : err.statusCode || err.status || 500;
+  if (status >= 500) {
+    logger.error('http.unhandled_error', {
+      method: req.method,
+      path: req.path,
+      error: err.message,
+    });
+  }
+  res.status(status).json({
+    error:
+      status === 413
+        ? 'Request payload exceeds the maximum allowed size.'
+        : status === 400
+          ? 'Malformed JSON request body.'
+          : 'Internal server error.',
+  });
+});
+
 async function startServer() {
-  repo = await createAsyncRepository(DATA_DIR);
+  const rawDatabaseUrl = process.env.DATABASE_URL?.trim() || '';
+  const isHttpDatabaseUrl = /^https?:\/\//i.test(rawDatabaseUrl);
+  if (isHttpDatabaseUrl) {
+    logger.warn('storage.database_url_ignored', {
+      protocol: rawDatabaseUrl.split('://')[0],
+      reason: 'Ignoring non-SQL HTTP(S) DATABASE_URL; using SQLite WAL.',
+    });
+  }
+  repo = await createAsyncRepository(
+    DATA_DIR,
+    isHttpDatabaseUrl ? { databaseUrl: '' } : undefined
+  );
   await seedIfEmpty();
 
   if (!IS_PROD) {
@@ -2766,7 +3129,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     logger.info('server.started', {
       port: PORT,
       storage: repo.getBackendName(),
@@ -2775,6 +3138,22 @@ async function startServer() {
       env: process.env.NODE_ENV || 'development',
     });
   });
+  server.on('error', (err) => {
+    logger.error('server.listen_failed', {
+      port: PORT,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    process.exit(1);
+  });
+
+  const gracefulShutdown = (signal: string) => {
+    logger.info('server.shutting_down', { signal });
+    void jobQueue.close().finally(() => {
+      server.close(() => process.exit(0));
+    });
+  };
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

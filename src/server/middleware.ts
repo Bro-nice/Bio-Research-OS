@@ -228,13 +228,43 @@ export const PresignDownloadSchema = z.object({
   objectKey: z.string().trim().min(3).max(512),
 });
 
+export const ConfirmUploadSchema = z.object({
+  objectKey: z.string().trim().min(3).max(512),
+  expectedSha256: z.string().trim().regex(/^[a-fA-F0-9]{64}$/),
+  sizeBytes: z.number().int().positive().max(100 * 1024 * 1024 * 1024).optional(),
+});
+
 export const EnqueueJobSchema = z.object({
   kind: z.enum(['pydeseq2_deg', 'scanpy_qc', 'welch_scipy']),
-  idempotencyKey: z.string().trim().min(6).max(128).optional(),
+  idempotencyKey: z
+    .string()
+    .trim()
+    .min(6)
+    .max(128)
+    .regex(/^[a-zA-Z0-9._:-]+$/, 'idempotencyKey may only contain alphanumeric, dot, underscore, colon, or hyphen.')
+    .optional(),
   method: z.enum(['pydeseq2', 'welch_scipy']).optional(),
-  lfcThreshold: z.number().min(0.1).max(10).optional(),
-  padjThreshold: z.number().gt(0).max(1).optional(),
-  objectKey: z.string().trim().max(512).optional(),
+  lfcThreshold: z.number().finite().min(0.1).max(10).optional(),
+  padjThreshold: z.number().finite().gt(0).max(1).optional(),
+  maxAttempts: z.number().int().min(1).max(5).optional(),
+  timeoutMs: z.number().int().min(500).max(600_000).optional(),
+  objectKey: z
+    .string()
+    .trim()
+    .max(512)
+    .refine((v) => !v.includes('..') && !v.includes('\0'), 'objectKey must not contain path traversal or null bytes.')
+    .optional(),
+  rows: z
+    .array(
+      z.object({
+        gene: z.string().trim().min(1).max(64),
+        controlCounts: z.array(z.number()).min(2).max(200),
+        treatedCounts: z.array(z.number()).min(2).max(200),
+      })
+    )
+    .min(2)
+    .max(60_000)
+    .optional(),
 });
 
 export const CopilotChatSchema = z.object({

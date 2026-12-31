@@ -19,9 +19,15 @@ service-account*.json
 # Local runtime databases, audit ledgers, and API key stores
 .data/
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite-*
 *.db
 *.db-*
 
 # Local AI Studio workspace metadata
 .aistudio/
+
+# Playwright artifacts
+test-results/
+playwright-report/

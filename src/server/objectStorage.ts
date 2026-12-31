@@ -1,20 +1,40 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
+export type ObjectStorageProvider = 'r2' | 's3' | 'gcs';
+
 export interface ObjectStorageConfig {
-  provider: 's3' | 'gcs';
+  provider: ObjectStorageProvider;
   endpoint: string;
   bucket: string;
   region: string;
   accessKeyId: string;
   secretAccessKey: string;
   publicEndpoint?: string;
+  maxFileSizeBytes: number;
 }
+
+export const DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB per-tenant default cap
+
+// Compound extensions checked first so disguised filenames like payload.exe.gz are rejected.
+const ALLOWED_COMPOUND_EXTENSIONS = new Set([
+  'fastq.gz',
+  'fq.gz',
+  'fasta.gz',
+  'fa.gz',
+  'vcf.gz',
+  'bcf.gz',
+  'gff.gz',
+  'gff3.gz',
+  'gtf.gz',
+  'bed.gz',
+  'csv.gz',
+  'tsv.gz',
+]);
 
 const ALLOWED_GENOMIC_EXTENSIONS = new Set([
   'fastq',
   'fq',
-  'gz',
   'bam',
   'bai',
   'sam',
@@ -35,19 +55,100 @@ const ALLOWED_GENOMIC_EXTENSIONS = new Set([
   'json',
 ]);
 
-export function loadObjectStorageConfig(): ObjectStorageConfig | null {
-  const endpoint = process.env.S3_ENDPOINT?.trim() || '';
-  const bucket = process.env.S3_BUCKET?.trim() || '';
-  const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim() || '';
-  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY?.trim() || '';
+const EXTENSION_MIME_ALLOWLIST: Record<string, ReadonlySet<string>> = {
+  fastq: new Set(['text/plain', 'application/octet-stream', 'chemical/x-fastq']),
+  fq: new Set(['text/plain', 'application/octet-stream', 'chemical/x-fastq']),
+  'fastq.gz': new Set(['application/gzip', 'application/x-gzip', 'application/octet-stream']),
+  'fq.gz': new Set(['application/gzip', 'application/x-gzip', 'application/octet-stream']),
+  csv: new Set(['text/csv', 'text/plain', 'application/csv', 'application/octet-stream']),
+  tsv: new Set(['text/tab-separated-values', 'text/plain', 'application/octet-stream']),
+  h5ad: new Set(['application/octet-stream', 'application/x-hdf', 'application/x-hdf5']),
+  json: new Set(['application/json', 'text/plain', 'application/octet-stream']),
+};
+
+const DEFAULT_BINARY_MIMES = new Set([
+  'application/octet-stream',
+  'application/gzip',
+  'application/x-gzip',
+  'text/plain',
+  'text/csv',
+  'text/tab-separated-values',
+  'application/json',
+]);
+
+export function loadObjectStorageConfig(
+  env: NodeJS.ProcessEnv = process.env
+): ObjectStorageConfig | null {
+  const r2AccountId = env.R2_ACCOUNT_ID?.trim() || '';
+  const r2Endpoint =
+    env.R2_ENDPOINT?.trim() ||
+    (r2AccountId ? `https://${r2AccountId}.r2.cloudflarestorage.com` : '');
+  const s3Endpoint = env.S3_ENDPOINT?.trim() || '';
+
+  const endpoint = r2Endpoint || s3Endpoint;
+  const bucket = env.R2_BUCKET?.trim() || env.S3_BUCKET?.trim() || '';
+  const accessKeyId = env.R2_ACCESS_KEY_ID?.trim() || env.S3_ACCESS_KEY_ID?.trim() || '';
+  const secretAccessKey =
+    env.R2_SECRET_ACCESS_KEY?.trim() || env.S3_SECRET_ACCESS_KEY?.trim() || '';
+
   if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
     return null;
   }
-  const provider: 's3' | 'gcs' =
-    (process.env.OBJECT_STORAGE_PROVIDER || 's3').toLowerCase() === 'gcs' ? 'gcs' : 's3';
-  const region = process.env.S3_REGION?.trim() || 'us-east-1';
-  const publicEndpoint = process.env.S3_PUBLIC_ENDPOINT?.trim() || undefined;
-  return { provider, endpoint, bucket, region, accessKeyId, secretAccessKey, publicEndpoint };
+
+  const rawProvider = (env.OBJECT_STORAGE_PROVIDER || '').trim().toLowerCase();
+  const provider: ObjectStorageProvider =
+    rawProvider === 'gcs'
+      ? 'gcs'
+      : rawProvider === 's3'
+        ? 's3'
+        : rawProvider === 'r2' || Boolean(r2Endpoint) || endpoint.includes('.r2.cloudflarestorage.com')
+          ? 'r2'
+          : 's3';
+
+  const region =
+    env.S3_REGION?.trim() || (provider === 'r2' ? 'auto' : 'us-east-1');
+  const publicEndpoint =
+    env.R2_PUBLIC_ENDPOINT?.trim() || env.S3_PUBLIC_ENDPOINT?.trim() || undefined;
+
+  const parsedCap = Number(env.OBJECT_STORAGE_MAX_FILE_BYTES);
+  const maxFileSizeBytes =
+    Number.isFinite(parsedCap) && parsedCap > 0
+      ? Math.floor(parsedCap)
+      : DEFAULT_MAX_UPLOAD_BYTES;
+
+  return {
+    provider,
+    endpoint,
+    bucket,
+    region,
+    accessKeyId,
+    secretAccessKey,
+    publicEndpoint,
+    maxFileSizeBytes,
+  };
+}
+
+export function extractAllowedExtension(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  const parts = lower.split('.');
+  if (parts.length >= 3) {
+    const compound = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+    if (ALLOWED_COMPOUND_EXTENSIONS.has(compound)) {
+      return compound;
+    }
+    if (parts[parts.length - 1] === 'gz') {
+      throw new Error(
+        `Unsupported compressed file extension ".${compound}". Allowed: .fastq.gz, .fq.gz, .fasta.gz, .vcf.gz, .csv.gz, .tsv.gz.`
+      );
+    }
+  }
+  const single = parts.pop() || '';
+  if (!ALLOWED_GENOMIC_EXTENSIONS.has(single)) {
+    throw new Error(
+      `Unsupported file extension ".${single}". Allowed: .fastq, .fastq.gz, .fq.gz, .csv, .tsv, .h5ad, .bam, .vcf, .fasta, .gtf, .bed, .json.`
+    );
+  }
+  return single;
 }
 
 export function sanitizeObjectFileName(rawName: string): { safeName: string; ext: string } {
@@ -55,17 +156,78 @@ export function sanitizeObjectFileName(rawName: string): { safeName: string; ext
   if (!base || base.length > 140) {
     throw new Error('Invalid object filename.');
   }
-  const ext = base.split('.').pop()?.toLowerCase() || '';
-  if (!ALLOWED_GENOMIC_EXTENSIONS.has(ext)) {
-    throw new Error(`Unsupported file extension ".${ext}". Allowed: FASTQ, BAM, H5AD, VCF, CSV, TSV, FASTA, GTF, BED, JSON.`);
-  }
+  const ext = extractAllowedExtension(base);
   return { safeName: base, ext };
+}
+
+export function validatePresignUploadPolicy(params: {
+  fileName: string;
+  contentType: string;
+  sizeBytes: number;
+  maxFileSizeBytes?: number;
+  sha256?: string;
+}): { safeName: string; ext: string; normalizedContentType: string; normalizedSha256?: string } {
+  const { safeName, ext } = sanitizeObjectFileName(params.fileName);
+
+  const normalizedContentType = params.contentType.split(';')[0].trim().toLowerCase();
+  const allowedMimes = EXTENSION_MIME_ALLOWLIST[ext] ?? DEFAULT_BINARY_MIMES;
+  if (!normalizedContentType || !allowedMimes.has(normalizedContentType)) {
+    throw new Error(
+      `Unsupported MIME type "${normalizedContentType || 'empty'}" for .${ext} upload.`
+    );
+  }
+
+  const cap = params.maxFileSizeBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+  if (!Number.isFinite(params.sizeBytes) || params.sizeBytes <= 0) {
+    throw new Error('Upload sizeBytes must be a positive integer.');
+  }
+  if (params.sizeBytes > cap) {
+    throw new Error(
+      `Upload size (${params.sizeBytes} bytes) exceeds tenant limit (${cap} bytes).`
+    );
+  }
+
+  let normalizedSha256: string | undefined;
+  if (params.sha256 !== undefined && params.sha256 !== '') {
+    const cleaned = params.sha256.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(cleaned)) {
+      throw new Error('SHA-256 checksum must be a 64-character hexadecimal string.');
+    }
+    normalizedSha256 = cleaned;
+  }
+
+  return { safeName, ext, normalizedContentType, normalizedSha256 };
+}
+
+export function verifyObjectUploadChecksum(params: {
+  expectedSha256: string;
+  actualSha256: string;
+}): { ok: boolean; error?: string } {
+  const expected = params.expectedSha256.trim().toLowerCase();
+  const actual = params.actualSha256.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) {
+    return { ok: false, error: 'Expected SHA-256 checksum is invalid.' };
+  }
+  if (!/^[a-f0-9]{64}$/.test(actual)) {
+    return { ok: false, error: 'Object storage did not return a valid SHA-256 checksum header.' };
+  }
+  const a = Buffer.from(expected, 'hex');
+  const b = Buffer.from(actual, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { ok: false, error: 'Uploaded object SHA-256 checksum mismatch.' };
+  }
+  return { ok: true };
 }
 
 export function validateProjectObjectKey(projectId: string, objectKey: string): string {
   const safeProject = projectId.replace(/[^a-zA-Z0-9_-]/g, '');
   const expectedPrefix = `projects/${safeProject}/`;
-  if (!safeProject || objectKey.includes('..') || objectKey.includes('\\') || !objectKey.startsWith(expectedPrefix)) {
+  if (
+    !safeProject ||
+    objectKey.includes('..') ||
+    objectKey.includes('\\') ||
+    !objectKey.startsWith(expectedPrefix)
+  ) {
     throw new Error('Object key is outside the authorized project namespace.');
   }
   return objectKey;
@@ -84,18 +246,18 @@ function encodeRfc3986(str: string): string {
 }
 
 /**
- * Generates an AWS SigV4 / GCS XML S3-compatible presigned URL with zero SDK bloat.
- * Large FASTQ/BAM/H5AD uploads go directly from browser to S3/MinIO/GCS without buffering in Express.
+ * Generates an AWS SigV4 S3-compatible presigned URL targeting Cloudflare R2, S3, or GCS.
+ * Large FASTQ/BAM/H5AD uploads go directly from browser to object storage without buffering in Express.
  */
 export function signPresignedS3Url(params: {
   config: ObjectStorageConfig;
-  method: 'PUT' | 'GET';
+  method: 'PUT' | 'GET' | 'HEAD';
   objectKey: string;
   expiresInSeconds?: number;
   contentType?: string;
   sha256Checksum?: string;
   now?: Date;
-}): { url: string; method: 'PUT' | 'GET'; expiresAt: string; requiredHeaders: Record<string, string> } {
+}): { url: string; method: 'PUT' | 'GET' | 'HEAD'; expiresAt: string; requiredHeaders: Record<string, string> } {
   const {
     config,
     method,

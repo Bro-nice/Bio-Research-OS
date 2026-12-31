@@ -8,6 +8,7 @@ import {
   REFERENCE_TRANSCRIPTOME,
   computeSampleCorrelationMatrix,
   computeSamplePca,
+  computeWelchTTest,
   computeWilcoxonRankSum,
   computeZScoreHeatmap,
   exactStudentTwoSidedPValue,
@@ -24,16 +25,28 @@ import {
   runPseudoAlignment,
   serializeDegCsv,
   serializePipelineYaml,
+  validateRawIntegerCountsForPyDeseq2,
+  assertRawIntegerCountsForPyDeseq2,
 } from './bioinformatics';
 import { runStatisticalGuardrails } from './bioGuardrails';
 import { buildPublicationBundleHtml } from './publicationBundle';
 import { computeReproDiff, diffTextLines } from './reproDiff';
-import { BioEngineJobQueue } from '../server/jobQueue';
-import { SlidingWindowRateLimiter } from '../server/middleware';
 import {
+  BioEngineHttpError,
+  BioEngineJobQueue,
+  JobQueueCapacityError,
+  parseBioEngineError,
+  validateRedisUrl,
+} from '../server/jobQueue';
+import { EnqueueJobSchema, SlidingWindowRateLimiter } from '../server/middleware';
+import {
+  extractAllowedExtension,
+  loadObjectStorageConfig,
   sanitizeObjectFileName,
   signPresignedS3Url,
+  validatePresignUploadPolicy,
   validateProjectObjectKey,
+  verifyObjectUploadChecksum,
 } from '../server/objectStorage';
 import { DatabaseSync } from 'node:sqlite';
 import { ApiKeyStore, sanitizeApiKeyScopes } from './apiKeys';
@@ -75,7 +88,18 @@ import { buildProjectReportMarkdown } from './reportGenerator';
 import { buildRoCrateZip } from './roCrateExport';
 import { createSeedProjects } from './seedData';
 import { selectProjectStats } from './selectors';
-import { SqliteWalRepository } from '../server/repository';
+import {
+  PostgresRepository,
+  SqliteWalRepository,
+  buildPgPoolConfig,
+  createAsyncRepository,
+  validatePostgresUrl,
+  type PgClientLike,
+  type PgPoolLike,
+  type StoredUser,
+} from '../server/repository';
+import { assertSqliteWalVersion, isSqliteVersionSafe } from '../server/sqliteSafety';
+import { normalizeShortSha, resolveBuildProvenance } from '../server/buildProvenance';
 
 test('runFastqQc computes accurate read count, GC%, Phred quality, and adapter rate', () => {
   const sampleFastq = [
@@ -870,6 +894,7 @@ test('objectStorage helpers block path traversal, enforce genomic extensions, an
       region: 'us-east-1',
       accessKeyId: 'testkey',
       secretAccessKey: 'testsecret',
+      maxFileSizeBytes: 10 * 1024 * 1024 * 1024,
     },
     method: 'PUT',
     objectKey: 'projects/PRJ-1/sample.fastq',
@@ -1094,6 +1119,624 @@ test('jacobiEigenSymmetric satisfies exact orthogonality V^T V = I and math edge
     assert.ok(Number.isFinite(r.wilcoxonPValue ?? 1));
   }
 });
+
+test('SQLite WAL safety check requires >= 3.51.3 and passes on bundled runtime', () => {
+  assert.equal(isSqliteVersionSafe('3.51.3'), true);
+  assert.equal(isSqliteVersionSafe('3.54.1'), true);
+  assert.equal(isSqliteVersionSafe('3.51.2'), false);
+  assert.equal(isSqliteVersionSafe('3.7.0'), false);
+  assert.equal(isSqliteVersionSafe('invalid'), false);
+
+  const db = new DatabaseSync(':memory:');
+  try {
+    const version = assertSqliteWalVersion(db);
+    assert.equal(isSqliteVersionSafe(version), true);
+  } finally {
+    db.close();
+  }
+});
+
+test('ApiKeyStore quarantines seeded/demo keys (ReadOnly Test, Export Test) to read-only in dev and blocks in production', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bio-os-demo-keys-test-'));
+  try {
+    const devStore = new ApiKeyStore(tmpDir, { isProduction: false });
+    const demoUser = {
+      id: 'usr-elena',
+      name: 'Dr. Elena Vance',
+      email: 'elena.vance@biolab.org',
+      role: 'Lead Investigator' as const,
+      isDemo: true,
+    };
+    const ro = devStore.create(demoUser, 'ReadOnly Test', ['read', 'write']);
+    const exp = devStore.create(demoUser, 'Export Test', ['write', 'export']);
+
+    assert.deepEqual(ro.summary.scopes, ['read']);
+    assert.deepEqual(exp.summary.scopes, ['export']);
+    assert.equal(ro.summary.isDemoKey, true);
+    assert.equal(exp.summary.isDemoKey, true);
+
+    const authRo = devStore.authenticate(ro.secret);
+    assert.ok(authRo);
+    assert.equal(authRo.isDemoKey, true);
+    assert.deepEqual(authRo.scopes, ['read']);
+
+    const prodStore = new ApiKeyStore(tmpDir, { isProduction: true });
+    assert.equal(prodStore.authenticate(ro.secret), null);
+    assert.equal(prodStore.authenticate(exp.secret), null);
+    assert.equal(prodStore.listByOwner('usr-elena').length, 0);
+    assert.throws(() => prodStore.create(demoUser, 'Export Test', ['export']));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveBuildProvenance injects short SHA, reads dist/build-info.json, and falls back to unknown', () => {
+  assert.equal(normalizeShortSha('ee53c5e1234567890'), 'ee53c5e');
+  assert.equal(normalizeShortSha('unknown'), 'unknown');
+  assert.equal(normalizeShortSha('   '), '');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bio-os-build-info-'));
+  try {
+    const fallback = resolveBuildProvenance({ cwd: tmpDir, env: {}, tryGit: false });
+    assert.equal(fallback.buildSha, 'unknown');
+    assert.ok(/^\d{4}-\d{2}-\d{2}T/.test(fallback.buildTime));
+
+    fs.mkdirSync(path.join(tmpDir, 'dist'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, 'dist', 'build-info.json'),
+      JSON.stringify({ buildSha: 'abc1234', buildTime: '2026-12-31T12:00:00Z' }),
+      'utf8'
+    );
+    const fromFile = resolveBuildProvenance({ cwd: tmpDir, env: {}, tryGit: false });
+    assert.equal(fromFile.buildSha, 'abc1234');
+    assert.equal(fromFile.buildTime, '2026-12-31T12:00:00Z');
+
+    const fromEnv = resolveBuildProvenance({
+      cwd: tmpDir,
+      env: { VITE_GIT_SHA: 'deadbeefcafebabe', VITE_BUILD_TIME: '2026-12-31T13:00:00Z' },
+      tryGit: false,
+    });
+    assert.equal(fromEnv.buildSha, 'deadbee');
+    assert.equal(fromEnv.buildTime, '2026-12-31T13:00:00Z');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PostgresRepository validates DATABASE_URL, stays PgBouncer transaction-mode safe, runs idempotent migrations, and performs CRUD', async () => {
+  // Fail-fast on invalid DATABASE_URL values
+  assert.throws(() => validatePostgresUrl(''));
+  assert.throws(() => validatePostgresUrl('mysql://user:pass@localhost:3306/db'));
+  assert.throws(() => validatePostgresUrl('postgres://'));
+  assert.throws(() => validatePostgresUrl('not-a-valid-url'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bio-os-pg-bad-url-'));
+  try {
+    await assert.rejects(() =>
+      createAsyncRepository(tmpDir, { databaseUrl: 'mysql://user:pass@localhost/db' })
+    );
+    await assert.rejects(() =>
+      createAsyncRepository(tmpDir, { databaseUrl: 'postgres://' })
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // PgBouncer transaction-mode config omits startup-time statement_timeout but enforces client query_timeout
+  const txConfig = buildPgPoolConfig(
+    'postgresql://bioos:secret@pgbouncer:6432/bio_research_os',
+    undefined,
+    {
+      PG_POOL_MAX: '12',
+      PG_IDLE_TIMEOUT_MS: '20000',
+      PG_CONNECTION_TIMEOUT_MS: '4000',
+      PG_STATEMENT_TIMEOUT_MS: '9000',
+      PG_POOLER_MODE: 'transaction',
+    }
+  );
+  assert.equal(txConfig.poolerMode, 'transaction');
+  assert.equal(txConfig.max, 12);
+  assert.equal(txConfig.idleTimeoutMillis, 20000);
+  assert.equal(txConfig.connectionTimeoutMillis, 4000);
+  assert.equal(txConfig.query_timeout, 9000);
+  assert.equal(txConfig.statement_timeout, undefined);
+
+  const directConfig = buildPgPoolConfig(
+    'postgresql://bioos:secret@postgres:5432/bio_research_os',
+    undefined,
+    { PG_POOLER_MODE: 'direct', PG_STATEMENT_TIMEOUT_MS: '8000' }
+  );
+  assert.equal(directConfig.statement_timeout, 8000);
+
+  // In-memory mock pg.Pool verifying zero advisory locks / LISTEN, parameterized SQL, idempotent migrations, and CRUD
+  const executedSql: string[] = [];
+  const applied = new Map<string, string>();
+  const users = new Map<string, StoredUser>();
+  const projects = new Map<string, ReturnType<typeof createSeedProjects>[number]>();
+  let failNextInsert = false;
+
+  const handleQuery = async (sql: string, values: unknown[] = []) => {
+    const normalized = sql.trim();
+    executedSql.push(normalized);
+    assert.ok(!/pg_advisory_lock|LISTEN\s+|NOTIFY\s+/i.test(normalized), `Forbidden pooled SQL: ${normalized}`);
+
+    if (normalized === 'SELECT 1') return { rows: [{ '?column?': 1 }], rowCount: 1 };
+    if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL )/i.test(normalized)) return { rows: [], rowCount: 0 };
+    if (normalized.startsWith('CREATE TABLE IF NOT EXISTS schema_migrations')) return { rows: [], rowCount: 0 };
+    if (normalized.startsWith('SELECT filename, checksum_sha256 FROM schema_migrations')) {
+      return {
+        rows: Array.from(applied.entries()).map(([filename, checksum_sha256]) => ({
+          filename,
+          checksum_sha256,
+        })),
+        rowCount: applied.size,
+      };
+    }
+    if (normalized.startsWith('INSERT INTO schema_migrations')) {
+      applied.set(String(values[0]), String(values[1]));
+      return { rows: [], rowCount: 1 };
+    }
+    if (normalized.startsWith('DELETE FROM projects')) {
+      projects.clear();
+      return { rows: [], rowCount: 0 };
+    }
+    if (normalized.startsWith('DELETE FROM users')) {
+      users.clear();
+      return { rows: [], rowCount: 0 };
+    }
+    if (normalized.startsWith('INSERT INTO users')) {
+      if (failNextInsert) {
+        failNextInsert = false;
+        throw new Error('forced tx error');
+      }
+      const u = JSON.parse(String(values[3])) as StoredUser;
+      users.set(u.id, u);
+      return { rows: [], rowCount: 1 };
+    }
+    if (normalized.startsWith('SELECT payload FROM users WHERE LOWER(email)')) {
+      const email = String(values[0]).toLowerCase();
+      const found = Array.from(users.values()).find((u) => u.email.toLowerCase() === email);
+      return { rows: found ? [{ payload: found }] : [], rowCount: found ? 1 : 0 };
+    }
+    if (normalized.startsWith('SELECT payload FROM users WHERE id = $1')) {
+      const found = users.get(String(values[0]));
+      return { rows: found ? [{ payload: found }] : [], rowCount: found ? 1 : 0 };
+    }
+    if (normalized.startsWith('SELECT payload FROM users ORDER BY')) {
+      return { rows: Array.from(users.values()).map((payload) => ({ payload })), rowCount: users.size };
+    }
+    if (normalized.startsWith('INSERT INTO projects')) {
+      const p = JSON.parse(String(values[4])) as ReturnType<typeof createSeedProjects>[number];
+      projects.set(p.id, p);
+      return { rows: [], rowCount: 1 };
+    }
+    if (normalized.startsWith('SELECT payload FROM projects WHERE id = $1')) {
+      const found = projects.get(String(values[0]));
+      return { rows: found ? [{ payload: found }] : [], rowCount: found ? 1 : 0 };
+    }
+    if (normalized.startsWith('SELECT payload FROM projects WHERE invite_token = $1')) {
+      const found = Array.from(projects.values()).find((p) => p.inviteToken === String(values[0]));
+      return { rows: found ? [{ payload: found }] : [], rowCount: found ? 1 : 0 };
+    }
+    if (normalized.startsWith('SELECT payload FROM projects ORDER BY')) {
+      return {
+        rows: Array.from(projects.values()).map((payload) => ({ payload })),
+        rowCount: projects.size,
+      };
+    }
+    // Migration DDL statements
+    return { rows: [], rowCount: 0 };
+  };
+
+  const mockPool: PgPoolLike = {
+    query: (sql, values) => handleQuery(sql, values) as never,
+    connect: async (): Promise<PgClientLike> => ({
+      query: (sql, values) => handleQuery(sql, values) as never,
+      release: () => {},
+    }),
+    end: async () => {},
+    on: () => mockPool,
+  };
+
+  const pgRepo = new PostgresRepository('postgresql://bioos:secret@pgbouncer:6432/bio_research_os', {
+    poolFactory: () => mockPool,
+  });
+
+  await pgRepo.init();
+  assert.deepEqual(pgRepo.getAppliedMigrations(), ['001_initial.sql', '002_production_indexes.sql']);
+  assert.equal(pgRepo.getBackendName(), 'postgresql-16 (transaction)');
+  assert.equal((await pgRepo.healthCheck()).ok, true);
+
+  // Second init must be idempotent (no duplicate INSERT INTO schema_migrations)
+  const insertCountBefore = executedSql.filter((s) => s.startsWith('INSERT INTO schema_migrations')).length;
+  await pgRepo.init();
+  const insertCountAfter = executedSql.filter((s) => s.startsWith('INSERT INTO schema_migrations')).length;
+  assert.equal(insertCountAfter, insertCountBefore);
+
+  // CRUD round-trip
+  const seed = createSeedProjects();
+  const user: StoredUser = {
+    id: 'usr-pg-1',
+    name: 'Dr. Postgres',
+    email: 'pg@biolab.org',
+    role: 'Lead Investigator',
+    passwordHash: 'hash',
+    salt: 'salt',
+  };
+  await pgRepo.saveUser(user);
+  assert.equal((await pgRepo.findUserByEmail('PG@BIOLAB.ORG'))?.id, 'usr-pg-1');
+  assert.equal((await pgRepo.findUserById('usr-pg-1'))?.email, 'pg@biolab.org');
+  assert.equal((await pgRepo.listUsers()).length, 1);
+
+  await pgRepo.saveProject(seed[0]);
+  assert.equal((await pgRepo.findProjectById(seed[0].id))?.id, seed[0].id);
+  assert.equal((await pgRepo.findProjectByInviteToken(seed[0].inviteToken))?.id, seed[0].id);
+  assert.equal((await pgRepo.listProjects()).length, 1);
+
+  // Atomic replaceAll rollback check
+  failNextInsert = true;
+  await assert.rejects(() => pgRepo.replaceAll([user], seed), /forced tx error/);
+  assert.ok(executedSql.includes('ROLLBACK'));
+
+  // Successful replaceAll
+  await pgRepo.replaceAll([user], seed);
+  assert.equal((await pgRepo.listProjects()).length, seed.length);
+  await pgRepo.close();
+});
+
+test('objectStorage supports Cloudflare R2, compound genomic extensions, MIME/size caps, and SHA-256 checksum verification', () => {
+  const r2Config = loadObjectStorageConfig({
+    R2_ACCOUNT_ID: 'acct123456',
+    R2_BUCKET: 'bioos-r2-genomics',
+    R2_ACCESS_KEY_ID: 'r2key',
+    R2_SECRET_ACCESS_KEY: 'r2secret',
+    OBJECT_STORAGE_MAX_FILE_BYTES: String(5 * 1024 * 1024),
+  });
+  assert.ok(r2Config);
+  assert.equal(r2Config.provider, 'r2');
+  assert.equal(r2Config.endpoint, 'https://acct123456.r2.cloudflarestorage.com');
+  assert.equal(r2Config.region, 'auto');
+  assert.equal(r2Config.maxFileSizeBytes, 5 * 1024 * 1024);
+
+  // Compound extensions allow genomic archives and block disguised executables
+  assert.equal(extractAllowedExtension('sample_R1.fastq.gz'), 'fastq.gz');
+  assert.equal(extractAllowedExtension('sample_R2.fq.gz'), 'fq.gz');
+  assert.equal(extractAllowedExtension('matrix.tsv'), 'tsv');
+  assert.equal(extractAllowedExtension('cells.h5ad'), 'h5ad');
+  assert.throws(() => extractAllowedExtension('payload.exe.gz'));
+  assert.throws(() => extractAllowedExtension('index.html'));
+
+  // Policy validation rejects disallowed MIME types, oversized payloads, and invalid SHA-256
+  const validSha = 'a'.repeat(64);
+  const okPolicy = validatePresignUploadPolicy({
+    fileName: 'cohort_R1.fastq.gz',
+    contentType: 'application/gzip',
+    sizeBytes: 1024 * 1024,
+    maxFileSizeBytes: r2Config.maxFileSizeBytes,
+    sha256: validSha.toUpperCase(),
+  });
+  assert.equal(okPolicy.ext, 'fastq.gz');
+  assert.equal(okPolicy.normalizedSha256, validSha);
+
+  assert.throws(() =>
+    validatePresignUploadPolicy({
+      fileName: 'cohort_R1.fastq.gz',
+      contentType: 'text/html',
+      sizeBytes: 1024,
+      maxFileSizeBytes: r2Config.maxFileSizeBytes,
+    })
+  );
+  assert.throws(() =>
+    validatePresignUploadPolicy({
+      fileName: 'cohort_R1.fastq.gz',
+      contentType: 'application/gzip',
+      sizeBytes: 10 * 1024 * 1024,
+      maxFileSizeBytes: r2Config.maxFileSizeBytes,
+    })
+  );
+  assert.throws(() =>
+    validatePresignUploadPolicy({
+      fileName: 'cohort.csv',
+      contentType: 'text/csv',
+      sizeBytes: 1024,
+      sha256: 'not-a-sha256',
+    })
+  );
+
+  // Constant-time checksum verification
+  assert.equal(
+    verifyObjectUploadChecksum({ expectedSha256: validSha, actualSha256: validSha.toUpperCase() }).ok,
+    true
+  );
+  assert.equal(
+    verifyObjectUploadChecksum({ expectedSha256: validSha, actualSha256: 'b'.repeat(64) }).ok,
+    false
+  );
+  assert.equal(verifyObjectUploadChecksum({ expectedSha256: validSha, actualSha256: '' }).ok, false);
+
+  // Signed HEAD/PUT URLs target Cloudflare R2 endpoint cleanly
+  const signedHead = signPresignedS3Url({
+    config: r2Config,
+    method: 'HEAD',
+    objectKey: 'projects/PRJ-KRAS-01/cohort_R1.fastq.gz',
+    expiresInSeconds: 120,
+    now: new Date('2026-12-31T00:00:00.000Z'),
+  });
+  assert.equal(signedHead.method, 'HEAD');
+  assert.ok(signedHead.url.startsWith('https://acct123456.r2.cloudflarestorage.com/bioos-r2-genomics/'));
+  assert.ok(signedHead.url.includes('X-Amz-Signature='));
+});
+
+test('Phase 4: Welch-Satterthwaite df, Wilcoxon tie handling, and BH FDR monotonicity/clamping', () => {
+  // Welch-Satterthwaite closed-form df check with unequal variances & sample sizes
+  const c = [2, 4, 4, 4, 5, 5, 7, 9]; // n1=8, mean=5, s1^2=4.5714285714
+  const t = [10, 12, 18, 22]; // n2=4, mean=15.5, s2^2=30.3333333333
+  const res = computeWelchTTest(c, t);
+  const v1 = c.reduce((a, v) => a + (v - 5) ** 2, 0) / (c.length - 1);
+  const v2 = t.reduce((a, v) => a + (v - 15.5) ** 2, 0) / (t.length - 1);
+  const s1 = v1 / c.length;
+  const s2 = v2 / t.length;
+  const expectedDf = (s1 + s2) ** 2 / (s1 ** 2 / (c.length - 1) + s2 ** 2 / (t.length - 1));
+  assert.ok(Math.abs(res.df - expectedDf) < 1e-9, `df=${res.df}, expected=${expectedDf}`);
+  assert.ok(res.df < c.length + t.length - 2 && res.df >= 1);
+  assert.ok(Number.isFinite(res.pValue) && res.pValue > 0 && res.pValue < 0.05);
+
+  // Wilcoxon tie handling triggers tie-corrected normal approximation
+  const tied = computeWilcoxonRankSum([1, 2, 2, 3, 4, 4], [4, 5, 6, 6, 7, 8]);
+  assert.equal(tied.tieCorrected, true);
+  assert.ok(Number.isFinite(tied.pValue) && tied.pValue >= 0 && tied.pValue <= 1);
+  assert.ok(tied.pValue < 0.05);
+
+  // BH FDR monotonicity & [0, 1] clamping across mixed signal / noise / zero-SD rows
+  const deg = runDifferentialQuantification(
+    [
+      { gene: 'G_UP_STRONG', chromosome: 'chr1', pathway: 'P', controlCounts: [10, 12, 11, 10, 13, 11], treatedCounts: [500, 520, 490, 510, 505, 498] },
+      { gene: 'G_UP_MOD', chromosome: 'chr1', pathway: 'P', controlCounts: [100, 115, 95, 110, 105, 98], treatedCounts: [190, 210, 185, 220, 200, 195] },
+      { gene: 'G_NOISE_1', chromosome: 'chr2', pathway: 'P', controlCounts: [80, 95, 70, 100, 88, 90], treatedCounts: [85, 92, 78, 96, 84, 91] },
+      { gene: 'G_ZERO_SD', chromosome: 'chr3', pathway: 'P', controlCounts: [50, 50, 50, 50, 50, 50], treatedCounts: [50, 50, 50, 50, 50, 50] },
+      { gene: 'G_DOWN', chromosome: 'chr4', pathway: 'P', controlCounts: [400, 420, 390, 410, 405, 395], treatedCounts: [30, 34, 28, 32, 31, 29] },
+    ],
+    {}
+  );
+  const sortedByP = [...deg].sort((a, b) => a.pValue - b.pValue);
+  for (let i = 0; i < sortedByP.length; i += 1) {
+    const r = sortedByP[i];
+    assert.ok(Number.isFinite(r.padj) && r.padj >= 0 && r.padj <= 1);
+    assert.ok(r.padj + 1e-12 >= r.pValue, `padj (${r.padj}) must be >= pValue (${r.pValue})`);
+    if (i > 0) {
+      assert.ok(
+        r.padj + 1e-12 >= sortedByP[i - 1].padj,
+        `BH monotonicity violated: ${sortedByP[i - 1].gene}=${sortedByP[i - 1].padj} > ${r.gene}=${r.padj}`
+      );
+    }
+  }
+});
+
+test('Phase 4: Jacobi PCA explained variance sums to 100% and zero-SD/NaN rows never leak NaN or Infinity', () => {
+  const seed = createSeedProjects()[0];
+  const pca = computeSamplePca(seed.degResults, []);
+  assert.ok(pca.explainedVariancePcts && pca.explainedVariancePcts.length === pca.points.length);
+  const sumPct = pca.explainedVariancePcts.reduce((acc, v) => acc + v, 0);
+  assert.ok(Math.abs(sumPct - 100) < 1e-6, `PCA variance sum=${sumPct}, expected 100`);
+
+  // All-constant zero-SD matrix safety across Welch, PCA, Z-score heatmap, and Pearson correlation
+  const constantRows = runDifferentialQuantification(
+    [
+      { gene: 'C1', chromosome: 'chr1', pathway: 'P', controlCounts: [42, 42, 42], treatedCounts: [42, 42, 42] },
+      { gene: 'C2', chromosome: 'chr1', pathway: 'P', controlCounts: [100, 100, 100], treatedCounts: [100, 100, 100] },
+      { gene: 'C3', chromosome: 'chr2', pathway: 'P', controlCounts: [0, 0, 0], treatedCounts: [0, 0, 0] },
+    ],
+    {}
+  );
+  for (const r of constantRows) {
+    assert.equal(r.pValue, 1);
+    assert.equal(r.padj, 1);
+    assert.ok(Number.isFinite(r.log2FoldChange));
+  }
+  const constPca = computeSamplePca(constantRows, []);
+  assert.equal(constPca.pc1VariancePct, 0);
+  assert.equal(constPca.pc2VariancePct, 0);
+  assert.ok(constPca.points.every((p) => Number.isFinite(p.pc1) && Number.isFinite(p.pc2)));
+
+  const constHeat = computeZScoreHeatmap(constantRows, 10, []);
+  for (const row of constHeat.rows) {
+    assert.ok(row.zScores.every((z) => z === 0 && Number.isFinite(z)));
+    assert.ok(row.cpms.every((c) => Number.isFinite(c)));
+  }
+
+  const constCorr = computeSampleCorrelationMatrix(constantRows, []);
+  for (let i = 0; i < constCorr.matrix.length; i += 1) {
+    for (let j = 0; j < constCorr.matrix[i].length; j += 1) {
+      const val = constCorr.matrix[i][j];
+      assert.ok(Number.isFinite(val) && val >= -1 && val <= 1);
+      if (i === j) assert.equal(val, 1);
+    }
+  }
+
+  // Jacobi symmetric sanitizes NaN input cells safely
+  const nanEig = jacobiEigenSymmetric([
+    [1, Number.NaN],
+    [Number.NaN, 2],
+  ]);
+  assert.ok(nanEig.eigenvalues.every((v) => Number.isFinite(v)));
+});
+
+test('Phase 4: raw-count gate strictly rejects floats, negatives, NaN/Infinity, and malformed matrices for PyDESeq2', () => {
+  const valid = validateRawIntegerCountsForPyDeseq2([
+    { gene: 'DUSP6', controlCounts: [120, 134, 118], treatedCounts: [20, 24, 19] },
+    { gene: 'SPRY4', controlCounts: [95, 88, 102], treatedCounts: [15, 18, 12] },
+  ]);
+  assert.equal(valid.valid, true);
+  assert.equal(valid.errors.length, 0);
+
+  const floats = validateRawIntegerCountsForPyDeseq2([
+    { gene: 'DUSP6', controlCounts: [120.4, 134.1, 118.2], treatedCounts: [20.5, 24.0, 19.8] },
+    { gene: 'SPRY4', controlCounts: [95, 88, 102], treatedCounts: [15, 18, 12] },
+  ]);
+  assert.equal(floats.valid, false);
+  assert.ok(floats.nonIntegerCount >= 5);
+  assert.ok(floats.errors.some((e) => e.includes('raw unnormalized integer counts')));
+
+  assert.throws(() =>
+    assertRawIntegerCountsForPyDeseq2([
+      { gene: 'G1', controlCounts: [-3, 10, 12], treatedCounts: [40, 42, 44] },
+      { gene: 'G2', controlCounts: [Number.NaN, 10, 12], treatedCounts: [40, 42, 44] },
+    ])
+  );
+
+  const singleRep = validateRawIntegerCountsForPyDeseq2([
+    { gene: 'G1', controlCounts: [10], treatedCounts: [40] },
+    { gene: 'G2', controlCounts: [20], treatedCounts: [50] },
+  ]);
+  assert.equal(singleRep.valid, false);
+});
+
+test('Phase 4: runStatisticalGuardrails flags n<6 Schurch power limit, library/composition skew, exploratory framing, and VST/rlog recommendation', () => {
+  const seed = createSeedProjects()[0];
+  const n3Checks = runStatisticalGuardrails(seed, seed.degResults);
+  assert.ok(n3Checks.some((c) => c.id === 'replicates-power-limit' && c.explanation.includes('Schurch et al. (2016)')));
+  assert.ok(n3Checks.some((c) => c.id === 'exploratory-method-note'));
+  assert.ok(n3Checks.some((c) => c.id === 'pca-transform-recommendation' && c.explanation.includes('VST')));
+
+  // Extreme library-size & composition skew across 12 genes
+  const skewedRows = runDifferentialQuantification(
+    Array.from({ length: 12 }, (_, idx) => ({
+      gene: `GENE_${idx}`,
+      chromosome: 'chr1',
+      pathway: 'P',
+      controlCounts: idx === 0 ? [5000, 5000, 5000] : [10, 10, 10],
+      treatedCounts: idx === 0 ? [100, 100, 100] : [10, 10, 10],
+    })),
+    {}
+  );
+  const skewChecks = runStatisticalGuardrails(
+    { datasets: [], statMethod: 'welch_log2cpm', excludedReplicates: [] },
+    skewedRows
+  );
+  assert.ok(skewChecks.some((c) => c.id === 'library-size-skew'));
+  assert.ok(skewChecks.some((c) => c.id === 'composition-skew'));
+});
+
+test('Phase 4: BioEngineJobQueue enforces production REDIS_URL guard, timeouts, non-retryable 4xx, capacity cap, and schema checks', async () => {
+  // Production MUST require REDIS_URL even if allowInMemoryFallback is passed
+  assert.throws(
+    () =>
+      new BioEngineJobQueue(async () => ({}), {
+        env: { NODE_ENV: 'production' },
+        allowInMemoryFallback: true,
+      }),
+    /REDIS_URL is required/
+  );
+
+  // Non-production respects explicit opt-out
+  assert.throws(
+    () =>
+      new BioEngineJobQueue(async () => ({}), {
+        env: { NODE_ENV: 'development', BIO_ALLOW_IN_MEMORY_QUEUE: 'false' },
+      }),
+    /BIO_ALLOW_IN_MEMORY_QUEUE=false/
+  );
+
+  // Malformed REDIS_URL rejected immediately
+  assert.throws(() => validateRedisUrl('http://localhost:6379'));
+  assert.equal(validateRedisUrl('rediss://redis.internal:6380'), 'rediss://redis.internal:6380');
+
+  // Structured error parsing handles FastAPI wrapper format
+  const parsedErr = parseBioEngineError(
+    400,
+    JSON.stringify({
+      error: { code: 'INVALID_RAW_COUNTS', status: 400, message: 'Floats rejected', details: { gene: 'DUSP6' } },
+      detail: 'Floats rejected',
+    })
+  );
+  assert.equal(parsedErr.code, 'INVALID_RAW_COUNTS');
+  assert.equal(parsedErr.status, 400);
+  assert.equal(parsedErr.message, 'Floats rejected');
+
+  // Strict per-job timeout
+  const timeoutQueue = new BioEngineJobQueue(
+    async (_job, ctx) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 2000);
+        ctx.signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new Error('aborted'));
+        });
+      });
+      return { ok: true };
+    },
+    { defaultTimeoutMs: 250, env: { NODE_ENV: 'test' } }
+  );
+  const tJob = timeoutQueue.enqueue({
+    projectId: 'PRJ-T',
+    actorId: 'usr-1',
+    kind: 'pydeseq2_deg',
+    payload: {},
+    maxAttempts: 1,
+    timeoutMs: 250,
+  });
+  await new Promise((r) => setTimeout(r, 400));
+  const timedOutRecord = timeoutQueue.getForProject(tJob.job.id, 'PRJ-T');
+  assert.equal(timedOutRecord?.status, 'failed');
+  assert.equal(timedOutRecord?.errorDetail?.code, 'BIO_JOB_TIMEOUT');
+  assert.equal(timeoutQueue.getForProject(tJob.job.id, 'PRJ-OTHER'), undefined);
+  await timeoutQueue.close();
+
+  // Non-retryable 4xx BioEngineHttpError stops after 1 attempt
+  let http400Calls = 0;
+  const noRetryQueue = new BioEngineJobQueue(
+    async () => {
+      http400Calls += 1;
+      throw new BioEngineHttpError({ code: 'INVALID_RAW_COUNTS', status: 400, message: 'Bad counts' });
+    },
+    { env: { NODE_ENV: 'test' } }
+  );
+  const badJob = noRetryQueue.enqueue({
+    projectId: 'PRJ-R',
+    actorId: 'usr-1',
+    kind: 'pydeseq2_deg',
+    payload: {},
+    maxAttempts: 3,
+  });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(http400Calls, 1);
+  assert.equal(noRetryQueue.get(badJob.job.id)?.status, 'failed');
+  await noRetryQueue.close();
+
+  // Per-project active job cap (OWASP API4)
+  const capQueue = new BioEngineJobQueue(
+    async (_job, ctx) =>
+      new Promise<void>((_res, rej) => {
+        ctx.signal.addEventListener('abort', () => rej(new Error('cancelled')));
+      }),
+    { maxActivePerProject: 2, env: { NODE_ENV: 'test' } }
+  );
+  capQueue.enqueue({ projectId: 'PRJ-CAP', actorId: 'usr-1', kind: 'welch_scipy', payload: {} });
+  capQueue.enqueue({ projectId: 'PRJ-CAP', actorId: 'usr-1', kind: 'welch_scipy', payload: {} });
+  assert.throws(
+    () => capQueue.enqueue({ projectId: 'PRJ-CAP', actorId: 'usr-1', kind: 'welch_scipy', payload: {} }),
+    JobQueueCapacityError
+  );
+  await capQueue.close();
+
+  // Zod EnqueueJobSchema rejects traversal & invalid idempotencyKey
+  assert.equal(EnqueueJobSchema.safeParse({ kind: 'scanpy_qc', objectKey: 'projects/P/../secret.h5ad' }).success, false);
+  assert.equal(EnqueueJobSchema.safeParse({ kind: 'pydeseq2_deg', idempotencyKey: 'bad key; drop' }).success, false);
+  assert.equal(EnqueueJobSchema.safeParse({ kind: 'pydeseq2_deg', timeoutMs: 100 }).success, false);
+  assert.equal(
+    EnqueueJobSchema.safeParse({
+      kind: 'pydeseq2_deg',
+      idempotencyKey: 'run_2026:v1',
+      timeoutMs: 15000,
+      rows: [
+        { gene: 'G1', controlCounts: [10, 12], treatedCounts: [40, 44] },
+        { gene: 'G2', controlCounts: [20, 22], treatedCounts: [18, 21] },
+      ],
+    }).success,
+    true
+  );
+});
+
 
 
 

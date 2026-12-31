@@ -183,7 +183,7 @@ export function OverviewView({
 
         <div className="px-6 py-6 lg:py-7">
           <p className="text-xs text-[#6E6A62]">
-            Significant DEGs ({stats.activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon' : 'Welch'})
+            Significant DEGs ({stats.activeMethod === 'wilcoxon_ranksum' ? 'Wilcoxon' : 'Welch'} · exploratory)
           </p>
           <div className="mt-2.5 flex items-baseline gap-2">
             <span className="font-display text-[2rem] leading-none font-medium tabular-nums text-[#141413]">
