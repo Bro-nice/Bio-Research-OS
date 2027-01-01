@@ -133,7 +133,7 @@ export function ManuscriptView({
   const volcano = useMemo(() => {
     const w = 520;
     const h = 280;
-    const padL = 44;
+    const padL = 56;
     const padR = 16;
     const padT = 16;
     const padB = 38;
@@ -626,6 +626,15 @@ export function ManuscriptView({
                 >
                   log2 Fold Change
                 </text>
+                <text
+                  transform={`translate(16, ${volcano.padT + volcano.plotH / 2}) rotate(-90)`}
+                  textAnchor="middle"
+                  fill="var(--ink-muted)"
+                  fontFamily="Inter, sans-serif"
+                  fontSize={11}
+                >
+                  {method === 'wilcoxon_ranksum' ? '-log10(p)' : '-log10(padj)'}
+                </text>
                 {deg.map((row) => {
                   const p = getP(row);
                   const reg = getReg(row);
@@ -689,12 +698,17 @@ export function ManuscriptView({
                 Top Regulated Loci
               </div>
               <table className="w-full text-left border-collapse">
+                <caption className="sr-only">
+                  Top regulated loci sorted by absolute log2 fold change
+                </caption>
                 <thead>
                   <tr className="border-b border-[var(--border-hairline)] text-[12px] text-[var(--ink-muted)]">
-                    <th className="py-1.5 font-medium">Gene</th>
-                    <th className="py-1.5 font-medium text-right">log2FC</th>
-                    <th className="py-1.5 font-medium text-right">padj</th>
-                    <th className="py-1.5 font-medium text-right">Status</th>
+                    <th scope="col" className="py-1.5 font-medium">Gene</th>
+                    <th scope="col" className="py-1.5 font-medium text-right">log2FC</th>
+                    <th scope="col" className="py-1.5 font-medium text-right">
+                      {method === 'wilcoxon_ranksum' ? 'p-value' : 'padj'}
+                    </th>
+                    <th scope="col" className="py-1.5 font-medium text-right">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)] text-[13px]">
@@ -709,9 +723,9 @@ export function ManuscriptView({
                           selected ? 'bg-[var(--bg-hover)]' : 'hover:bg-[var(--bg-hover)]/70'
                         }`}
                       >
-                        <td className="py-2 font-editorial italic font-medium text-[var(--ink-primary)]">
+                        <th scope="row" className="py-2 text-left font-editorial italic font-medium text-[var(--ink-primary)]">
                           {g.gene}
-                        </td>
+                        </th>
                         <td className="py-2 font-mono text-[12px] tabular-nums text-right text-[var(--ink-primary)]">
                           {g.log2FoldChange >= 0 ? '+' : ''}
                           {g.log2FoldChange.toFixed(2)}
@@ -764,16 +778,18 @@ export function ManuscriptView({
                       <div className="text-[var(--ink-muted)]">None significant</div>
                     ) : (
                       pathwaySnapshot.up.map((term) => (
-                        <div key={term.id} className="flex items-baseline justify-between gap-2">
-                          <span className="truncate text-[var(--ink-primary)]" title={term.name}>{term.name}</span>
-                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
+                        <div key={term.id} className="flex items-start justify-between gap-2.5 min-w-0">
+                          <span className="line-clamp-2 leading-snug break-words min-w-0 flex-1 text-[var(--ink-primary)]" title={term.name}>
+                            {term.name}
+                          </span>
+                          <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)] shrink-0 pt-0.5">
                             {term.foldEnrichment.toFixed(1)}×
                           </span>
                         </div>
                       ))
                     )}
                   </div>
-                  <div className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[2px] p-2.5 space-y-1.5">
+                  <div className="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[2px] p-2.5 space-y-2">
                     <div className="font-mono text-[10.5px] uppercase tracking-wider" style={{ color: 'var(--status-stale)' }}>
                       Top Downregulated
                     </div>
@@ -781,9 +797,11 @@ export function ManuscriptView({
                       <div className="text-[var(--ink-muted)]">None significant</div>
                     ) : (
                       pathwaySnapshot.down.map((term) => (
-                        <div key={term.id} className="flex items-baseline justify-between gap-2">
-                          <span className="truncate text-[var(--ink-primary)]" title={term.name}>{term.name}</span>
-                          <span className="font-mono text-[10.5px] text-[var(--ink-muted)] shrink-0">
+                        <div key={term.id} className="flex items-start justify-between gap-2.5 min-w-0">
+                          <span className="line-clamp-2 leading-snug break-words min-w-0 flex-1 text-[var(--ink-primary)]" title={term.name}>
+                            {term.name}
+                          </span>
+                          <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)] shrink-0 pt-0.5">
                             {term.foldEnrichment.toFixed(1)}×
                           </span>
                         </div>

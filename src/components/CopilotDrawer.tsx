@@ -68,12 +68,14 @@ export function CopilotDrawer({
   };
 
   const renderMessageContent = (msg: ChatMessage) => {
-    const parts = msg.content.split(/(\[(?:PRJ|DS|RES|TASK|PUB|CLM)-[A-Za-z0-9-]+\]|\*\*[^*]+\*\*)/g);
+    const parts = msg.content.split(/(\[(?:PRJ|DS|RES|TASK|PUB|CLM|NR)-[A-Za-z0-9-]+\]|\*\*[^*]+\*\*)/g);
     return parts.map((part, i) => {
-      const match = part.match(/^\[((?:PRJ|DS|RES|TASK|PUB|CLM)-[A-Za-z0-9-]+)\]$/);
+      const match = part.match(/^\[((?:PRJ|DS|RES|TASK|PUB|CLM|NR)-[A-Za-z0-9-]+)\]$/);
       if (match) {
         const nodeId = match[1];
-        const exists = project.nodes.some((n) => n.id.toUpperCase() === nodeId.toUpperCase());
+        const exists =
+          project.nodes.some((n) => n.id.toUpperCase() === nodeId.toUpperCase()) ||
+          (project.discardedBranches ?? []).some((b) => b.id.toUpperCase() === nodeId.toUpperCase());
         return (
           <button
             key={i}
@@ -112,7 +114,7 @@ export function CopilotDrawer({
   return (
     <aside
       aria-label="Bio-Research Co-Pilot"
-      className="fixed inset-y-0 right-0 z-40 w-full max-w-[420px] bg-[var(--bg-elevated)] border-l border-[var(--border-hairline)] flex flex-col instrument-panel-ease"
+      className="fixed top-[var(--topbar-height)] bottom-0 right-0 z-40 w-full max-w-[420px] bg-[var(--bg-elevated)] border-l border-[var(--border-hairline)] flex flex-col instrument-panel-ease"
     >
       <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3">
         <div>
@@ -123,7 +125,7 @@ export function CopilotDrawer({
           type="button"
           onClick={onClose}
           aria-label="Close Co-Pilot"
-          className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer"
+          className="min-w-[28px] min-h-[28px] inline-flex items-center justify-center p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
@@ -215,6 +217,28 @@ export function CopilotDrawer({
                 </div>
               )}
 
+              {msg.injectionDetected && (
+                <div
+                  className="mt-2 px-2 py-1 rounded-[2px] text-[12px] font-mono"
+                  style={{ color: 'var(--status-stale)', backgroundColor: 'var(--status-stale-bg)' }}
+                >
+                  Untrusted input isolated inside strict data delimiters.
+                </div>
+              )}
+
+              {msg.ruoDisclaimer && (
+                <div
+                  className="mt-2 px-2 py-1.5 rounded-[2px] text-[11px] leading-snug border"
+                  style={{
+                    color: 'var(--status-stale)',
+                    backgroundColor: 'var(--status-stale-bg)',
+                    borderColor: 'var(--border-hairline)',
+                  }}
+                >
+                  {msg.ruoDisclaimer}
+                </div>
+              )}
+
               {msg.citations && msg.citations.length > 0 && (
                 <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)] flex flex-col gap-1 text-[12px]">
                   {msg.citations.map((c) => (
@@ -278,7 +302,7 @@ export function CopilotDrawer({
             type="submit"
             disabled={busy || !input.trim()}
             aria-label="Send message to Co-Pilot"
-            className="p-2 text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-40 rounded-[2px] cursor-pointer shrink-0"
+            className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center p-2 text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 disabled:opacity-40 rounded-[2px] cursor-pointer shrink-0"
           >
             <Send className="w-4 h-4" />
           </button>

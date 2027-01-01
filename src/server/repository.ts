@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Pool, PoolClient, PoolConfig, QueryResult, QueryResultRow } from 'pg';
 import type { ResearchProject } from '../lib/types';
+import { metrics } from './metrics';
 import { assertSqliteWalVersion } from './sqliteSafety';
 
 export interface StoredUser {
@@ -170,6 +171,7 @@ export interface AsyncProjectRepository {
   saveProject(project: ResearchProject): Promise<void>;
   replaceAll(users: StoredUser[], projects: ResearchProject[]): Promise<void>;
   getBackendName(): string;
+  getPoolStats?(): { total: number; idle: number; waiting: number };
   close(): Promise<void>;
 }
 
@@ -190,6 +192,9 @@ export interface PgPoolLike {
   ): Promise<Pick<QueryResult<R>, 'rows' | 'rowCount'>>;
   connect(): Promise<PgClientLike>;
   end(): Promise<void>;
+  totalCount?: number;
+  idleCount?: number;
+  waitingCount?: number;
   on?(event: 'error', listener: (err: Error) => void): unknown;
 }
 
@@ -405,14 +410,26 @@ export class PostgresRepository implements AsyncProjectRepository {
     try {
       const pool = await this.getPool();
       await pool.query('SELECT 1');
-      return { ok: true, latencyMs: Number((performance.now() - start).toFixed(2)) };
+      const latencyMs = Number((performance.now() - start).toFixed(2));
+      metrics.pgPoolWaitSeconds.observe({ operation: 'health_check' }, latencyMs / 1000);
+      return { ok: true, latencyMs };
     } catch (err) {
+      const latencyMs = Number((performance.now() - start).toFixed(2));
+      metrics.pgPoolWaitSeconds.observe({ operation: 'health_check_error' }, latencyMs / 1000);
       return {
         ok: false,
-        latencyMs: Number((performance.now() - start).toFixed(2)),
+        latencyMs,
         error: err instanceof Error ? err.message : String(err),
       };
     }
+  }
+
+  getPoolStats(): { total: number; idle: number; waiting: number } {
+    return {
+      total: this.pool?.totalCount ?? 0,
+      idle: this.pool?.idleCount ?? 0,
+      waiting: this.pool?.waitingCount ?? 0,
+    };
   }
 
   getBackendName(): string {

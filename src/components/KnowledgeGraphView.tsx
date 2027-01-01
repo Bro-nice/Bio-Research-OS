@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, Plus, ZoomIn, ZoomOut } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Maximize2, Plus, ZoomIn, ZoomOut } from 'lucide-react';
 import type {
   ClaimAssertion,
   GraphNode,
@@ -52,30 +52,39 @@ const COLUMN_LABELS: Record<GraphNodeType, string> = {
   publication: 'Publications',
 };
 
-function wrapTitle(text: string, maxChars = 21): string[] {
+function wrapTitle(text: string, maxChars = 28, maxLines = 3): string[] {
   // Handle single unbroken tokens (e.g. filenames like DS-001_nsclc_treated_R1.fastq)
   if (!text.includes(' ') && text.length > maxChars) {
     const parts = text.split(/(?<=[_\-/])/);
     if (parts.length > 1) {
-      let line1 = '';
-      let idx = 0;
-      while (idx < parts.length && (line1 + parts[idx]).length <= maxChars) {
-        line1 += parts[idx];
-        idx += 1;
+      const chunks: string[] = [];
+      let current = '';
+      for (const part of parts) {
+        if (!current) {
+          current = part;
+        } else if ((current + part).length <= maxChars) {
+          current += part;
+        } else {
+          chunks.push(current);
+          current = part;
+          if (chunks.length === maxLines - 1) break;
+        }
       }
-      if (line1 && idx < parts.length) {
-        const rest = parts.slice(idx).join('');
-        const line2 = rest.length > maxChars ? `${rest.slice(0, maxChars - 1)}…` : rest;
-        return [line1, line2];
+      if (chunks.length < maxLines && current) {
+        const usedLen = chunks.join('').length;
+        const rest = text.slice(usedLen);
+        chunks.push(rest.length > maxChars ? `${rest.slice(0, maxChars - 1)}…` : rest);
       }
+      return chunks.slice(0, maxLines);
     }
-    return [`${text.slice(0, 10)}…${text.slice(-9)}`];
+    return [`${text.slice(0, 14)}…${text.slice(-12)}`];
   }
 
   const words = text.split(/\s+/);
   const lines: string[] = [];
   let current = '';
-  for (const word of words) {
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i];
     const safeWord = word.length > maxChars ? `${word.slice(0, maxChars - 1)}…` : word;
     if (!current) {
       current = safeWord;
@@ -83,16 +92,16 @@ function wrapTitle(text: string, maxChars = 21): string[] {
       current = `${current} ${safeWord}`;
     } else {
       lines.push(current);
+      if (lines.length === maxLines - 1) {
+        const rest = words.slice(i).join(' ');
+        lines.push(rest.length > maxChars ? `${rest.slice(0, maxChars - 1)}…` : rest);
+        return lines;
+      }
       current = safeWord;
-      if (lines.length === 1) break;
     }
   }
-  if (lines.length === 0 && current) lines.push(current);
-  else if (lines.length === 1 && current) {
-    const rest = text.slice(lines[0].length).trim();
-    lines.push(rest.length > maxChars ? `${rest.slice(0, maxChars - 1)}…` : rest);
-  }
-  return lines.slice(0, 2);
+  if (current) lines.push(current);
+  return lines.slice(0, maxLines);
 }
 
 export function KnowledgeGraphView({
@@ -124,12 +133,12 @@ export function KnowledgeGraphView({
   const [manualScale, setManualScale] = useState(1);
 
   const layout = useMemo(() => {
-    const colWidth = 212;
-    const nodeWidth = 172;
-    const nodeHeight = 76;
+    const colWidth = 250;
+    const nodeWidth = 212;
+    const nodeHeight = 92;
     const padX = 28;
     const padY = 56;
-    const rowGap = 96;
+    const rowGap = 110;
 
     const positions = new Map<string, { x: number; y: number }>();
     let maxRows = 1;
@@ -396,6 +405,31 @@ export function KnowledgeGraphView({
             minHeight: Math.round(layout.height * effectiveScale) + 32,
           }}
         />
+        {brokenIds !== null && brokenIds.size === 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="absolute inset-0 z-30 flex items-center justify-center p-6 pointer-events-none"
+          >
+            <div className="pointer-events-auto max-w-md w-full text-center px-6 py-5 bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] shadow-sm space-y-2.5">
+              <div className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                0 drifted or broken nodes — all {project.nodes.length} nodes are valid
+              </div>
+              <p className="text-[12.5px] text-[var(--ink-secondary)] leading-relaxed">
+                Every artifact, pipeline run, result, claim, and citation in the evidence graph currently matches its provenance checks.
+              </p>
+              {onClearFilter && (
+                <button
+                  type="button"
+                  onClick={onClearFilter}
+                  className="inline-flex items-center justify-center min-h-[28px] px-3 py-1 text-[12px] font-medium bg-[var(--ink-primary)] text-[var(--bg-canvas)] rounded-[2px] hover:opacity-90 cursor-pointer"
+                >
+                  Show all {project.nodes.length} nodes
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <svg
           width={Math.round(layout.width * effectiveScale)}
           height={Math.round(layout.height * effectiveScale)}
@@ -501,7 +535,7 @@ export function KnowledgeGraphView({
                         ? 'var(--status-stale)'
                         : 'var(--border-strong)';
 
-              const lines = wrapTitle(node.label, 21);
+              const lines = wrapTitle(node.label, 28, 3);
 
               return (
                 <g
@@ -534,10 +568,15 @@ export function KnowledgeGraphView({
                     strokeWidth={isSelf || isUp || isDown ? 1.5 : 1}
                     className="instrument-graph-ease"
                   />
-                  <g opacity={dimmed ? 0.36 : 1} className="instrument-graph-ease">
-                    <circle cx={12} cy={17} r={3.5} fill={statusDotColor(node)} />
+                  <g opacity={1} className="instrument-graph-ease">
+                    <circle
+                      cx={13}
+                      cy={17}
+                      r={3.5}
+                      fill={dimmed ? 'var(--border-strong)' : statusDotColor(node)}
+                    />
                     <text
-                      x={22}
+                      x={23}
                       y={20.5}
                       fontFamily="JetBrains Mono, monospace"
                       fontSize={10.5}
@@ -549,12 +588,12 @@ export function KnowledgeGraphView({
                     {lines.map((line, i) => (
                       <text
                         key={i}
-                        x={11}
-                        y={40 + i * 16}
+                        x={12}
+                        y={39 + i * 16}
                         fontFamily="Inter, sans-serif"
-                        fontSize={12}
-                        fontWeight={500}
-                        fill="var(--ink-primary)"
+                        fontSize={11.5}
+                        fontWeight={dimmed ? 400 : 500}
+                        fill={dimmed ? 'var(--ink-muted)' : 'var(--ink-primary)'}
                       >
                         {line}
                       </text>
@@ -566,53 +605,99 @@ export function KnowledgeGraphView({
         </svg>
       </div>
 
-      {/* Discreet Bottom-Left Zoom Controls */}
-      <div className="absolute bottom-4 left-4 z-20 inline-flex items-center bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] divide-x divide-[var(--border-hairline)] text-[12px] font-mono">
-        <button
-          type="button"
-          aria-label="Zoom out"
-          onClick={() => {
-            setZoomMode('manual');
-            setManualScale((p) => Math.max(0.45, Number(((zoomMode === 'fit' ? fitScale : p) - 0.15).toFixed(2))));
-          }}
-          className="px-2 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+      {/* Discreet Bottom-Left Zoom & Pan Controls (WCAG 2.5.7 / 2.5.8) */}
+      <div className="absolute bottom-4 left-4 z-20 flex flex-wrap items-center gap-2">
+        <div
+          role="group"
+          aria-label="Zoom graph controls"
+          className="inline-flex items-center bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] divide-x divide-[var(--border-hairline)] text-[12px] font-mono"
         >
-          <ZoomOut className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setZoomMode('manual');
-            setManualScale(1);
-          }}
-          className="px-2.5 py-1.5 tabular-nums text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+          <button
+            type="button"
+            aria-label="Zoom out"
+            onClick={() => {
+              setZoomMode('manual');
+              setManualScale((p) => Math.max(0.45, Number(((zoomMode === 'fit' ? fitScale : p) - 0.15).toFixed(2))));
+            }}
+            className="min-w-[28px] min-h-[28px] inline-flex items-center justify-center px-2 py-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Reset zoom to 100%"
+            onClick={() => {
+              setZoomMode('manual');
+              setManualScale(1);
+            }}
+            className="min-h-[28px] px-2.5 py-1 tabular-nums text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            {Math.round(effectiveScale * 100)}%
+          </button>
+          <button
+            type="button"
+            aria-label="Zoom in"
+            onClick={() => {
+              setZoomMode('manual');
+              setManualScale((p) => Math.min(1.6, Number(((zoomMode === 'fit' ? fitScale : p) + 0.15).toFixed(2))));
+            }}
+            className="min-w-[28px] min-h-[28px] inline-flex items-center justify-center px-2 py-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Fit graph to view"
+            onClick={() => setZoomMode('fit')}
+            className={`min-h-[28px] inline-flex items-center gap-1 px-2.5 py-1 cursor-pointer ${
+              zoomMode === 'fit'
+                ? 'bg-[var(--ink-primary)] text-[var(--bg-canvas)]'
+                : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+            }`}
+          >
+            <Maximize2 className="w-3 h-3" />
+            Fit
+          </button>
+        </div>
+
+        <div
+          role="group"
+          aria-label="Pan graph controls"
+          className="inline-flex items-center bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] divide-x divide-[var(--border-hairline)]"
         >
-          {Math.round(effectiveScale * 100)}%
-        </button>
-        <button
-          type="button"
-          aria-label="Zoom in"
-          onClick={() => {
-            setZoomMode('manual');
-            setManualScale((p) => Math.min(1.6, Number(((zoomMode === 'fit' ? fitScale : p) + 0.15).toFixed(2))));
-          }}
-          className="px-2 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-        >
-          <ZoomIn className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          aria-label="Fit graph to view"
-          onClick={() => setZoomMode('fit')}
-          className={`inline-flex items-center gap-1 px-2.5 py-1.5 cursor-pointer ${
-            zoomMode === 'fit'
-              ? 'bg-[var(--ink-primary)] text-[var(--bg-canvas)]'
-              : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
-          }`}
-        >
-          <Maximize2 className="w-3 h-3" />
-          Fit
-        </button>
+          <button
+            type="button"
+            aria-label="Pan left"
+            onClick={() => canvasRef.current?.scrollBy({ left: -120, behavior: 'smooth' })}
+            className="min-w-[28px] min-h-[28px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Pan up"
+            onClick={() => canvasRef.current?.scrollBy({ top: -100, behavior: 'smooth' })}
+            className="min-w-[28px] min-h-[28px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <ArrowUp className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Pan down"
+            onClick={() => canvasRef.current?.scrollBy({ top: 100, behavior: 'smooth' })}
+            className="min-w-[28px] min-h-[28px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Pan right"
+            onClick={() => canvasRef.current?.scrollBy({ left: 120, behavior: 'smooth' })}
+            className="min-w-[28px] min-h-[28px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
     </div>
   );

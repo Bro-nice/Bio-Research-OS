@@ -204,7 +204,7 @@ export function IntegrationsView({
               {
                 name: 'Nextflow nf-core/rnaseq · Docker / Singularity',
                 badge: 'EXPORTABLE',
-                detail: 'Containerized local/workstation execution bundled in Pipelines and RO-Crate 1.1 exports.',
+                detail: 'Containerized local/workstation execution bundled in Pipelines and RO-Crate 1.3 exports.',
               },
               {
                 name: 'SLURM & Cloud Batch (GCP / AWS)',

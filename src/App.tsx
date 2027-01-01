@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   BarChart3,
@@ -28,18 +28,11 @@ import {
   Workflow,
 } from 'lucide-react';
 import { CommandPalette, type WorkspaceView } from './components/CommandPalette';
-import { ComplianceView } from './components/ComplianceView';
 import { CopilotDrawer } from './components/CopilotDrawer';
-import { DatasetsView } from './components/DatasetsView';
-import { IntegrationsView } from './components/IntegrationsView';
-import { KnowledgeGraphView } from './components/KnowledgeGraphView';
 import { ManuscriptView } from './components/ManuscriptView';
-import { MarketplaceView } from './components/MarketplaceView';
-import { NegativeLedgerView } from './components/NegativeLedgerView';
-import { NotebookView } from './components/NotebookView';
 import { OnboardingModal } from './components/OnboardingModal';
-import { PipelineView } from './components/PipelineView';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { RealDataOnboardingModal } from './components/RealDataOnboardingModal';
 import {
   AuthModal,
   InviteModal,
@@ -48,8 +41,39 @@ import {
   UploadModal,
 } from './components/ReportAndAuthModals';
 import { RightInspector, type InspectorTarget } from './components/RightInspector';
-import { VisualsView } from './components/VisualsView';
 import { useOnlineStatus } from './hooks/usePWA';
+
+// Lazy-load secondary views so heavy charts, editors, and WASM workers stay off the initial critical path.
+const ComplianceView = lazy(() =>
+  import('./components/ComplianceView').then((m) => ({ default: m.ComplianceView }))
+);
+const DatasetsView = lazy(() =>
+  import('./components/DatasetsView').then((m) => ({ default: m.DatasetsView }))
+);
+const IntegrationsView = lazy(() =>
+  import('./components/IntegrationsView').then((m) => ({ default: m.IntegrationsView }))
+);
+const KnowledgeGraphView = lazy(() =>
+  import('./components/KnowledgeGraphView').then((m) => ({ default: m.KnowledgeGraphView }))
+);
+const MarketplaceView = lazy(() =>
+  import('./components/MarketplaceView').then((m) => ({ default: m.MarketplaceView }))
+);
+const NegativeLedgerView = lazy(() =>
+  import('./components/NegativeLedgerView').then((m) => ({ default: m.NegativeLedgerView }))
+);
+const NotebookView = lazy(() =>
+  import('./components/NotebookView').then((m) => ({ default: m.NotebookView }))
+);
+const PipelineView = lazy(() =>
+  import('./components/PipelineView').then((m) => ({ default: m.PipelineView }))
+);
+const ShareSnapshotView = lazy(() =>
+  import('./components/ShareSnapshotView').then((m) => ({ default: m.ShareSnapshotView }))
+);
+const VisualsView = lazy(() =>
+  import('./components/VisualsView').then((m) => ({ default: m.VisualsView }))
+);
 import {
   clearGoogleDriveAccessToken,
   initGoogleAuth,
@@ -72,6 +96,7 @@ import {
   saveEnabledPluginIds,
   type BioPlugin,
 } from './lib/plugins';
+import { canEnablePlugin } from './lib/phase8';
 import { selectProjectStats } from './lib/selectors';
 import type { StudyTemplate } from './lib/templates';
 import type {
@@ -85,6 +110,7 @@ import type {
   GraphQueryResult,
   NegativeResultEntry,
   ResearchProject,
+  ShareSnapshot,
 } from './lib/types';
 
 type ThemeMode = 'vellum' | 'graphite';
@@ -166,7 +192,14 @@ export default function App() {
 
   const [customPlugins, setCustomPlugins] = useState<BioPlugin[]>(() => loadCustomPlugins());
   const [enabledPluginIds, setEnabledPluginIds] = useState<string[]>(() => loadEnabledPluginIds());
+  const [allowCommunityPlugins, setAllowCommunityPlugins] = useState(false);
   const allPlugins = useMemo(() => [...BUILTIN_PLUGINS, ...customPlugins], [customPlugins]);
+
+  const snapshotToken = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = new URLSearchParams(window.location.search).get('snapshot')?.trim() || '';
+    return /^snp_[a-f0-9]{24,64}$/.test(raw) ? raw : null;
+  }, []);
 
   const [selectedTarget, setSelectedTarget] = useState<InspectorTarget>(null);
   const [graphFocusNodeId, setGraphFocusNodeId] = useState<string | null>(null);
@@ -178,6 +211,7 @@ export default function App() {
   const [reportOpen, setReportOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [realOnboardingOpen, setRealOnboardingOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
@@ -218,6 +252,30 @@ export default function App() {
       setToast((prev) => (prev === message ? null : prev));
     }, 3200);
   }, []);
+
+  // Fetch server-side feature flags (e.g., ALLOW_COMMUNITY_PLUGINS)
+  useEffect(() => {
+    fetch('/api/config/features')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { allowCommunityPlugins?: boolean } | null) => {
+        if (data && typeof data.allowCommunityPlugins === 'boolean') {
+          setAllowCommunityPlugins(data.allowCommunityPlugins);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const rawAuthFetch = useCallback(
+    async (url: string, options: RequestInit = {}) => {
+      const headers = new Headers(options.headers);
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      if (options.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      return fetch(url, { ...options, headers });
+    },
+    [token]
+  );
 
   const authFetch = useCallback(
     async (url: string, options: RequestInit = {}, overrideToken?: string) => {
@@ -992,16 +1050,33 @@ export default function App() {
     showToast(`Launched template study ${uploaded.project.shortCode}`);
   };
 
-  const handleTogglePlugin = useCallback((id: string) => {
-    setEnabledPluginIds((prev) => {
-      const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id];
-      saveEnabledPluginIds(next);
-      return next;
-    });
-  }, []);
+  const handleTogglePlugin = useCallback(
+    (id: string) => {
+      const plugin = allPlugins.find((p) => p.id === id);
+      const alreadyEnabled = enabledPluginIds.includes(id);
+      if (!alreadyEnabled && plugin) {
+        const guard = canEnablePlugin(plugin, allowCommunityPlugins);
+        if (!guard.allowed) {
+          showToast(guard.reason || 'Community plugins are disabled.');
+          return;
+        }
+      }
+      setEnabledPluginIds((prev) => {
+        const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id];
+        saveEnabledPluginIds(next);
+        return next;
+      });
+    },
+    [allPlugins, allowCommunityPlugins, enabledPluginIds, showToast]
+  );
 
   const handleAddCustomPlugin = useCallback(
     (plugin: BioPlugin) => {
+      const guard = canEnablePlugin(plugin, allowCommunityPlugins);
+      if (!guard.allowed) {
+        showToast(guard.reason || 'Custom community plugins are disabled.');
+        return;
+      }
       setCustomPlugins((prev) => {
         const next = [plugin, ...prev];
         saveCustomPlugins(next);
@@ -1014,7 +1089,7 @@ export default function App() {
       });
       showToast(`Installed custom plugin "${plugin.name}"`);
     },
-    [showToast]
+    [allowCommunityPlugins, showToast]
   );
 
   const handleRemoveCustomPlugin = useCallback(
@@ -1088,6 +1163,74 @@ export default function App() {
         ? 'var(--status-stale)'
         : 'var(--status-invalid)';
 
+  const handleTableSync = useCallback(
+    async (payload: {
+      cellId: string;
+      title: string;
+      tableData: { name: string; columns: string[]; rows: string[][]; description?: string };
+    }) => {
+      if (!activeProjectId) return;
+      const res = (await authFetch(`/api/projects/${activeProjectId}/notebook/table-sync`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })) as { project: ResearchProject; staleCellIds: string[]; staleClaimIds: string[] };
+      setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
+      showToast(
+        `Synced "${payload.tableData.name}" · marked ${res.staleCellIds.length} cells & ${res.staleClaimIds.length} claims STALE`
+      );
+    },
+    [activeProjectId, authFetch, showToast]
+  );
+
+  const handleCreateShareSnapshot = useCallback(
+    async (includeRawReads: boolean): Promise<ShareSnapshot> => {
+      if (!activeProjectId) throw new Error('No active project selected.');
+      const res = (await authFetch(`/api/projects/${activeProjectId}/share-snapshots`, {
+        method: 'POST',
+        body: JSON.stringify({ includeRawReads }),
+      })) as { snapshot: ShareSnapshot };
+      showToast(`Created immutable share snapshot ${res.snapshot.id}`);
+      return res.snapshot;
+    },
+    [activeProjectId, authFetch, showToast]
+  );
+
+  const handleListShareSnapshots = useCallback(async (): Promise<
+    Array<Omit<ShareSnapshot, 'payload'>>
+  > => {
+    if (!activeProjectId) return [];
+    const res = (await authFetch(`/api/projects/${activeProjectId}/share-snapshots`)) as {
+      snapshots: Array<Omit<ShareSnapshot, 'payload'>>;
+    };
+    return res.snapshots ?? [];
+  }, [activeProjectId, authFetch]);
+
+  const handleRevokeShareSnapshot = useCallback(
+    async (snapshotId: string) => {
+      if (!activeProjectId) return;
+      await authFetch(`/api/projects/${activeProjectId}/share-snapshots/${snapshotId}`, {
+        method: 'DELETE',
+      });
+      showToast(`Revoked share snapshot ${snapshotId}`);
+    },
+    [activeProjectId, authFetch, showToast]
+  );
+
+  // Public read-only verifiable artifact snapshot view (no login required)
+  if (snapshotToken) {
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-[100dvh] flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--ink-muted)] font-mono text-[12px]">
+            Loading verified artifact snapshot…
+          </div>
+        }
+      >
+        <ShareSnapshotView token={snapshotToken} />
+      </Suspense>
+    );
+  }
+
   if (loading) {
     return (
       <div className="h-[100dvh] flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)] overflow-hidden">
@@ -1127,9 +1270,9 @@ export default function App() {
       </a>
 
       {/* 48px Simplified Top Bar */}
-      <header className="h-12 shrink-0 z-30 bg-[var(--bg-panel)] border-b border-[var(--border-hairline)] px-4 flex items-center justify-between gap-3">
+      <header className="h-[var(--topbar-height)] shrink-0 z-30 bg-[var(--bg-panel)] border-b border-[var(--border-hairline)] px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3 min-w-0">
         {/* Left: Monogram + Breadcrumb Project Switcher */}
-        <div className="flex items-center gap-2 min-w-0 flex-1 max-w-[44%]">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 max-w-[52%] sm:max-w-[44%]">
           <button
             type="button"
             onClick={() => setActiveView('manuscript')}
@@ -1320,7 +1463,7 @@ export default function App() {
             onClick={toggleTheme}
             aria-label={`${t.themeLabel}: ${theme === 'vellum' ? 'Dark' : 'Light'}`}
             title={t.themeLabel}
-            className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-md cursor-pointer instrument-ease"
+            className="min-w-[28px] min-h-[28px] inline-flex items-center justify-center p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] rounded-md cursor-pointer instrument-ease"
           >
             {theme === 'vellum' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
           </button>
@@ -1417,7 +1560,11 @@ export default function App() {
       </nav>
 
       {/* 3-Surface Body: Left Spine Rail + Main Canvas + Contextual Right Inspector */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div
+        className={`flex-1 min-h-0 flex overflow-hidden instrument-panel-ease ${
+          copilotOpen ? 'xl:pr-[420px]' : ''
+        }`}
+      >
         {/* Left Spine Rail (268px expanded / 52px icon mode) */}
         <aside
           aria-label="Primary workspace navigation"
@@ -1586,7 +1733,7 @@ export default function App() {
                   onClick={() => setRailCollapsed(true)}
                   aria-label="Collapse sidebar"
                   title="Collapse sidebar"
-                  className="p-1 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] rounded-[2px] cursor-pointer instrument-ease"
+                  className="min-w-[24px] min-h-[24px] inline-flex items-center justify-center p-1 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] rounded-[2px] cursor-pointer instrument-ease"
                 >
                   <PanelLeftClose className="w-3.5 h-3.5" />
                 </button>
@@ -1612,8 +1759,31 @@ export default function App() {
           id="main-content"
           role="main"
           tabIndex={-1}
-          className="flex-1 min-w-0 h-full overflow-hidden bg-[var(--bg-canvas)] focus:outline-none"
+          className="flex-1 min-w-0 h-full overflow-hidden bg-[var(--bg-canvas)] focus:outline-none flex flex-col"
         >
+          {activeProject?.isDemoFixture && (
+            <div
+              className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-2 border-b border-amber-500/40 bg-amber-500/10 text-[11.5px] text-amber-950 dark:text-amber-200"
+              data-testid="demo-sandbox-banner"
+            >
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="font-mono text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 border border-amber-600/40 rounded-[2px] bg-amber-500/15 whitespace-nowrap">
+                  SYNTHETIC DEMO FIXTURE
+                </span>
+                <span className="text-[var(--ink-secondary)] dark:text-amber-100/90">
+                  Sandbox mode using synthetic fixture datasets (DS-001, DS-002). Upload your raw counts to start a real study.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRealOnboardingOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-[2px] bg-[var(--ink-primary)] text-[var(--bg-canvas)] font-mono text-[11px] font-medium hover:opacity-90 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                Start Real Project (Upload Counts)
+              </button>
+            </div>
+          )}
+          <div className="flex-1 min-h-0 overflow-hidden">
           {activeProject ? (
             <>
               {activeView === 'manuscript' && (
@@ -1628,109 +1798,123 @@ export default function App() {
                   onOpenCopilot={() => setCopilotOpen(true)}
                 />
               )}
-              {activeView === 'graph' && (
-                <KnowledgeGraphView
-                  project={activeProject}
-                  focusNodeId={graphFocusNodeId}
-                  filterBrokenOnly={graphFilterBroken}
-                  onClearFilter={() => setGraphFilterBroken(false)}
-                  onInspectNode={handleInspectNode}
-                  onRunQuery={handleRunGraphQuery}
-                  onAddNode={handleAddGraphNode}
-                  onArchiveNegativeResult={handleArchiveNegativeResult}
-                  onAttemptDelete={handleAttemptDeleteNode}
-                />
-              )}
-              {activeView === 'pipelines' && (
-                <PipelineView
-                  project={activeProject}
-                  onRunPipeline={handleRunPipeline}
-                  onSaveYaml={handleSaveYaml}
-                  onIngestClientRun={handleIngestClientRun}
-                  onInspectNode={handleInspectNode}
-                  onMultiverseUpdate={handleMultiverseUpdate}
-                  onOpenDatasets={() => setActiveView('datasets')}
-                  busy={busy}
-                />
-              )}
-              {activeView === 'notebook' && (
-                <NotebookView
-                  project={activeProject}
-                  onIngestClientRun={handleIngestClientRun}
-                  onInspectNode={handleInspectNode}
-                  onNavigateVisuals={() => setActiveView('visuals')}
-                  busy={busy}
-                />
-              )}
-              {activeView === 'visuals' && (
-                <VisualsView
-                  project={activeProject}
-                  selectedGene={selectedTarget?.kind === 'gene' ? selectedTarget.gene : null}
-                  onInspectGene={handleInspectGene}
-                  onInspectNode={handleInspectNode}
-                  onMultiverseUpdate={handleMultiverseUpdate}
-                  busy={busy}
-                  plugins={allPlugins}
-                  enabledPluginIds={enabledPluginIds}
-                  onManagePlugins={() => setActiveView('marketplace')}
-                  onOpenDatasets={() => setActiveView('datasets')}
-                />
-              )}
-              {activeView === 'datasets' && (
-                <DatasetsView
-                  project={activeProject}
-                  onUploadClick={() => setUploadOpen(true)}
-                  onBatchUpload={handleUploadDataset}
-                  onInspectNode={handleInspectNode}
-                  onLookupConnector={handleLookupConnector}
-                  googleAccessToken={googleAccessToken}
-                  googleEmail={googleEmail}
-                  onConnectGoogle={handleGoogleLogin}
-                  onGoogleTokenExpired={handleGoogleTokenExpired}
-                  onNotify={showToast}
-                />
-              )}
-              {activeView === 'compliance' && (
-                <ComplianceView
-                  project={activeProject}
-                  user={user}
-                  onFetchAuditLogs={handleFetchAuditLogs}
-                  onExportGdprData={handleExportGdprData}
-                  onEraseAccount={handleEraseAccount}
-                  onNotify={showToast}
-                />
-              )}
-              {activeView === 'marketplace' && (
-                <MarketplaceView
-                  project={activeProject}
-                  plugins={allPlugins}
-                  enabledIds={enabledPluginIds}
-                  onTogglePlugin={handleTogglePlugin}
-                  onAddCustomPlugin={handleAddCustomPlugin}
-                  onRemoveCustomPlugin={handleRemoveCustomPlugin}
-                  onOpenVisuals={() => setActiveView('visuals')}
-                />
-              )}
-              {activeView === 'ledger' && (
-                <NegativeLedgerView
-                  project={activeProject}
-                  onArchiveNegativeResult={handleArchiveNegativeResult}
-                  onAcknowledgeAlert={handleAcknowledgeAlert}
-                  onLockBaseline={handleLockBaseline}
-                  onInspectNode={handleInspectNode}
-                />
-              )}
-              {activeView === 'integrations' && (
-                <IntegrationsView
-                  project={activeProject}
-                  user={user}
-                  syncState={syncState}
-                  onOpenInvite={() => setInviteOpen(true)}
-                  onListApiKeys={handleListApiKeys}
-                  onCreateApiKey={handleCreateApiKey}
-                  onRevokeApiKey={handleRevokeApiKey}
-                />
-              )}
+              <Suspense
+                fallback={
+                  <div
+                    className="h-full min-h-[320px] flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--ink-muted)] font-mono text-[12px]"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    Loading workspace module…
+                  </div>
+                }
+              >
+                {activeView === 'graph' && (
+                  <KnowledgeGraphView
+                    project={activeProject}
+                    focusNodeId={graphFocusNodeId}
+                    filterBrokenOnly={graphFilterBroken}
+                    onClearFilter={() => setGraphFilterBroken(false)}
+                    onInspectNode={handleInspectNode}
+                    onRunQuery={handleRunGraphQuery}
+                    onAddNode={handleAddGraphNode}
+                    onArchiveNegativeResult={handleArchiveNegativeResult}
+                    onAttemptDelete={handleAttemptDeleteNode}
+                  />
+                )}
+                {activeView === 'pipelines' && (
+                  <PipelineView
+                    project={activeProject}
+                    onRunPipeline={handleRunPipeline}
+                    onSaveYaml={handleSaveYaml}
+                    onIngestClientRun={handleIngestClientRun}
+                    onInspectNode={handleInspectNode}
+                    onMultiverseUpdate={handleMultiverseUpdate}
+                    onOpenDatasets={() => setActiveView('datasets')}
+                    busy={busy}
+                  />
+                )}
+                {activeView === 'notebook' && (
+                  <NotebookView
+                    project={activeProject}
+                    onIngestClientRun={handleIngestClientRun}
+                    onTableSync={handleTableSync}
+                    onInspectNode={handleInspectNode}
+                    onNavigateVisuals={() => setActiveView('visuals')}
+                    busy={busy}
+                  />
+                )}
+                {activeView === 'visuals' && (
+                  <VisualsView
+                    project={activeProject}
+                    selectedGene={selectedTarget?.kind === 'gene' ? selectedTarget.gene : null}
+                    onInspectGene={handleInspectGene}
+                    onInspectNode={handleInspectNode}
+                    onMultiverseUpdate={handleMultiverseUpdate}
+                    busy={busy}
+                    plugins={allPlugins}
+                    enabledPluginIds={enabledPluginIds}
+                    onManagePlugins={() => setActiveView('marketplace')}
+                    onOpenDatasets={() => setActiveView('datasets')}
+                  />
+                )}
+                {activeView === 'datasets' && (
+                  <DatasetsView
+                    project={activeProject}
+                    onUploadClick={() => setUploadOpen(true)}
+                    onBatchUpload={handleUploadDataset}
+                    onInspectNode={handleInspectNode}
+                    onLookupConnector={handleLookupConnector}
+                    googleAccessToken={googleAccessToken}
+                    googleEmail={googleEmail}
+                    onConnectGoogle={handleGoogleLogin}
+                    onGoogleTokenExpired={handleGoogleTokenExpired}
+                    onNotify={showToast}
+                  />
+                )}
+                {activeView === 'compliance' && (
+                  <ComplianceView
+                    project={activeProject}
+                    user={user}
+                    onFetchAuditLogs={handleFetchAuditLogs}
+                    onExportGdprData={handleExportGdprData}
+                    onEraseAccount={handleEraseAccount}
+                    onNotify={showToast}
+                  />
+                )}
+                {activeView === 'marketplace' && (
+                  <MarketplaceView
+                    project={activeProject}
+                    plugins={allPlugins}
+                    enabledIds={enabledPluginIds}
+                    allowCommunityPlugins={allowCommunityPlugins}
+                    onTogglePlugin={handleTogglePlugin}
+                    onAddCustomPlugin={handleAddCustomPlugin}
+                    onRemoveCustomPlugin={handleRemoveCustomPlugin}
+                    onOpenVisuals={() => setActiveView('visuals')}
+                  />
+                )}
+                {activeView === 'ledger' && (
+                  <NegativeLedgerView
+                    project={activeProject}
+                    onArchiveNegativeResult={handleArchiveNegativeResult}
+                    onAcknowledgeAlert={handleAcknowledgeAlert}
+                    onLockBaseline={handleLockBaseline}
+                    onInspectNode={handleInspectNode}
+                  />
+                )}
+                {activeView === 'integrations' && (
+                  <IntegrationsView
+                    project={activeProject}
+                    user={user}
+                    syncState={syncState}
+                    onOpenInvite={() => setInviteOpen(true)}
+                    onListApiKeys={handleListApiKeys}
+                    onCreateApiKey={handleCreateApiKey}
+                    onRevokeApiKey={handleRevokeApiKey}
+                  />
+                )}
+              </Suspense>
             </>
           ) : (
             <div className="h-full flex items-center justify-center p-8">
@@ -1759,6 +1943,7 @@ export default function App() {
               </div>
             </div>
           )}
+          </div>
         </main>
 
         {/* Contextual Right Inspector (360px, only opens on selection) */}
@@ -1779,7 +1964,9 @@ export default function App() {
           role="status"
           aria-live="polite"
           aria-atomic="true"
-          className="fixed bottom-4 right-4 z-50 px-3.5 py-2 bg-[var(--bg-elevated)] text-[var(--ink-primary)] text-[12px] font-medium border border-[var(--border-strong)] rounded-md max-w-[90vw]"
+          className={`fixed bottom-4 z-50 px-3.5 py-2 bg-[var(--bg-elevated)] text-[var(--ink-primary)] text-[12px] font-medium border border-[var(--border-strong)] rounded-md max-w-[90vw] pointer-events-none ${
+            copilotOpen ? 'right-4 xl:right-[436px]' : 'right-4'
+          }`}
         >
           {toast}
         </div>
@@ -1825,7 +2012,14 @@ export default function App() {
             busy={busy}
             draftSeed={copilotSeed}
           />
-          <ReportModal open={reportOpen} onClose={() => setReportOpen(false)} project={activeProject} />
+          <ReportModal
+            open={reportOpen}
+            onClose={() => setReportOpen(false)}
+            project={activeProject}
+            onCreateShareSnapshot={handleCreateShareSnapshot}
+            onListShareSnapshots={handleListShareSnapshots}
+            onRevokeShareSnapshot={handleRevokeShareSnapshot}
+          />
           <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} onUpload={handleUploadDataset} />
           <InviteModal
             open={inviteOpen}
@@ -1835,6 +2029,19 @@ export default function App() {
           />
         </>
       )}
+      <RealDataOnboardingModal
+        open={realOnboardingOpen}
+        onClose={() => setRealOnboardingOpen(false)}
+        apiFetch={rawAuthFetch}
+        onProjectCreated={(created) => {
+          setProjects((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+          setActiveProjectId(created.id);
+          setSelectedTarget(null);
+          showToast(`Created real project ${created.shortCode}`);
+        }}
+        onOpenVisuals={() => setActiveView('visuals')}
+        onOpenExport={() => setReportOpen(true)}
+      />
       <NewProjectModal
         open={newProjectOpen}
         onClose={() => setNewProjectOpen(false)}

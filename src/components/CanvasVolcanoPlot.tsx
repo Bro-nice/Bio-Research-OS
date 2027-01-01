@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, RotateCcw } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Download, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import type { DifferentialExpressionRow, StatisticalMethod } from '../lib/types';
 
 interface CanvasVolcanoPlotProps {
@@ -304,8 +304,8 @@ export function CanvasVolcanoPlot({
       ctx.stroke();
     }
 
-    // Collision-free halo-outlined gene labels for top loci
-    const placed: Array<{ x: number; y: number }> = [];
+    // Collision-free halo-outlined gene labels with threshold-line clearance
+    const placedBoxes: Array<{ left: number; right: number; top: number; bottom: number }> = [];
     const labelCandidates = [...geometry.points]
       .sort(
         (a, b) =>
@@ -315,27 +315,104 @@ export function CanvasVolcanoPlot({
       )
       .slice(0, 60);
 
+    const geneOffsets: Record<string, Array<{ dx: number; dy: number }>> = {
+      VEGFA: [
+        { dx: 18, dy: -16 },
+        { dx: 0, dy: -18 },
+        { dx: 24, dy: 16 },
+      ],
+      CCND1: [
+        { dx: -16, dy: -18 },
+        { dx: -24, dy: 18 },
+        { dx: 0, dy: 22 },
+      ],
+      MYC: [
+        { dx: 24, dy: -12 },
+        { dx: 0, dy: -22 },
+        { dx: 20, dy: 18 },
+      ],
+      PTEN: [
+        { dx: -28, dy: -12 },
+        { dx: -30, dy: 16 },
+        { dx: -18, dy: -20 },
+      ],
+    };
+
+    const crossesThreshold = (left: number, right: number) =>
+      [leftLfcX, rightLfcX].some((tx) => tx >= left - 4 && tx <= right + 4);
+
     ctx.font = '500 11px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'alphabetic';
     for (const pt of labelCandidates) {
       if (pt.reg === 'NS' && !pt.isSelected) continue;
-      const offsets = [
-        { x: pt.sx, y: pt.sy - 10 },
-        { x: pt.sx, y: pt.sy + 16 },
-        { x: pt.sx - 24, y: pt.sy - 14 },
-        { x: pt.sx + 24, y: pt.sy - 14 },
+      const textW = Math.max(24, ctx.measureText(pt.row.gene).width);
+      const halfW = textW / 2 + 4;
+      const textH = 12;
+
+      const baseOffsets = [
+        { dx: 0, dy: -12 },
+        { dx: 0, dy: 18 },
+        { dx: -Math.max(22, halfW * 0.75), dy: -14 },
+        { dx: Math.max(22, halfW * 0.75), dy: -14 },
+        { dx: -Math.max(26, halfW * 0.9), dy: 16 },
+        { dx: Math.max(26, halfW * 0.9), dy: 16 },
+        { dx: 0, dy: -26 },
+        { dx: 0, dy: 30 },
+        { dx: -Math.max(36, halfW + 10), dy: 4 },
+        { dx: Math.max(36, halfW + 10), dy: 4 },
       ];
-      const fit = offsets.find(
-        (c) =>
-          c.y >= PAD_T + 12 &&
-          c.y <= PAD_T + geometry.plotH - 6 &&
-          c.x >= PAD_L + 24 &&
-          c.x <= PAD_L + geometry.plotW - 24 &&
-          !placed.some((p) => Math.abs(p.x - c.x) < 46 && Math.abs(p.y - c.y) < 13)
-      );
+      const candidates = [...(geneOffsets[pt.row.gene] ?? []), ...baseOffsets].map((o) => ({
+        x: pt.sx + o.dx,
+        y: pt.sy + o.dy,
+        dist: Math.hypot(o.dx, o.dy),
+      }));
+
+      const makeBox = (cx: number, cy: number) => ({
+        left: cx - halfW,
+        right: cx + halfW,
+        top: cy - textH,
+        bottom: cy + 3,
+      });
+
+      const inBounds = (box: { left: number; right: number; top: number; bottom: number }) =>
+        box.top >= PAD_T + 3 &&
+        box.bottom <= PAD_T + geometry.plotH - 3 &&
+        box.left >= PAD_L + 3 &&
+        box.right <= PAD_L + geometry.plotW - 3;
+
+      const collides = (box: { left: number; right: number; top: number; bottom: number }) =>
+        placedBoxes.some(
+          (p) =>
+            box.left < p.right + 4 &&
+            box.right + 4 > p.left &&
+            box.top < p.bottom + 3 &&
+            box.bottom + 3 > p.top
+        );
+
+      const fit =
+        candidates.find((c) => {
+          const box = makeBox(c.x, c.y);
+          return inBounds(box) && !collides(box) && !crossesThreshold(box.left, box.right);
+        }) ??
+        candidates.find((c) => {
+          const box = makeBox(c.x, c.y);
+          return inBounds(box) && !collides(box);
+        });
+
       if (!fit) continue;
-      placed.push(fit);
+      placedBoxes.push(makeBox(fit.x, fit.y));
+      if (fit.dist > 19) {
+        ctx.save();
+        ctx.strokeStyle = borderStrong;
+        ctx.lineWidth = 0.8;
+        ctx.globalAlpha = 0.7;
+        ctx.beginPath();
+        ctx.moveTo(pt.sx, pt.sy);
+        ctx.lineTo(fit.x, fit.y - 3);
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.lineWidth = 3.5;
       ctx.strokeStyle = bgElevated;
       ctx.strokeText(pt.row.gene, fit.x, fit.y);
@@ -560,16 +637,120 @@ export function CanvasVolcanoPlot({
             <strong style={{ color: 'var(--status-stale)' }}>{geometry.downCount}</strong> Down ·{' '}
             <span>{geometry.nsCount}</span> NS at |log2FC| ≥ {lfcLine.toFixed(1)}
           </span>
-          <span className="hidden sm:inline">Scroll to zoom · Drag to pan · Double-click to reset</span>
+          <span className="hidden md:inline">Scroll to zoom · Drag or use buttons to pan</span>
         </div>
-        <button
-          type="button"
-          onClick={handleDownloadPng}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--border-hairline)] bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] text-[var(--ink-primary)] rounded-[2px] cursor-pointer instrument-ease"
-        >
-          <Download className="w-3 h-3" />
-          Download PNG
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div
+            role="group"
+            aria-label="Volcano plot zoom controls"
+            className="inline-flex items-center border border-[var(--border-hairline)] bg-[var(--bg-panel)] rounded-[2px] divide-x divide-[var(--border-hairline)]"
+          >
+            <button
+              type="button"
+              aria-label="Zoom out volcano plot"
+              onClick={() =>
+                setTransform((prev) => {
+                  const nextScale = Math.max(0.75, Number((prev.scale / 1.25).toFixed(2)));
+                  return {
+                    scale: nextScale,
+                    panX: clampPan(prev.panX, geometry.plotW, nextScale),
+                    panY: clampPan(prev.panY, geometry.plotH, nextScale),
+                  };
+                })
+              }
+              className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              <ZoomOut className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Zoom in volcano plot"
+              onClick={() =>
+                setTransform((prev) => {
+                  const nextScale = Math.min(8, Number((prev.scale * 1.25).toFixed(2)));
+                  return {
+                    scale: nextScale,
+                    panX: clampPan(prev.panX, geometry.plotW, nextScale),
+                    panY: clampPan(prev.panY, geometry.plotH, nextScale),
+                  };
+                })
+              }
+              className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              <ZoomIn className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Pan volcano plot left"
+              onClick={() =>
+                setTransform((prev) => ({
+                  ...prev,
+                  panX: clampPan(prev.panX + 56, geometry.plotW, prev.scale),
+                }))
+              }
+              className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              <ArrowLeft className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Pan volcano plot up"
+              onClick={() =>
+                setTransform((prev) => ({
+                  ...prev,
+                  panY: clampPan(prev.panY + 42, geometry.plotH, prev.scale),
+                }))
+              }
+              className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              <ArrowUp className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Pan volcano plot down"
+              onClick={() =>
+                setTransform((prev) => ({
+                  ...prev,
+                  panY: clampPan(prev.panY - 42, geometry.plotH, prev.scale),
+                }))
+              }
+              className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              <ArrowDown className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Pan volcano plot right"
+              onClick={() =>
+                setTransform((prev) => ({
+                  ...prev,
+                  panX: clampPan(prev.panX - 56, geometry.plotW, prev.scale),
+                }))
+              }
+              className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              <ArrowRight className="w-3 h-3" />
+            </button>
+            {isTransformed && (
+              <button
+                type="button"
+                aria-label="Reset volcano plot view"
+                onClick={() => setTransform({ scale: 1, panX: 0, panY: 0 })}
+                className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center px-1.5 text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleDownloadPng}
+            className="min-h-[26px] inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--border-hairline)] bg-[var(--bg-panel)] hover:bg-[var(--bg-hover)] text-[var(--ink-primary)] rounded-[2px] cursor-pointer instrument-ease"
+          >
+            <Download className="w-3 h-3" />
+            Download PNG
+          </button>
+        </div>
       </div>
     </div>
   );

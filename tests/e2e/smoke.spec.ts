@@ -192,8 +192,14 @@ test.describe('Bio-Research OS Stabilization Smoke Suite', () => {
           card.ancestorHasOpacity,
           `Ancestor <g> dimmed whole card surface at ${vp.name}`
         ).toBe(false);
+        expect(card.textGroupOpacity, `Text group used low parent opacity at ${vp.name}`).toBe(1);
       }
-      expect(cardAudit.some((c) => c.textGroupOpacity < 0.6)).toBe(true);
+
+      const emptyBanner = page.getByText(/0 drifted or broken nodes/i);
+      const hasEmptyBanner = await emptyBanner.isVisible().catch(() => false);
+      if (hasEmptyBanner) {
+        await expect(emptyBanner).toContainText(/all \d+ nodes are valid/i);
+      }
 
       await filterBadge.click();
       await expect(filterBadge).toBeHidden();
@@ -311,6 +317,11 @@ test.describe('Bio-Research OS Stabilization Smoke Suite', () => {
           }
         }
       }
+
+      const pcaTickCount = await pcaSvg.locator('text').evaluateAll((nodes) =>
+        nodes.filter((n) => /^-?\d+(\.\d+)?$/.test((n.textContent ?? '').trim())).length
+      );
+      expect(pcaTickCount, `Expected numeric PC1/PC2 ticks at ${vp.name}`).toBeGreaterThanOrEqual(6);
     }
   });
 
@@ -337,15 +348,118 @@ test.describe('Bio-Research OS Stabilization Smoke Suite', () => {
     await expect(firstCell).not.toContainText('PRE-COMPUTED SNAPSHOT', { timeout: 48_000 });
 
     const finalBadgeText = await firstCell.innerText();
-    const isLiveVerified = finalBadgeText.includes('LIVE WASM · SHA-256 VERIFIED');
+    const isLiveVerified = finalBadgeText.includes('LIVE EXECUTED (SHA-256 verified)');
     const isExplicitError = finalBadgeText.includes('EXECUTION ERROR');
     expect(
       isLiveVerified || isExplicitError,
-      `Expected LIVE WASM · SHA-256 VERIFIED or EXECUTION ERROR after Run Cell, got:\n${finalBadgeText}`
+      `Expected LIVE EXECUTED (SHA-256 verified) or EXECUTION ERROR after Run Cell, got:\n${finalBadgeText}`
     ).toBe(true);
 
     if (isLiveVerified) {
       expect(finalBadgeText).toMatch(/sha:[a-f0-9]+/i);
     }
+  });
+
+  test('6. Zero horizontal page overflow at 375px, 768px, 1280px, and 1440px', async ({ page }) => {
+    const widths = [375, 768, 1280, 1440];
+    await page.goto('/', { waitUntil: 'load' });
+    await expect(
+      page.getByRole('heading', { name: 'KRAS G12C Inhibitor Resistance in NSCLC' })
+    ).toBeVisible();
+
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 900 });
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+      );
+      expect(overflow, `Horizontal overflow of ${overflow}px at width ${width}px`).toBeLessThanOrEqual(1);
+    }
+  });
+
+  test('7. Co-Pilot drawer docks below header bar and dismisses with Escape', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/', { waitUntil: 'load' });
+    await expect(page.locator('header').first()).toBeVisible();
+
+    await page.keyboard.press('Control+/');
+    const drawer = page.locator('aside[aria-label="Bio-Research Co-Pilot"]');
+    await expect(drawer).toBeVisible();
+
+    const geometry = await page.evaluate(() => {
+      const header = document.querySelector('header')?.getBoundingClientRect();
+      const panel = document
+        .querySelector('aside[aria-label="Bio-Research Co-Pilot"]')
+        ?.getBoundingClientRect();
+      return {
+        headerBottom: header?.bottom ?? 0,
+        drawerTop: panel?.top ?? 0,
+      };
+    });
+    expect(
+      geometry.drawerTop,
+      `Co-Pilot drawer overlaps header (${geometry.drawerTop} < ${geometry.headerBottom})`
+    ).toBeGreaterThanOrEqual(geometry.headerBottom - 1);
+
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+  });
+
+  test('8. Manuscript Volcano Y-axis label and semantic table markup render cleanly', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/', { waitUntil: 'load' });
+
+    const volcanoSvg = page.locator('svg[aria-label="Synchronized volcano plot"]');
+    await expect(volcanoSvg).toBeVisible();
+    await expect(volcanoSvg).toContainText(/-log10\((padj|p)\)/);
+
+    const hasCaptionAndScopes = await page.evaluate(() => {
+      const table = document.querySelector('table');
+      if (!table) return false;
+      const caption = table.querySelector('caption');
+      const colTh = table.querySelector('thead th[scope="col"]');
+      const rowTh = table.querySelector('tbody th[scope="row"]');
+      return Boolean(caption && colTh && rowTh);
+    });
+    expect(hasCaptionAndScopes).toBe(true);
+  });
+
+  test('9. Phase 8 safeguards: demo sandbox banner, format tiers, community plugin freeze, and Pyodide upgrade path', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/', { waitUntil: 'load' });
+
+    const demoBanner = page.getByTestId('demo-sandbox-banner');
+    await expect(demoBanner).toBeVisible();
+    await expect(demoBanner).toContainText('SYNTHETIC DEMO FIXTURE');
+    await expect(
+      demoBanner.getByRole('button', { name: 'Start Real Project (Upload Counts)' })
+    ).toBeVisible();
+
+    // Datasets format tiers
+    await page
+      .locator('aside[aria-label="Primary workspace navigation"] button[title="Datasets"]')
+      .click();
+    const formatTiers = page.getByTestId('dataset-format-tiers');
+    await expect(formatTiers).toBeVisible();
+    await expect(formatTiers).toContainText('Primary / Verified');
+    await expect(formatTiers).toContainText('Preview / Header-Only');
+
+    // Marketplace community plugin freeze
+    await page
+      .locator('aside[aria-label="Primary workspace navigation"] button[title="Plugins"]')
+      .click();
+    await expect(page.getByTestId('community-plugins-frozen-banner')).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Publish Custom Widget' })
+    ).toBeDisabled();
+
+    // Notebook Pyodide upgrade path doc
+    await page
+      .locator('aside[aria-label="Primary workspace navigation"] button[title="Notebook"]')
+      .click();
+    await expect(page.getByTestId('pyodide-upgrade-path')).toBeVisible();
   });
 });

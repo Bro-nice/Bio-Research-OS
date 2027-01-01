@@ -37,10 +37,15 @@ class BioEngineStaticContractTest(unittest.TestCase):
             "build_design_warnings",
             "http_exception_handler",
             "validation_exception_handler",
+            "parse_traceparent",
+            "format_traceparent",
+            "scrub_telemetry_str",
+            "render_prometheus_metrics",
+            "metrics_endpoint",
         ):
             self.assertIn(required, defined_funcs, f"Missing required symbol: {required}")
 
-        for route in ("/health", "/v1/rocrate/validate", "/v1/claims/verify", "/v1/scrna/qc", "/v1/deg/analyze"):
+        for route in ("/health", "/metrics", "/v1/rocrate/validate", "/v1/claims/verify", "/v1/scrna/qc", "/v1/deg/analyze"):
             self.assertIn(f'"{route}"', self.source, f"Missing expected route: {route}")
 
     def test_no_wildcard_cors_enabled(self) -> None:
@@ -105,6 +110,64 @@ class BioEngineStaticContractTest(unittest.TestCase):
         self.assertIn("VST", self.source)
         self.assertIn("rlog", self.source)
         self.assertIn("pca_recommendation", self.source)
+
+    def test_traceparent_scrubbing_and_prometheus_metrics(self) -> None:
+        import re
+        import secrets
+
+        wanted = {"parse_traceparent", "format_traceparent", "scrub_telemetry_str", "render_prometheus_metrics"}
+        extracted = [
+            node
+            for node in self.tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        self.assertEqual(len(extracted), 4)
+        mod = ast.Module(body=extracted, type_ignores=[])
+        trace_re = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$", re.IGNORECASE)
+        secret_re = re.compile(
+            r"(Bearer\s+[A-Za-z0-9._~+/=-]+|sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+            re.IGNORECASE,
+        )
+        metrics_store = {
+            "requests_total": {("POST", "/v1/deg/analyze", "200"): 3},
+            "request_duration_sum": 1.25,
+            "request_duration_count": 3,
+            "deg_duration_sum": 0.9,
+            "deg_duration_count": 2,
+            "deg_errors_total": 1,
+        }
+        ns: dict = {
+            "Optional": object,
+            "Tuple": tuple,
+            "re": re,
+            "secrets": secrets,
+            "_TRACEPARENT_RE": trace_re,
+            "_SECRET_VALUE_RE": secret_re,
+            "_METRICS": metrics_store,
+        }
+        exec(compile(mod, str(MAIN_PATH), "exec"), ns)
+
+        valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        tid, psid = ns["parse_traceparent"](valid_tp)
+        self.assertEqual(tid, "4bf92f3577b34da6a3ce929d0e0e4736")
+        self.assertEqual(psid, "00f067aa0ba902b7")
+        self.assertEqual(ns["format_traceparent"](tid, psid), valid_tp)
+
+        # Invalid traceparent mints fresh trace_id
+        new_tid, new_psid = ns["parse_traceparent"]("00-00000000000000000000000000000000-0000000000000000-01")
+        self.assertEqual(len(new_tid), 32)
+        self.assertIsNone(new_psid)
+
+        # PII/secret scrubbing
+        scrubbed = ns["scrub_telemetry_str"]("email alice@biotech.org Bearer secretjwt sk-1234567890")
+        self.assertNotIn("alice@biotech.org", scrubbed)
+        self.assertNotIn("secretjwt", scrubbed)
+        self.assertNotIn("sk-1234567890", scrubbed)
+
+        prom = ns["render_prometheus_metrics"]()
+        self.assertIn('bio_engine_requests_total{method="POST",path="/v1/deg/analyze",status="200"} 3', prom)
+        self.assertIn("bio_engine_deg_duration_seconds_sum 0.900000", prom)
+        self.assertIn("bio_engine_deg_errors_total 1", prom)
 
     @unittest.skipUnless(
         importlib.util.find_spec("fastapi") is not None and importlib.util.find_spec("pydantic") is not None,

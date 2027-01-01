@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Cpu, Play, Plus, Terminal } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Cpu, Play, Plus, Table2, Terminal } from 'lucide-react';
 import { truncateHashMiddle } from '../lib/format';
 import { buildPyodidePreludeDocs, type PyodideRunResponse } from '../lib/notebookKernel';
+import { PYODIDE_UPGRADE_PATH_DOC } from '../lib/phase8';
 import type { NotebookCell, ResearchProject } from '../lib/types';
+import { DataEntryTableCell } from './DataEntryTableCell';
 
 interface NotebookViewProps {
   project: ResearchProject;
   onIngestClientRun: (payload: Record<string, unknown>) => Promise<void>;
+  onTableSync?: (payload: {
+    cellId: string;
+    title: string;
+    tableData: { name: string; columns: string[]; rows: string[][]; description?: string };
+  }) => Promise<void>;
   onInspectNode: (nodeId: string) => void;
   onNavigateVisuals: () => void;
   busy: boolean;
@@ -74,6 +81,7 @@ const SNIPPET_PRESETS = [
 export function NotebookView({
   project,
   onIngestClientRun,
+  onTableSync,
   onInspectNode,
   onNavigateVisuals,
   busy,
@@ -90,13 +98,14 @@ export function NotebookView({
   const [newCellCode, setNewCellCode] = useState(SNIPPET_PRESETS[0].code);
   const [newCellSeed, setNewCellSeed] = useState(42);
   const [showNew, setShowNew] = useState(false);
+  const [localTableCells, setLocalTableCells] = useState<NotebookCell[]>([]);
 
   const workerRef = useRef<Worker | null>(null);
   const watchdogRef = useRef<number | null>(null);
   const [runningCellId, setRunningCellId] = useState<string | null>(null);
   const [runtimeMessage, setRuntimeMessage] = useState('');
   const [liveMeta, setLiveMeta] = useState<
-    Record<string, { verified: boolean; durationMs: number; memoryBytes?: number }>
+    Record<string, { verified: boolean; durationMs: number; memoryBytes?: number; ranAt: string }>
   >({});
 
   const computeBrowserSha256 = async (text: string): Promise<string> => {
@@ -182,6 +191,7 @@ export function NotebookView({
           verified: digestVerified,
           durationMs: res.durationMs,
           memoryBytes: res.memoryBytes,
+          ranAt: new Date().toISOString(),
         },
       }));
       setRunningCellId(null);
@@ -205,6 +215,8 @@ export function NotebookView({
         loggedClaims: res.loggedClaims,
         codeHash: digestVerified ? expectedDigest : res.codeHash,
         randomSeed: res.randomSeed,
+        durationMs: res.durationMs,
+        memoryBytes: res.memoryBytes,
       });
     };
 
@@ -213,6 +225,10 @@ export function NotebookView({
       worker.removeEventListener('message', handleMsg);
       cancelExecution('Execution timed out after 45s. Isolated Pyodide worker terminated.');
     }, 45_000);
+    const allCells = [
+      ...project.notebookCells,
+      ...localTableCells.filter((lc) => !project.notebookCells.some((c) => c.id === lc.id)),
+    ];
     worker.postMessage({
       id: reqId,
       code,
@@ -224,6 +240,9 @@ export function NotebookView({
         rawContent: d.rawContent,
         checksumSha256: d.checksumSha256,
       })),
+      dataTables: allCells
+        .filter((c) => c.kind === 'table_entry' && c.tableData)
+        .map((c) => c.tableData!),
       degResults: project.degResults,
     });
   };
@@ -252,14 +271,55 @@ export function NotebookView({
             Deterministic Python cells run inside an isolated WebWorker with SHA-256 code digests and automatic evidence graph logging.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowNew((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 rounded-[2px] instrument-ease whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          New Cell
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onTableSync && (
+            <button
+              type="button"
+              onClick={() => {
+                const tableNum =
+                  project.notebookCells.filter((c) => c.kind === 'table_entry').length +
+                  localTableCells.length +
+                  1;
+                const cellId = `CELL-TBL-${Date.now()}`;
+                const nextCell: NotebookCell = {
+                  id: cellId,
+                  title: `Structured Data Table ${tableNum}`,
+                  language: 'python',
+                  runtime: 'pyodide-wasm',
+                  kind: 'table_entry',
+                  code: `# Synced Data Entry Table: bio_os.get_table("sample_sheet_${tableNum}")`,
+                  randomSeed: 42,
+                  status: 'idle',
+                  stdout: '',
+                  stderr: '',
+                  tableData: {
+                    name: `sample_sheet_${tableNum}`,
+                    columns: ['sample', 'condition', 'count'],
+                    rows: [
+                      ['ctrl_1', 'control', '120'],
+                      ['ctrl_2', 'control', '134'],
+                      ['trt_1', 'treated', '412'],
+                    ],
+                    updatedAt: new Date().toISOString(),
+                  },
+                };
+                setLocalTableCells((prev) => [nextCell, ...prev]);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] rounded-[2px] instrument-ease whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Table2 className="w-3.5 h-3.5" />
+              New Data Table Cell
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowNew((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--bg-canvas)] bg-[var(--ink-primary)] hover:opacity-90 rounded-[2px] instrument-ease whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            New Cell
+          </button>
+        </div>
       </header>
 
       {runtimeMessage && (
@@ -305,6 +365,25 @@ export function NotebookView({
             {buildPyodidePreludeDocs()}
           </pre>
         </details>
+
+        <details
+          className="border-b border-[var(--border-hairline)] py-2 text-[12px]"
+          data-testid="pyodide-upgrade-path"
+        >
+          <summary className="font-mono text-[var(--ink-secondary)] cursor-pointer hover:text-[var(--ink-primary)]">
+            Pyodide Runtime &amp; Upgrade Path ({PYODIDE_UPGRADE_PATH_DOC.currentVersion})
+          </summary>
+          <div className="mt-2.5 space-y-2 bg-[var(--bg-panel)] border border-[var(--border-hairline)] p-4 rounded-[2px] text-[12px] text-[var(--ink-secondary)] leading-relaxed">
+            <p className="font-medium text-[var(--ink-primary)]">
+              {PYODIDE_UPGRADE_PATH_DOC.targetStrategy}
+            </p>
+            <ul className="list-disc pl-5 space-y-1">
+              {PYODIDE_UPGRADE_PATH_DOC.notes.map((note, i) => (
+                <li key={i}>{note}</li>
+              ))}
+            </ul>
+          </div>
+        </details>
       </section>
 
       {showNew && (
@@ -336,7 +415,7 @@ export function NotebookView({
             spellCheck={false}
             value={newCellCode}
             onChange={(e) => setNewCellCode(e.target.value)}
-            className="w-full p-4 font-mono text-[12px] leading-[1.65] bg-[var(--code-bg)] text-[var(--code-fg)] border border-[var(--border-hairline)] rounded-[2px] focus:outline-none focus:border-[var(--accent-focus)]"
+            className="dark-scrollbar w-full p-4 font-mono text-[12px] leading-[1.65] bg-[var(--code-bg)] text-[var(--code-fg)] border border-[var(--border-hairline)] rounded-[2px] focus:outline-none focus:border-[var(--accent-focus)]"
           />
           <div className="flex justify-end gap-2">
             <button
@@ -358,9 +437,25 @@ export function NotebookView({
         </form>
       )}
 
-      {/* Literary Code Cells */}
+      {/* Literary Code & Structured Data Entry Cells */}
       <div className="space-y-6 pb-8">
-        {project.notebookCells.map((cell, idx) => {
+        {[
+          ...localTableCells.filter((lc) => !project.notebookCells.some((c) => c.id === lc.id)),
+          ...project.notebookCells,
+        ].map((cell, idx) => {
+          if (cell.kind === 'table_entry' && onTableSync) {
+            return (
+              <article key={cell.id} className="border-t border-[var(--border-hairline)] pt-5 space-y-2">
+                <DataEntryTableCell
+                  cell={cell}
+                  onSync={async (payload) => {
+                    await onTableSync(payload);
+                    setLocalTableCells((prev) => prev.filter((c) => c.id !== payload.cellId));
+                  }}
+                />
+              </article>
+            );
+          }
           const draft = getDraft(cell);
           const isThisRunning = runningCellId === cell.id;
           return (
@@ -389,12 +484,29 @@ export function NotebookView({
                       className="w-16 px-2 py-0.5 bg-[var(--bg-elevated)] border border-[var(--border-hairline)] rounded-[2px] text-[var(--ink-primary)] tabular-nums"
                     />
                   </label>
+                  {cell.stale && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-mono font-medium border rounded-[2px] whitespace-nowrap"
+                      style={{
+                        color: 'var(--status-stale)',
+                        borderColor: 'var(--status-stale)',
+                        backgroundColor: 'var(--status-stale-bg)',
+                      }}
+                      title={cell.staleReason || 'Upstream data table edited since last run.'}
+                    >
+                      <AlertTriangle className="w-3 h-3" />
+                      STALE · UPSTREAM TABLE EDITED
+                    </span>
+                  )}
                   {(() => {
                     const isFixtureSnapshot = cell.status === 'ran' && !cell.codeHash;
                     const isCodeModified = Boolean(cell.codeHash) && draft.code !== cell.code;
                     const isLiveVerified =
                       cell.status === 'ran' && Boolean(cell.codeHash) && draft.code === cell.code;
                     const meta = liveMeta[cell.id];
+                    const durationMs = meta?.durationMs ?? cell.lastDurationMs;
+                    const memoryBytes = meta?.memoryBytes ?? cell.lastMemoryBytes;
+                    const ranAt = meta?.ranAt ?? cell.lastRunAt;
 
                     if (isFixtureSnapshot) {
                       return (
@@ -427,6 +539,12 @@ export function NotebookView({
                       );
                     }
                     if (isLiveVerified) {
+                      const memMb =
+                        typeof memoryBytes === 'number' && memoryBytes > 0
+                          ? ` · ${(memoryBytes / (1024 * 1024)).toFixed(1)} MB`
+                          : '';
+                      const dur = typeof durationMs === 'number' ? ` · ${durationMs}ms` : '';
+                      const ts = ranAt ? ` · ${new Date(ranAt).toLocaleTimeString()}` : '';
                       return (
                         <span
                           className="px-2 py-0.5 text-[10.5px] font-mono font-medium border rounded-[2px] whitespace-nowrap"
@@ -437,8 +555,7 @@ export function NotebookView({
                           }}
                           title={`Live Pyodide WASM execution · SHA-256: ${cell.codeHash}`}
                         >
-                          LIVE WASM · SHA-256 VERIFIED
-                          {meta ? ` (${meta.durationMs}ms)` : ''}
+                          LIVE EXECUTED (SHA-256 verified){dur}{memMb}{ts}
                         </span>
                       );
                     }
@@ -496,7 +613,7 @@ export function NotebookView({
                   spellCheck={false}
                   value={draft.code}
                   onChange={(e) => updateDraft(cell.id, 'code', e.target.value, cell)}
-                  className="w-full font-mono text-[12px] leading-[1.65] bg-transparent text-[var(--code-fg)] focus:outline-none resize-y"
+                  className="dark-scrollbar w-full font-mono text-[12px] leading-[1.65] bg-transparent text-[var(--code-fg)] focus:outline-none resize-y"
                 />
               </div>
 
@@ -530,10 +647,13 @@ export function NotebookView({
                   {cell.table && (
                     <div className="overflow-x-auto">
                       <table className="w-full text-left border-collapse text-[12px]">
+                        <caption className="sr-only">
+                          Execution output table for {cell.title}
+                        </caption>
                         <thead>
                           <tr className="border-b border-[var(--border-strong)] text-[var(--ink-muted)]">
                             {cell.table.columns.map((col) => (
-                              <th key={col} className="py-1.5 pr-4 font-medium">
+                              <th key={col} scope="col" className="py-1.5 pr-4 font-medium">
                                 {col}
                               </th>
                             ))}
@@ -542,11 +662,21 @@ export function NotebookView({
                         <tbody className="divide-y divide-[var(--border-hairline)] font-mono tabular-nums">
                           {cell.table.rows.map((row, rIdx) => (
                             <tr key={rIdx} className="hover:bg-[var(--bg-hover)] instrument-ease">
-                              {row.map((val, cIdx) => (
-                                <td key={cIdx} className="py-1.5 pr-4 text-[var(--ink-primary)] whitespace-nowrap">
-                                  {String(val)}
-                                </td>
-                              ))}
+                              {row.map((val, cIdx) =>
+                                cIdx === 0 ? (
+                                  <th
+                                    key={cIdx}
+                                    scope="row"
+                                    className="py-1.5 pr-4 font-normal text-left text-[var(--ink-primary)] whitespace-nowrap"
+                                  >
+                                    {String(val)}
+                                  </th>
+                                ) : (
+                                  <td key={cIdx} className="py-1.5 pr-4 text-[var(--ink-primary)] whitespace-nowrap">
+                                    {String(val)}
+                                  </td>
+                                )
+                              )}
                             </tr>
                           ))}
                         </tbody>

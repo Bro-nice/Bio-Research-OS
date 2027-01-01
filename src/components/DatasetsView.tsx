@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, Search, Upload, X } from 'lucide-react';
 import { BIO_CONNECTORS } from '../lib/bioConnectors';
 import { formatBytes, formatShortTime, truncateHashMiddle } from '../lib/format';
+import { DATA_FORMAT_TIERS } from '../lib/phase8';
 import type { BioConnectorResponse, BioConnectorSource, ResearchProject } from '../lib/types';
 import { GoogleDrivePanel } from './GoogleDrivePanel';
 
@@ -18,7 +19,8 @@ interface DatasetsViewProps {
   onNotify?: (msg: string) => void;
 }
 
-const SUPPORTED_FORMATS = ['FASTQ', 'FASTA', 'BAM/SAM', 'VCF', 'GFF/GTF', 'BED', 'CSV/TSV', 'H5AD', 'PDB'];
+const PRIMARY_FORMATS = DATA_FORMAT_TIERS.filter((f) => f.tier === 'primary');
+const PREVIEW_FORMATS = DATA_FORMAT_TIERS.filter((f) => f.tier === 'preview');
 const ACCEPTED_EXTENSIONS = '.fastq,.fq,.fasta,.fa,.csv,.tsv,.vcf,.bed,.gff,.gff3,.gtf,.sam,.bam,.h5ad,.pdb,.json';
 const BINARY_EXTENSIONS = new Set(['bam', 'h5ad']);
 
@@ -222,17 +224,37 @@ export function DatasetsView({
             Datasets Manifest
           </h1>
           <p className="text-[13px] text-[var(--ink-muted)]">
-            Immutable raw files checksummed with SHA-256 at ingest. Supported formats:
+            Immutable raw files checksummed with SHA-256 at ingest.
           </p>
-          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-            {SUPPORTED_FORMATS.map((fmt) => (
-              <span
-                key={fmt}
-                className="font-mono text-[11px] px-1.5 py-0.5 border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--ink-secondary)] rounded-[2px]"
-              >
-                {fmt}
+          <div className="space-y-1.5 pt-0.5" data-testid="dataset-format-tiers">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-emerald-700 dark:text-emerald-400 mr-1">
+                Primary / Verified:
               </span>
-            ))}
+              {PRIMARY_FORMATS.map((fmt) => (
+                <span
+                  key={fmt.id}
+                  title={fmt.note}
+                  className="font-mono text-[11px] px-1.5 py-0.5 border border-emerald-600/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 rounded-[2px]"
+                >
+                  {fmt.label}
+                </span>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--ink-muted)] mr-1">
+                Preview / Header-Only:
+              </span>
+              {PREVIEW_FORMATS.map((fmt) => (
+                <span
+                  key={fmt.id}
+                  title={fmt.note}
+                  className="font-mono text-[11px] px-1.5 py-0.5 border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--ink-muted)] rounded-[2px]"
+                >
+                  {fmt.label}
+                </span>
+              ))}
+            </div>
           </div>
         </div>
         <button

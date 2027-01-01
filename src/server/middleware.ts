@@ -271,4 +271,42 @@ export const CopilotChatSchema = z.object({
   projectId: z.string().trim().min(1).max(80),
   prompt: z.string().trim().min(1).max(8000),
   mode: z.enum(['interpret', 'critique', 'next_experiment', 'compare_literature']).optional(),
+  tier: z.enum(['fast', 'interactive', 'deep']).optional(),
+  explicitDeepTrigger: z.boolean().optional(),
+  untrustedAttachment: z
+    .object({
+      source: z.enum(['fastq_header', 'csv_excerpt', 'pubmed_abstract', 'pasted_note']),
+      content: z.string().max(24_000),
+    })
+    .optional(),
 });
+
+export const HarnessProposeSchema = z.object({
+  proposal: z.record(z.string(), z.unknown()),
+});
+
+export const CreateShareSnapshotSchema = z.object({
+  includeRawReads: z.boolean().optional(),
+});
+
+export const NotebookTableSyncSchema = z.object({
+  cellId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9_-]+$/, 'cellId may only contain alphanumeric, underscore, or hyphen.'),
+  title: z.string().trim().min(1).max(120),
+  tableData: z.object({
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .regex(/^[a-zA-Z0-9_.-]+$/, 'Table name must be a safe identifier.'),
+    columns: z.array(z.string().trim().min(1).max(80)).min(1).max(60),
+    rows: z.array(z.array(z.string().max(200)).max(60)).max(2000),
+    description: z.string().trim().max(300).optional(),
+  }),
+});
+

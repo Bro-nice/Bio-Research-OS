@@ -17,6 +17,7 @@
 :root,
 [data-theme="vellum"] {
   color-scheme: light;
+  --topbar-height: 48px;
   --bg-canvas: #ffffff;
   --bg-panel: #f6f7f9;
   --bg-elevated: #ffffff;
@@ -25,7 +26,7 @@
   --border-strong: #cdd3dd;
   --ink-primary: #0f172a;
   --ink-secondary: #334155;
-  --ink-muted: #64748b;
+  --ink-muted: #526071;
 
   /* Calibrated semantic accents — strictly paired with explicit text labels */
   --status-valid: #047857;
@@ -38,8 +39,8 @@
   --accent-focus-bg: #1d4ed810;
 
   /* Neutral plot & code surfaces */
-  --chart-neutral: #94a3b8;
-  --chart-grid: rgba(15, 23, 42, 0.06);
+  --chart-neutral: #64748b;
+  --chart-grid: rgba(15, 23, 42, 0.08);
   --dot-grid-color: rgba(15, 23, 42, 0.14);
   --code-bg: #0f172a;
   --code-fg: #e2e8f0;
@@ -56,7 +57,7 @@
   --border-strong: #323e52;
   --ink-primary: #f1f5f9;
   --ink-secondary: #cbd5e1;
-  --ink-muted: #8292a8;
+  --ink-muted: #94a3b8;
 
   /* Calibrated dark-mode phosphor accents */
   --status-valid: #34d399;
@@ -69,8 +70,8 @@
   --accent-focus-bg: #60a5fa18;
 
   /* Neutral plot & code surfaces */
-  --chart-neutral: #64748b;
-  --chart-grid: rgba(241, 245, 249, 0.07);
+  --chart-neutral: #7b8fa8;
+  --chart-grid: rgba(241, 245, 249, 0.08);
   --dot-grid-color: rgba(241, 245, 249, 0.13);
   --code-bg: #070a0f;
   --code-fg: #e2e8f0;
@@ -89,6 +90,7 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     letter-spacing: -0.005em;
+    scroll-padding-top: calc(var(--topbar-height) + 12px);
   }
 
   [data-theme="graphite"] body {
@@ -215,6 +217,36 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--ink-muted);
+}
+
+/* Dark surface scrollbar for code editors & monospace logs (prevents white track in light mode) */
+.dark-scrollbar {
+  color-scheme: dark;
+  scrollbar-width: thin;
+  scrollbar-color: #475569 var(--code-bg);
+}
+
+.dark-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.dark-scrollbar::-webkit-scrollbar-track {
+  background: var(--code-bg);
+}
+
+.dark-scrollbar::-webkit-scrollbar-thumb {
+  background: #475569;
+  border-radius: 3px;
+  border: 1px solid var(--code-bg);
+}
+
+.dark-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #64748b;
+}
+
+.dark-scrollbar::-webkit-scrollbar-corner {
+  background: var(--code-bg);
 }
 
 @keyframes skeleton-pulse {

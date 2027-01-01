@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import type { Response } from 'express';
 import { Queue, Worker, type Job as BullJob } from 'bullmq';
 import IORedis from 'ioredis';
-import { logger } from './logger';
+import { formatTraceparent, logger, parseTraceparent, startSpan } from './logger';
+import { metrics } from './metrics';
 
 export type BioJobKind = 'pydeseq2_deg' | 'scanpy_qc' | 'welch_scipy';
 export type BioJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -67,6 +68,7 @@ export interface BioJobRecord {
   result?: unknown;
   error?: string;
   errorDetail?: StructuredBioEngineError;
+  traceparent?: string;
 }
 
 export interface BioJobExecutorContext {
@@ -96,6 +98,7 @@ interface BullQueueJobData {
   projectId: string;
   kind: BioJobKind;
   payload: Record<string, unknown>;
+  traceparent?: string;
 }
 
 export function validateRedisUrl(rawUrl: string): string {
@@ -343,6 +346,14 @@ export class BioEngineJobQueue {
     };
   }
 
+  getStatusCounts(): { queued: number; running: number; completed: number; failed: number; cancelled: number } {
+    const counts = { queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0 };
+    for (const j of this.jobs.values()) {
+      counts[j.status] += 1;
+    }
+    return counts;
+  }
+
   enqueue(input: {
     projectId: string;
     actorId: string;
@@ -351,6 +362,7 @@ export class BioEngineJobQueue {
     idempotencyKey?: string;
     maxAttempts?: number;
     timeoutMs?: number;
+    traceparent?: string;
   }): { job: BioJobRecord; deduplicated: boolean } {
     if (this.closed) {
       throw new Error('Job queue is shutting down.');
@@ -395,6 +407,7 @@ export class BioEngineJobQueue {
       timeoutMs: Math.max(200, Math.min(600_000, input.timeoutMs ?? this.defaultTimeoutMs)),
       createdAt: now,
       updatedAt: now,
+      traceparent: input.traceparent,
     };
 
     this.jobs.set(job.id, job);
@@ -412,7 +425,13 @@ export class BioEngineJobQueue {
       void this.bullQueue
         .add(
           job.kind,
-          { jobId: job.id, projectId: job.projectId, kind: job.kind, payload: input.payload },
+          {
+            jobId: job.id,
+            projectId: job.projectId,
+            kind: job.kind,
+            payload: input.payload,
+            traceparent: input.traceparent,
+          },
           {
             jobId: bullId,
             attempts: job.maxAttempts,
@@ -569,6 +588,7 @@ export class BioEngineJobQueue {
     job.message = `Failed after ${Math.max(1, job.attempts)} attempt(s): ${errMsg}`;
     job.completedAt = new Date().toISOString();
     job.updatedAt = job.completedAt;
+    metrics.jobsTotal.inc({ kind: job.kind, status: 'failed' });
     this.abortControllers.delete(job.id);
     this.emit(job);
   }
@@ -609,23 +629,49 @@ export class BioEngineJobQueue {
 
     job.attempts += 1;
     job.status = 'running';
-    job.startedAt = job.startedAt ?? new Date().toISOString();
-    job.updatedAt = new Date().toISOString();
+    const isFirstStart = !job.startedAt;
+    const nowIso = new Date().toISOString();
+    job.startedAt = job.startedAt ?? nowIso;
+    job.updatedAt = nowIso;
     job.message = `Running attempt ${job.attempts}/${job.maxAttempts}…`;
     job.progress = Math.max(5, job.progress);
     this.emit(job);
 
+    if (isFirstStart) {
+      const waitSeconds = Math.max(0, (Date.parse(job.startedAt) - Date.parse(job.createdAt)) / 1000);
+      metrics.queueWaitSeconds.observe({ kind: job.kind, mode: this.mode }, waitSeconds);
+    }
+
+    const parentCtx = job.traceparent ? parseTraceparent(job.traceparent) : undefined;
+    const span = startSpan(`bio_queue.execute ${job.kind}`, parentCtx);
+    span.setAttribute('bio.job_id', job.id);
+    span.setAttribute('bio.job_kind', job.kind);
+    span.setAttribute('bio.queue_mode', this.mode);
+    span.setAttribute('bio.attempt', job.attempts);
+    const attemptStartMs = performance.now();
+
     try {
-      const result = await this.executor(job, {
-        signal: linked.signal,
-        reportProgress: (pct, message) => {
-          void onProgress(pct, message);
-        },
-      });
+      const result = await this.executor(
+        { ...job, traceparent: formatTraceparent(span.traceId, span.spanId) },
+        {
+          signal: linked.signal,
+          reportProgress: (pct, message) => {
+            void onProgress(pct, message);
+          },
+        }
+      );
 
       if (controller.signal.aborted || this.jobs.get(job.id)?.status === 'cancelled') {
+        metrics.jobsTotal.inc({ kind: job.kind, status: 'cancelled' });
+        span.end('ok', 'cancelled');
         return { cancelled: true };
       }
+
+      const durationSec = Math.max(0, (performance.now() - attemptStartMs) / 1000);
+      metrics.jobDurationSeconds.observe({ kind: job.kind, status: 'completed' }, durationSec);
+      metrics.jobsTotal.inc({ kind: job.kind, status: 'completed' });
+      span.setAttribute('bio.duration_ms', Math.round(durationSec * 1000));
+      span.end('ok');
 
       job.status = 'completed';
       job.progress = 100;
@@ -636,6 +682,9 @@ export class BioEngineJobQueue {
       this.emit(job);
       return result;
     } catch (err) {
+      const durationSec = Math.max(0, (performance.now() - attemptStartMs) / 1000);
+      metrics.jobDurationSeconds.observe({ kind: job.kind, status: 'failed' }, durationSec);
+      span.end('error', err instanceof Error ? err.message : String(err));
       if (controller.signal.aborted || this.jobs.get(job.id)?.status === 'cancelled') {
         return { cancelled: true };
       }
@@ -698,7 +747,13 @@ export async function invokeBioEngineHttp(
   endpointPath: string,
   body: Record<string, unknown>,
   signal: AbortSignal,
-  options?: { timeoutMs?: number; requestId?: string; baseUrl?: string; token?: string }
+  options?: {
+    timeoutMs?: number;
+    requestId?: string;
+    baseUrl?: string;
+    token?: string;
+    traceparent?: string;
+  }
 ): Promise<unknown> {
   const baseUrl = (options?.baseUrl || process.env.BIO_ENGINE_URL || 'http://127.0.0.1:8000').replace(
     /\/+$/,
@@ -708,6 +763,7 @@ export async function invokeBioEngineHttp(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (options?.requestId) headers['X-Request-Id'] = options.requestId;
+  if (options?.traceparent) headers.traceparent = options.traceparent;
 
   const linked = options?.timeoutMs
     ? linkAbortSignals(signal, options.timeoutMs)

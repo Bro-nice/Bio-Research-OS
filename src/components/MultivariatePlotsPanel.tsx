@@ -80,8 +80,10 @@ export function MultivariatePlotsPanel({
     const plotW = w - padL - padR;
     const plotH = h - padT - padB;
     const xs = degRows.map((d) => Math.log10(Math.max(0, d.baseMean) + 1));
-    const minX = 0;
-    const maxX = Math.max(3, Math.ceil(Math.max(...xs, 2.5) * 1.05));
+    const dataMinX = xs.length > 0 ? Math.min(...xs) : 0;
+    const dataMaxX = xs.length > 0 ? Math.max(...xs) : 3;
+    const minX = xs.length > 0 ? Math.max(0, Math.floor((dataMinX - 0.12) * 4) / 4) : 0;
+    const maxX = Math.max(minX + 0.5, Math.ceil((dataMaxX + 0.12) * 4) / 4);
     const maxAbsY = Math.max(
       2.5,
       Math.ceil(Math.max(...degRows.map((d) => Math.abs(d.log2FoldChange)), 2) * 1.15)
@@ -92,23 +94,38 @@ export function MultivariatePlotsPanel({
     const yStep = maxAbsY > 5 ? 2 : 1;
     for (let t = -Math.floor(maxAbsY); t <= Math.floor(maxAbsY); t += yStep) yTicks.push(t);
     const xTicks: number[] = [];
-    for (let t = 0; t <= Math.floor(maxX); t += 1) xTicks.push(t);
-    return { w, h, padL, padR, padT, padB, plotW, plotH, maxX, maxAbsY, sx, sy, yTicks, xTicks };
+    const spanX = maxX - minX;
+    const tickCount = 5;
+    for (let i = 0; i < tickCount; i += 1) {
+      xTicks.push(Number((minX + (spanX * i) / (tickCount - 1)).toFixed(2)));
+    }
+    return { w, h, padL, padR, padT, padB, plotW, plotH, minX, maxX, maxAbsY, sx, sy, yTicks, xTicks };
   }, [degRows]);
 
   const pcaGeom = useMemo(() => {
     const w = 520;
     const h = 290;
-    const padL = 54;
+    const padL = 58;
     const padR = 24;
     const padT = 18;
-    const padB = 42;
+    const padB = 48;
     const plotW = w - padL - padR;
     const plotH = h - padT - padB;
     const maxAbsX = Math.max(1, ...pca.points.map((p) => Math.abs(p.pc1))) * 1.38;
     const maxAbsY = Math.max(1, ...pca.points.map((p) => Math.abs(p.pc2))) * 1.38;
     const sx = (v: number) => padL + ((v + maxAbsX) / (2 * maxAbsX)) * plotW;
     const sy = (v: number) => padT + plotH - ((v + maxAbsY) / (2 * maxAbsY)) * plotH;
+    const niceHalf = (maxVal: number) => {
+      const target = maxVal * 0.65;
+      const mag = Math.pow(10, Math.floor(Math.log10(Math.max(0.1, target))));
+      const norm = target / mag;
+      const step = norm >= 5 ? 5 : norm >= 2 ? 2 : 1;
+      return Number((step * mag).toFixed(2));
+    };
+    const xStep = niceHalf(maxAbsX);
+    const yStep = niceHalf(maxAbsY);
+    const xTicks = [-xStep, 0, xStep];
+    const yTicks = [-yStep, 0, yStep];
     const labels = computePcaLabelLayout(
       pca.points.map((pt) => ({
         id: pt.id,
@@ -124,7 +141,7 @@ export function MultivariatePlotsPanel({
       },
       6.5
     );
-    return { w, h, padL, padR, padT, padB, plotW, plotH, maxAbsX, maxAbsY, sx, sy, labels };
+    return { w, h, padL, padR, padT, padB, plotW, plotH, maxAbsX, maxAbsY, xTicks, yTicks, sx, sy, labels };
   }, [pca.points]);
 
   if (degRows.length === 0) {
@@ -206,7 +223,7 @@ export function MultivariatePlotsPanel({
                     fontFamily="JetBrains Mono, monospace"
                     fontSize={10.5}
                   >
-                    {t}
+                    {Number.isInteger(t) ? t : t.toFixed(1)}
                   </text>
                 </g>
               ))}
@@ -340,6 +357,48 @@ export function MultivariatePlotsPanel({
                   stroke="var(--border-strong)"
                   strokeDasharray="3 3"
                 />
+                {pcaGeom.xTicks.map((t) => (
+                  <g key={`xt-${t}`}>
+                    <line
+                      x1={pcaGeom.sx(t)}
+                      x2={pcaGeom.sx(t)}
+                      y1={pcaGeom.padT + pcaGeom.plotH}
+                      y2={pcaGeom.padT + pcaGeom.plotH + 4}
+                      stroke="var(--border-strong)"
+                    />
+                    <text
+                      x={pcaGeom.sx(t)}
+                      y={pcaGeom.padT + pcaGeom.plotH + 16}
+                      textAnchor="middle"
+                      fill="var(--ink-muted)"
+                      fontFamily="JetBrains Mono, monospace"
+                      fontSize={10.5}
+                    >
+                      {t === 0 ? '0' : Number.isInteger(t) ? t : t.toFixed(1)}
+                    </text>
+                  </g>
+                ))}
+                {pcaGeom.yTicks.map((t) => (
+                  <g key={`yt-${t}`}>
+                    <line
+                      x1={pcaGeom.padL - 4}
+                      x2={pcaGeom.padL}
+                      y1={pcaGeom.sy(t)}
+                      y2={pcaGeom.sy(t)}
+                      stroke="var(--border-strong)"
+                    />
+                    <text
+                      x={pcaGeom.padL - 8}
+                      y={pcaGeom.sy(t) + 3.5}
+                      textAnchor="end"
+                      fill="var(--ink-muted)"
+                      fontFamily="JetBrains Mono, monospace"
+                      fontSize={10.5}
+                    >
+                      {t === 0 ? '0' : Number.isInteger(t) ? t : t.toFixed(1)}
+                    </text>
+                  </g>
+                ))}
                 <rect
                   x={pcaGeom.padL}
                   y={pcaGeom.padT}
@@ -436,7 +495,7 @@ export function MultivariatePlotsPanel({
 
                 <text
                   x={pcaGeom.padL + pcaGeom.plotW / 2}
-                  y={pcaGeom.h - 8}
+                  y={pcaGeom.h - 6}
                   textAnchor="middle"
                   fill="var(--ink-secondary)"
                   fontFamily="Inter, sans-serif"
@@ -445,7 +504,7 @@ export function MultivariatePlotsPanel({
                   PC1 ({pca.pc1VariancePct.toFixed(1)}% variance)
                 </text>
                 <text
-                  transform={`translate(16, ${pcaGeom.padT + pcaGeom.plotH / 2}) rotate(-90)`}
+                  transform={`translate(15, ${pcaGeom.padT + pcaGeom.plotH / 2}) rotate(-90)`}
                   textAnchor="middle"
                   fill="var(--ink-secondary)"
                   fontFamily="Inter, sans-serif"
@@ -497,21 +556,24 @@ export function MultivariatePlotsPanel({
 
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-[11.5px] font-mono">
+              <caption className="sr-only">
+                Standardized log2(CPM + 1) row z-score heatmap across active replicates
+              </caption>
               <thead>
                 <tr>
-                  <th className="text-left py-1 pr-2 font-medium text-[var(--ink-muted)]">Gene</th>
+                  <th scope="col" className="text-left py-1 pr-2 font-medium text-[var(--ink-muted)]">Gene</th>
                   {heatmap.sampleIds.map((sid) => (
-                    <th key={sid} className="text-center py-1 px-0.5 font-normal text-[var(--ink-muted)] whitespace-nowrap">
+                    <th key={sid} scope="col" className="text-center py-1 px-0.5 font-normal text-[var(--ink-muted)] whitespace-nowrap">
                       {sid}
                     </th>
                   ))}
-                  <th className="text-right py-1 pl-2 font-normal text-[var(--ink-muted)]">log2FC</th>
+                  <th scope="col" className="text-right py-1 pl-2 font-normal text-[var(--ink-muted)]">log2FC</th>
                 </tr>
               </thead>
               <tbody>
                 {heatmap.rows.map((row) => (
                   <tr key={row.gene}>
-                    <td className="py-0.5 pr-2 whitespace-nowrap">
+                    <th scope="row" className="py-0.5 pr-2 text-left font-normal whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => onInspectGene(row.gene)}
@@ -521,7 +583,7 @@ export function MultivariatePlotsPanel({
                       >
                         {row.gene}
                       </button>
-                    </td>
+                    </th>
                     {row.zScores.map((z, idx) => (
                       <td key={`${row.gene}-${heatmap.sampleIds[idx]}`} className="p-0.5">
                         <div
@@ -578,11 +640,14 @@ export function MultivariatePlotsPanel({
 
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-[11.5px] font-mono tabular-nums">
+              <caption className="sr-only">
+                Pairwise sample Pearson correlation matrix on log2(CPM + 1)
+              </caption>
               <thead>
                 <tr>
-                  <th className="py-1 pr-2 text-left text-[var(--ink-muted)] font-normal">Sample</th>
+                  <th scope="col" className="py-1 pr-2 text-left text-[var(--ink-muted)] font-normal">Sample</th>
                   {corr.sampleIds.map((sid) => (
-                    <th key={sid} className="py-1 px-0.5 text-center text-[var(--ink-muted)] font-normal whitespace-nowrap">
+                    <th key={sid} scope="col" className="py-1 px-0.5 text-center text-[var(--ink-muted)] font-normal whitespace-nowrap">
                       {sid}
                     </th>
                   ))}
@@ -591,9 +656,9 @@ export function MultivariatePlotsPanel({
               <tbody>
                 {corr.sampleIds.map((rowId, i) => (
                   <tr key={rowId}>
-                    <td className="py-1 pr-2 text-[var(--ink-primary)] font-medium whitespace-nowrap">
+                    <th scope="row" className="py-1 pr-2 text-left text-[var(--ink-primary)] font-medium whitespace-nowrap">
                       {rowId}
-                    </td>
+                    </th>
                     {corr.matrix[i].map((rVal, j) => (
                       <td key={`${rowId}-${corr.sampleIds[j]}`} className="p-0.5">
                         <div

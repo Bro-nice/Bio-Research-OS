@@ -1,6 +1,7 @@
 import type {
   ClaimAssertion,
   DifferentialExpressionRow,
+  NotebookDataTable,
   NotebookOutputTable,
 } from './types';
 
@@ -29,6 +30,7 @@ export interface PyodideRunRequest {
   code: string;
   randomSeed: number;
   datasets: PyodideDatasetPayload[];
+  dataTables?: NotebookDataTable[];
   degResults: DifferentialExpressionRow[];
 }
 
@@ -53,6 +55,8 @@ export function buildPyodidePreludeDocs(): string {
   return [
     '# Available bindings inside Pyodide CPython WASM (v0.27.3):',
     '#   bio_os.get_dataset("DS-002")         -> pandas.DataFrame (CSV/TSV) or raw text',
+    '#   bio_os.get_table("sample_sheet")     -> pandas.DataFrame from Data Entry Table Cell',
+    '#   bio_os.list_tables()                 -> list of synced table names and row/col counts',
     '#   bio_os.get_deg_table()               -> pandas.DataFrame of current Welch/Wilcoxon rows',
     '#   bio_os.list_datasets()               -> list of dataset IDs, formats, and SHA-256 hashes',
     '#   bio_os.emit_table(df, max_rows=20)   -> renders interactive table output below cell',

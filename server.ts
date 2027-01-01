@@ -2,7 +2,11 @@ import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { GoogleGenAI } from '@google/genai';
+import {
+  bindResponseArtifacts,
+  guardDirectAiMutation,
+  validateHarnessProposal,
+} from './src/lib/aiHarness';
 import {
   REFERENCE_TRANSCRIPTOME,
   parseCountMatrixCsv,
@@ -18,16 +22,20 @@ import {
   propagateInvalidation,
 } from './src/lib/invalidationEngine';
 import {
+  UNTRUSTED_DATA_POSTAMBLE,
   canDeleteNode,
+  detectPromptInjection,
   executeGraphQuery,
   stripPiiForExternalApi,
   verifyGeneratedClaims,
+  wrapUntrustedData,
 } from './src/lib/provenance';
 import { selectProjectStats } from './src/lib/selectors';
 import { createSeedProjects } from './src/lib/seedData';
 import { createAsyncRepository, type AsyncProjectRepository, type StoredUser } from './src/server/repository';
 import { resolveBuildProvenance } from './src/server/buildProvenance';
-import { logger, tracingAndLoggingMiddleware } from './src/server/logger';
+import { formatTraceparent, logger, tracingAndLoggingMiddleware, type TracedRequest } from './src/server/logger';
+import { metrics } from './src/server/metrics';
 import {
   ApiKeyCreateSchema,
   AuthDemoSchema,
@@ -37,7 +45,10 @@ import {
   CopilotChatSchema,
   ConfirmUploadSchema,
   CreateProjectSchema,
+  CreateShareSnapshotSchema,
   EnqueueJobSchema,
+  HarnessProposeSchema,
+  NotebookTableSyncSchema,
   PresignDownloadSchema,
   PresignUploadSchema,
   SlidingWindowRateLimiter,
@@ -47,6 +58,19 @@ import {
   createRateLimitMiddleware,
   validateBody,
 } from './src/server/middleware';
+import {
+  buildSanitizedShareSnapshot,
+  isCommunityPluginsAllowed,
+  propagateClaimStaleFromTable,
+  propagateDataTableStale,
+} from './src/lib/phase8';
+import { ShareSnapshotStore } from './src/server/shareSnapshotStore';
+import {
+  DeepTierGuardError,
+  LlmRouter,
+  TokenBudgetExceededError,
+  warnIfFreeTierInProd,
+} from './src/server/llmRouter';
 import {
   BioEngineJobQueue,
   JobQueueCapacityError,
@@ -108,8 +132,9 @@ function resolveServerPort(): number {
 const PORT = resolveServerPort();
 const DATA_DIR = path.resolve(process.cwd(), process.env.BIO_DATA_DIR?.trim() || '.data');
 
-// Read GEMINI_MODEL from env with GA fallback (zero hardcoded non-standard model IDs)
-const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+const llmRouter = new LlmRouter();
+warnIfFreeTierInProd(process.env);
+const GEMINI_MODEL = llmRouter.resolveModelForTier('interactive');
 const BUILD_PROVENANCE = resolveBuildProvenance();
 
 // Prefer an explicit SESSION_SECRET (>= 16 chars); fall back to a CSPRNG per-boot secret so containers stay healthy
@@ -131,33 +156,6 @@ function resolveSessionSecret(): string {
 }
 
 const SESSION_SECRET = resolveSessionSecret();
-
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
-
-async function callGeminiWithRetry(
-  params: { model: string; system_instruction: string; input: string; store: false },
-  maxRetries = 2
-) {
-  let attempt = 0;
-  let lastError: unknown;
-  while (attempt <= maxRetries) {
-    try {
-      return await ai.interactions.create(params);
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const retryable = /\b(429|500|502|503|504|rate limit|timeout|ECONNRESET)\b/i.test(msg);
-      if (!retryable || attempt === maxRetries) break;
-      const delayMs = 350 * Math.pow(2, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      attempt += 1;
-    }
-  }
-  throw lastError;
-}
 
 function sha256(content: string): string {
   return crypto.createHash('sha256').update(content).digest('hex');
@@ -230,6 +228,7 @@ function verifyToken(token: string): AuthUser | null {
 let repo: AsyncProjectRepository;
 const apiKeyStore = new ApiKeyStore(DATA_DIR, { isProduction: IS_PROD });
 const auditLog = new ImmutableAuditLogStore(DATA_DIR);
+const shareSnapshots = new ShareSnapshotStore(DATA_DIR);
 
 // Decoupled background compute job queue targeting FastAPI bio-engine (PyDESeq2 / Scanpy)
 const jobQueue = new BioEngineJobQueue(async (job, ctx) => {
@@ -239,6 +238,7 @@ const jobQueue = new BioEngineJobQueue(async (job, ctx) => {
   const result = await invokeBioEngineHttp(endpoint, payload, ctx.signal, {
     timeoutMs: job.timeoutMs,
     requestId: job.id,
+    traceparent: job.traceparent,
   });
   ctx.reportProgress(90, 'Validating bio-engine output…');
   return result;
@@ -400,6 +400,7 @@ app.use(express.json({ limit: '6mb' }));
 const apiRateLimiter = new SlidingWindowRateLimiter(180, 60_000);
 const authRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
 const copilotRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
+const publicSnapshotRateLimiter = new SlidingWindowRateLimiter(60, 60_000);
 app.use('/api', createRateLimitMiddleware(apiRateLimiter, 'api'));
 
 // Security headers suitable for AI Studio iframe preview
@@ -424,7 +425,14 @@ function buildHealthPayload() {
     geminiModel: GEMINI_MODEL,
     geminiModelConfigured: Boolean(GEMINI_MODEL),
     geminiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    geminiTier: llmRouter.config.geminiTier,
+    llmTiers: {
+      fast: llmRouter.config.fast,
+      interactive: llmRouter.config.interactive,
+      deep: llmRouter.config.deep,
+    },
     googleOAuthConfigured: true,
+    allowCommunityPlugins: isCommunityPluginsAllowed(process.env),
     auditChainValid: auditCheck.valid,
     auditEntries: auditCheck.totalEntries,
     nodeEnv: process.env.NODE_ENV || 'development',
@@ -437,6 +445,41 @@ app.get('/health', (_req, res) => {
 
 app.get('/api/health', (_req, res) => {
   res.json(buildHealthPayload());
+});
+
+app.get('/api/config/features', (_req, res) => {
+  res.json({
+    allowCommunityPlugins: isCommunityPluginsAllowed(process.env),
+    pyodideVersion: '0.27.3',
+  });
+});
+
+// Prometheus v0.0.4 scrape endpoint (optional METRICS_TOKEN Bearer guard in production)
+app.get('/metrics', (req, res) => {
+  const configuredToken = (process.env.METRICS_TOKEN ?? '').trim();
+  if (configuredToken) {
+    const authHeader = req.headers.authorization || '';
+    const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const a = Buffer.from(provided);
+    const b = Buffer.from(configuredToken);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).setHeader('Content-Type', 'text/plain').send('Unauthorized\n');
+      return;
+    }
+  }
+  const counts = jobQueue.getStatusCounts();
+  const qMode = jobQueue.getMode();
+  metrics.queueActiveJobs.set({ mode: qMode, status: 'queued' }, counts.queued);
+  metrics.queueActiveJobs.set({ mode: qMode, status: 'running' }, counts.running);
+  if (repo?.getPoolStats) {
+    const pool = repo.getPoolStats();
+    metrics.pgPoolConnections.set({ state: 'total' }, pool.total);
+    metrics.pgPoolConnections.set({ state: 'idle' }, pool.idle);
+    metrics.pgPoolConnections.set({ state: 'waiting' }, pool.waiting);
+  }
+  res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(metrics.renderPrometheus());
 });
 
 app.get('/api/ready', async (_req, res) => {
@@ -535,9 +578,11 @@ app.delete('/api/api-keys/:id', requireAuth, (req: AuthedRequest, res) => {
 // ---- READ-ONLY BIOLOGICAL DATA CONNECTORS ----
 const ALLOWED_CONNECTOR_SOURCES = new Set<BioConnectorSource>([
   'pubmed',
+  'geo',
   'uniprot',
   'ensembl',
   'string',
+  'rcsb_pdb',
   'quickgo',
 ]);
 
@@ -1826,6 +1871,17 @@ app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, async (r
     }
   }
 
+  const durationMsRaw = Number(req.body?.durationMs);
+  const lastDurationMs =
+    Number.isFinite(durationMsRaw) && durationMsRaw >= 0 && durationMsRaw < 600_000
+      ? Math.round(durationMsRaw)
+      : undefined;
+  const memoryBytesRaw = Number(req.body?.memoryBytes);
+  const lastMemoryBytes =
+    Number.isFinite(memoryBytesRaw) && memoryBytesRaw >= 0 && memoryBytesRaw < 16 * 1024 * 1024 * 1024
+      ? Math.round(memoryBytesRaw)
+      : undefined;
+
   let cell = project.notebookCells.find((c) => c.id === cellId);
   if (!cell) {
     cell = {
@@ -1833,6 +1889,7 @@ app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, async (r
       title,
       language: 'python',
       runtime: 'pyodide-wasm',
+      kind: 'code',
       code,
       codeHash,
       randomSeed,
@@ -1843,6 +1900,10 @@ app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, async (r
       figureDataUrl,
       lastRunAt: now,
       lastRunBy: req.user!.name,
+      lastDurationMs,
+      lastMemoryBytes,
+      stale: false,
+      staleReason: undefined,
       generatedNodeId: createdNodeId,
     };
     project.notebookCells.push(cell);
@@ -1859,6 +1920,10 @@ app.post('/api/projects/:id/provenance/ingest-client-run', requireAuth, async (r
     cell.figureDataUrl = figureDataUrl;
     cell.lastRunAt = now;
     cell.lastRunBy = req.user!.name;
+    cell.lastDurationMs = lastDurationMs;
+    cell.lastMemoryBytes = lastMemoryBytes;
+    cell.stale = false;
+    cell.staleReason = undefined;
     cell.generatedNodeId = createdNodeId ?? cell.generatedNodeId;
   }
 
@@ -1884,6 +1949,247 @@ app.post('/api/projects/:id/notebook/execute', requireAuth, (_req, res) => {
       'Simulated regex DSL execution has been retired. Run notebook cells in the browser Pyodide CPython WASM worker and persist via /provenance/ingest-client-run.',
   });
 });
+
+// ---- PHASE 8: STRUCTURED DATA ENTRY TABLE SYNC + STALE PROPAGATION ----
+app.post(
+  '/api/projects/:id/notebook/table-sync',
+  requireAuth,
+  validateBody(NotebookTableSyncSchema),
+  async (req: AuthedRequest, res) => {
+    const project = await repo.findProjectById(String(req.params.id));
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    if (!ensureDemoKeyProjectAccess(req, res, project)) return;
+    if (req.isDemoApiKey) {
+      res.status(403).json({ error: 'Demo API keys are read-only and cannot modify notebook tables.' });
+      return;
+    }
+    const isMember =
+      project.ownerId === req.user!.id ||
+      project.collaborators.some(
+        (c) => c.userId === req.user!.id || c.email.toLowerCase() === req.user!.email.toLowerCase()
+      );
+    if (!isMember) {
+      res.status(403).json({ error: 'Forbidden: project membership required.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const { cellId, title, tableData } = req.body as {
+      cellId: string;
+      title: string;
+      tableData: { name: string; columns: string[]; rows: string[][]; description?: string };
+    };
+    const serializedTable = JSON.stringify({
+      name: tableData.name,
+      columns: tableData.columns,
+      rows: tableData.rows,
+    });
+    const codeHash = sha256(serializedTable);
+    const normalizedTable = {
+      name: tableData.name,
+      columns: tableData.columns,
+      rows: tableData.rows,
+      description: tableData.description,
+      updatedAt: now,
+    };
+
+    const existing = project.notebookCells.find((c) => c.id === cellId);
+    if (!existing) {
+      project.notebookCells.push({
+        id: cellId,
+        title,
+        language: 'python',
+        runtime: 'pyodide-wasm',
+        kind: 'table_entry',
+        code: `# Synced Data Entry Table: bio_os.get_table("${tableData.name}")`,
+        codeHash,
+        randomSeed: 42,
+        status: 'ran',
+        stdout: `Synced ${tableData.rows.length} rows × ${tableData.columns.length} cols to bio_os.get_table("${tableData.name}").`,
+        stderr: '',
+        table: { columns: tableData.columns, rows: tableData.rows.slice(0, 20) },
+        tableData: normalizedTable,
+        lastRunAt: now,
+        lastRunBy: req.user!.name,
+        stale: false,
+      });
+    } else {
+      existing.title = title;
+      existing.kind = 'table_entry';
+      existing.code = `# Synced Data Entry Table: bio_os.get_table("${tableData.name}")`;
+      existing.codeHash = codeHash;
+      existing.status = 'ran';
+      existing.stdout = `Synced ${tableData.rows.length} rows × ${tableData.columns.length} cols to bio_os.get_table("${tableData.name}").`;
+      existing.table = { columns: tableData.columns, rows: tableData.rows.slice(0, 20) };
+      existing.tableData = normalizedTable;
+      existing.lastRunAt = now;
+      existing.lastRunBy = req.user!.name;
+      existing.stale = false;
+      existing.staleReason = undefined;
+    }
+
+    const cellResult = propagateDataTableStale(project.notebookCells, cellId, tableData.name);
+    project.notebookCells = cellResult.cells;
+    const claimResult = propagateClaimStaleFromTable(project.nodes, cellId, tableData.name, now);
+    project.nodes = claimResult.nodes;
+
+    project.activityLog.unshift({
+      id: `ACT-${crypto.randomBytes(3).toString('hex')}`,
+      projectId: project.id,
+      timestamp: now,
+      actorName: req.user!.name,
+      actorType: 'user',
+      action: `Synced Data Entry Table "${tableData.name}" (${tableData.rows.length}×${tableData.columns.length}); marked ${cellResult.staleCellIds.length} cells & ${claimResult.staleClaimIds.length} claims STALE`,
+    });
+    auditLog.append({
+      actorId: req.user!.id,
+      actorName: req.user!.name,
+      action: 'notebook.table_sync',
+      resource: `${project.id}:${cellId}`,
+      detail: `table=${tableData.name} sha256=${codeHash.slice(0, 12)} staleCells=${cellResult.staleCellIds.length} staleClaims=${claimResult.staleClaimIds.length}`,
+    });
+
+    await commitProject(project);
+    res.json({
+      project,
+      staleCellIds: cellResult.staleCellIds,
+      staleClaimIds: claimResult.staleClaimIds,
+    });
+  }
+);
+
+// ---- PHASE 8: IMMUTABLE READ-ONLY VERIFIABLE SHARE SNAPSHOTS ----
+app.post(
+  '/api/projects/:id/share-snapshots',
+  requireAuth,
+  validateBody(CreateShareSnapshotSchema),
+  async (req: AuthedRequest, res) => {
+    const project = await repo.findProjectById(String(req.params.id));
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    if (!ensureDemoKeyProjectAccess(req, res, project)) return;
+    if (req.isDemoApiKey) {
+      res.status(403).json({ error: 'Demo API keys cannot create public share snapshots.' });
+      return;
+    }
+    const isMember =
+      project.ownerId === req.user!.id ||
+      project.collaborators.some(
+        (c) => c.userId === req.user!.id || c.email.toLowerCase() === req.user!.email.toLowerCase()
+      );
+    if (!isMember) {
+      res.status(403).json({ error: 'Forbidden: project membership required.' });
+      return;
+    }
+    const includeRawReads = Boolean(req.body?.includeRawReads);
+    const payload = buildSanitizedShareSnapshot(project, { includeRawReads });
+    const snapshot = shareSnapshots.create({
+      projectId: project.id,
+      createdBy: req.user!.name,
+      includeRawReads,
+      payload,
+    });
+    auditLog.append({
+      actorId: req.user!.id,
+      actorName: req.user!.name,
+      action: 'snapshot.create',
+      resource: `${project.id}:${snapshot.id}`,
+      detail: `includeRawReads=${includeRawReads} sha256=${snapshot.snapshotSha256.slice(0, 12)}`,
+    });
+    res.status(201).json({ snapshot });
+  }
+);
+
+app.get('/api/projects/:id/share-snapshots', requireAuth, async (req: AuthedRequest, res) => {
+  const project = await repo.findProjectById(String(req.params.id));
+  if (!project) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+  if (!ensureDemoKeyProjectAccess(req, res, project)) return;
+  const isMember =
+    project.ownerId === req.user!.id ||
+    project.collaborators.some(
+      (c) => c.userId === req.user!.id || c.email.toLowerCase() === req.user!.email.toLowerCase()
+    );
+  if (!isMember) {
+    res.status(403).json({ error: 'Forbidden: project membership required.' });
+    return;
+  }
+  res.json({ snapshots: shareSnapshots.listByProject(project.id) });
+});
+
+app.delete(
+  '/api/projects/:id/share-snapshots/:snapshotId',
+  requireAuth,
+  async (req: AuthedRequest, res) => {
+    const project = await repo.findProjectById(String(req.params.id));
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    if (!ensureDemoKeyProjectAccess(req, res, project)) return;
+    if (req.isDemoApiKey) {
+      res.status(403).json({ error: 'Demo API keys cannot revoke share snapshots.' });
+      return;
+    }
+    const isMember =
+      project.ownerId === req.user!.id ||
+      project.collaborators.some(
+        (c) => c.userId === req.user!.id || c.email.toLowerCase() === req.user!.email.toLowerCase()
+      );
+    if (!isMember) {
+      res.status(403).json({ error: 'Forbidden: project membership required.' });
+      return;
+    }
+    const revoked = shareSnapshots.revoke(project.id, String(req.params.snapshotId));
+    if (!revoked) {
+      res.status(404).json({ error: 'Share snapshot not found or already revoked.' });
+      return;
+    }
+    auditLog.append({
+      actorId: req.user!.id,
+      actorName: req.user!.name,
+      action: 'snapshot.revoke',
+      resource: `${project.id}:${revoked.id}`,
+      detail: 'Revoked read-only share snapshot link.',
+    });
+    res.json({ revokedId: revoked.id, revokedAt: revoked.revokedAt });
+  }
+);
+
+app.get(
+  '/api/public/snapshots/:token',
+  createRateLimitMiddleware(publicSnapshotRateLimiter, 'public_snapshot'),
+  (req, res) => {
+    const token = String(req.params.token ?? '').trim();
+    if (!/^snp_[a-f0-9]{24,64}$/.test(token)) {
+      res.status(400).json({ error: 'Invalid snapshot token format.' });
+      return;
+    }
+    const snapshot = shareSnapshots.findActiveByToken(token);
+    if (!snapshot) {
+      res.status(404).json({ error: 'Snapshot not found or has been revoked.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=60, immutable');
+    res.json({
+      snapshot: {
+        id: snapshot.id,
+        createdAt: snapshot.createdAt,
+        createdBy: snapshot.createdBy,
+        includeRawReads: snapshot.includeRawReads,
+        snapshotSha256: snapshot.snapshotSha256,
+        payload: snapshot.payload,
+      },
+    });
+  }
+);
 
 // ---- PIPELINE EXECUTION ----
 app.post('/api/projects/:id/pipelines/run', requireAuth, async (req: AuthedRequest, res) => {
@@ -2322,6 +2628,33 @@ app.post('/api/projects/:id/graph/nodes', requireAuth, async (req: AuthedRequest
   const pmid = typeof req.body?.pmid === 'string' ? req.body.pmid.trim() : undefined;
   const rawAssertion = req.body?.assertion;
 
+  const validArtifactIds = [
+    ...project.datasets.map((d) => d.id),
+    ...project.nodes.filter((n) => n.type === 'result').map((n) => n.id),
+    ...(project.discardedBranches ?? []).map((b) => b.id),
+  ];
+
+  const harnessDecision = guardDirectAiMutation({
+    actorType: typeof req.body?.actorType === 'string' ? req.body.actorType : undefined,
+    targetType: type === 'claim' ? 'claim' : undefined,
+    userConfirmed: req.body?.userConfirmed === true,
+    proposalSha256: typeof req.body?.proposalSha256 === 'string' ? req.body.proposalSha256 : undefined,
+    expectedProposalSha256:
+      typeof req.body?.expectedProposalSha256 === 'string' ? req.body.expectedProposalSha256 : undefined,
+    evidenceId,
+    artifactIds: Array.isArray(req.body?.artifactIds) ? req.body.artifactIds : undefined,
+    payload: req.body as Record<string, unknown>,
+    validArtifactIds,
+  });
+
+  if (!harnessDecision.allowed) {
+    res.status(harnessDecision.status).json({
+      error: harnessDecision.error,
+      code: harnessDecision.code,
+    });
+    return;
+  }
+
   if (label.length < 3 || description.length < 6) {
     res.status(400).json({ error: 'Provide a concise title and supporting description.' });
     return;
@@ -2713,6 +3046,11 @@ app.post('/api/projects/:id/jobs', requireAuth, validateBody(EnqueueJobSchema), 
   }
 
   try {
+    const tracedReq = req as AuthedRequest & TracedRequest;
+    const traceparent =
+      tracedReq.traceId && tracedReq.spanId
+        ? formatTraceparent(tracedReq.traceId, tracedReq.spanId)
+        : undefined;
     const { job, deduplicated } = jobQueue.enqueue({
       projectId: project.id,
       actorId: req.user!.id,
@@ -2721,6 +3059,7 @@ app.post('/api/projects/:id/jobs', requireAuth, validateBody(EnqueueJobSchema), 
       idempotencyKey,
       maxAttempts: req.body.maxAttempts,
       timeoutMs: req.body.timeoutMs,
+      traceparent,
     });
     res.status(202).json({ job, deduplicated, queueMode: jobQueue.getMode() });
   } catch (err) {
@@ -2905,6 +3244,57 @@ function buildProjectContextDigest(project: ResearchProject): string {
 }
 
 app.post(
+  '/api/projects/:id/harness/propose',
+  requireAuth,
+  validateBody(HarnessProposeSchema),
+  async (req: AuthedRequest, res) => {
+    const project = await repo.findProjectById(String(req.params.id));
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+
+    const validArtifactIds = [
+      ...project.datasets.map((d) => d.id),
+      ...project.nodes.filter((n) => n.type === 'result').map((n) => n.id),
+      ...(project.discardedBranches ?? []).map((b) => b.id),
+    ];
+
+    const result = await validateHarnessProposal(req.body.proposal, validArtifactIds, {
+      isDemoFixture: Boolean(project.isDemoFixture),
+    });
+
+    auditLog.append({
+      actorId: req.user!.id,
+      actorName: req.user!.name,
+      action: result.allowed ? 'harness.proposal_validated' : 'harness.proposal_rejected',
+      resource: `${project.id}:${result.proposalSha256 ?? result.code}`,
+      detail: `kind=${result.proposal?.kind ?? 'invalid'} code=${result.code} artifacts=${result.boundArtifactIds.join(',')}`,
+    });
+
+    if (!result.allowed) {
+      res.status(result.code === 'HARNESS_DIRECT_MUTATION_BLOCKED' ? 403 : 400).json(result);
+      return;
+    }
+
+    res.status(200).json(result);
+  }
+);
+
+app.get('/api/llm/usage', requireAuth, (req: AuthedRequest, res) => {
+  const tenantId = req.user!.id;
+  res.json({
+    usage: llmRouter.budgets.snapshot(tenantId),
+    geminiTier: llmRouter.config.geminiTier,
+    models: {
+      fast: llmRouter.config.fast,
+      interactive: llmRouter.config.interactive,
+      deep: llmRouter.config.deep,
+    },
+  });
+});
+
+app.post(
   '/api/copilot/chat',
   requireAuth,
   createRateLimitMiddleware(copilotRateLimiter, 'copilot'),
@@ -2912,6 +3302,9 @@ app.post(
   async (req: AuthedRequest, res) => {
     const projectId = req.body.projectId as string;
     const rawPrompt = req.body.prompt as string;
+    const untrustedAttachment = req.body.untrustedAttachment as
+      | { source: string; content: string }
+      | undefined;
 
     const project = await repo.findProjectById(projectId);
     if (!project) {
@@ -2919,136 +3312,224 @@ app.post(
       return;
     }
 
-  const { scrubbed, redactions } = stripPiiForExternalApi(rawPrompt);
-  const contextDigest = buildProjectContextDigest(project);
-  const { scrubbed: scrubbedContext } = stripPiiForExternalApi(contextDigest);
+    const promptScrub = stripPiiForExternalApi(rawPrompt);
+    const contextDigest = buildProjectContextDigest(project);
+    const contextScrub = stripPiiForExternalApi(contextDigest);
+    const attachmentScrub = untrustedAttachment
+      ? stripPiiForExternalApi(untrustedAttachment.content)
+      : undefined;
 
-  if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({
-      error:
-        'GEMINI_API_KEY is not configured in server secrets. Set GEMINI_API_KEY and GEMINI_MODEL in .env to enable the AI Co-Pilot.',
-    });
-    return;
-  }
-  if (!GEMINI_MODEL) {
-    res.status(503).json({
-      error:
-        'GEMINI_MODEL is not configured. Explicitly set GEMINI_MODEL (e.g., a supported GA Gemini model ID) in .env and restart the server.',
-    });
-    return;
-  }
-
-  const rawMode = String(req.body?.mode ?? 'interpret');
-  const mode: CopilotMode =
-    rawMode === 'critique' || rawMode === 'next_experiment' || rawMode === 'compare_literature'
-      ? rawMode
-      : 'interpret';
-
-  const modeDirectives: Record<CopilotMode, string> = {
-    interpret:
-      'MODE: Interpret Results. Synthesize the direction, magnitude, and pathway coherence of the top DEGs and QC metrics with exact citations.',
-    critique:
-      'MODE: Critique Methodology. Rigorously evaluate statistical power, Welch vs. Wilcoxon sensitivity, synthetic fixture limits, replicate count, and potential confounding.',
-    next_experiment:
-      'MODE: Suggest Next Experiment. Propose 2–3 concrete, falsifiable wet-lab or computational follow-up experiments grounded in observed gaps and archived dead ends. Prefix proposals beyond direct data with "(Speculation)".',
-    compare_literature:
-      'MODE: Compare Literature. Contrast project findings and active claims ONLY against cited [PUB-*] nodes present in PROJECT_CONTEXT. Never invent external citations or PubMed IDs.',
-  };
-
-  const userMsg: ChatMessage = {
-    id: `MSG-${crypto.randomBytes(4).toString('hex')}`,
-    role: 'user',
-    authorName: req.user!.name,
-    content: rawPrompt,
-    mode,
-    scrubbedPrompt: scrubbed,
-    piiRedactions: redactions,
-    timestamp: new Date().toISOString(),
-  };
-
-  const systemInstruction = [
-    'You are Bio-Research Co-Pilot, a rigorous computational biology assistant embedded in Bio-Research OS.',
-    modeDirectives[mode],
-    'STRICT GROUNDING RULES:',
-    '1. Answer ONLY using facts explicitly present in the provided PROJECT_CONTEXT JSON.',
-    '2. Cite exact bracketed IDs for every scientific fact, number, gene, or metric (e.g., [RES-003], [DS-002], [PUB-001], [DS-001], [PRJ-KRAS-01]).',
-    '3. Never fabricate genes, p-values, DOIs, or datasets not in PROJECT_CONTEXT.',
-    '4. If isDemoFixture is true, explicitly note that values derive from a synthetic demo fixture and never claim clinical confidence.',
-    '5. If asked for something absent from PROJECT_CONTEXT, explicitly state: "Not available in current data."',
-    '6. If offering a biological hypothesis or next experimental step beyond direct evidence, prefix that sentence with "(Speculation)".',
-    '7. Keep responses concise (3-6 sentences), structured, precise, and defensible.',
-  ].join('\n');
-
-  try {
-    const interaction = await callGeminiWithRetry({
-      model: GEMINI_MODEL,
-      system_instruction: systemInstruction,
-      input: `PROJECT_CONTEXT:\n${scrubbedContext}\n\nUSER_QUESTION:\n${scrubbed}`,
-      store: false,
-    });
-
-    const answer = interaction.output_text?.trim() || 'Not available in current data.';
-    const validIds = [
-      project.id,
-      ...project.nodes.map((n) => n.id),
-      ...project.datasets.map((d) => d.id),
+    const scrubbed = promptScrub.scrubbed;
+    const redactions = [
+      ...promptScrub.redactions,
+      ...(attachmentScrub?.redactions ?? []),
     ];
-    const verification = verifyGeneratedClaims(answer, validIds);
 
-    const refMatches: string[] = Array.from(
-      new Set(answer.match(/\[(?:DS|RES|TASK|PUB|CLM|PRJ)-[A-Za-z0-9-]+\]/gi) ?? [])
+    const injectionCheck = detectPromptInjection(
+      `${rawPrompt}\n${untrustedAttachment?.content ?? ''}`
     );
-    const citations: CitationItem[] = [];
-    for (const rawRef of refMatches) {
-      const id = rawRef.slice(1, -1);
-      const node = project.nodes.find((n) => n.id.toUpperCase() === id.toUpperCase());
-      if (node) {
-        citations.push({
-          id: node.id,
-          kind: node.type === 'project' ? 'dataset' : node.type,
-          label: node.label,
-          detail: node.provenance.toolName
-            ? `${node.provenance.toolName} ${node.provenance.toolVersion ?? ''}`.trim()
-            : node.createdBy,
-        });
-      }
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured in server secrets. Set GEMINI_API_KEY in .env to enable the AI Co-Pilot.',
+      });
+      return;
     }
 
-    const confidence: ChatMessage['confidence'] = project.isDemoFixture
-      ? 'Demo-Fixture'
-      : verification.unverifiedSentences.length > 0
-        ? 'Low'
-        : verification.speculativeSentences > 0 && verification.groundedSentences === 0
-          ? 'Speculation'
-          : 'Medium';
+    const rawMode = String(req.body?.mode ?? 'interpret');
+    const mode: CopilotMode =
+      rawMode === 'critique' || rawMode === 'next_experiment' || rawMode === 'compare_literature'
+        ? rawMode
+        : 'interpret';
 
-    const assistantMsg: ChatMessage = {
-      id: `MSG-${crypto.randomBytes(4).toString('hex')}`,
-      role: 'assistant',
-      authorName: 'Bio-Research Co-Pilot',
-      content: answer,
-      timestamp: new Date().toISOString(),
-      citations,
-      confidence,
-      verification,
-      mode,
-      piiRedactions: redactions,
-      scrubbedPrompt: redactions.length > 0 ? scrubbed : undefined,
+    const requestedTier = (req.body?.tier ?? 'interactive') as 'fast' | 'interactive' | 'deep';
+    const explicitDeepTrigger = req.body?.explicitDeepTrigger === true;
+
+    const modeDirectives: Record<CopilotMode, string> = {
+      interpret:
+        'MODE: Interpret Results. Synthesize the direction, magnitude, and pathway coherence of the top DEGs and QC metrics with exact citations.',
+      critique:
+        'MODE: Critique Methodology. Rigorously evaluate statistical power, Welch vs. Wilcoxon sensitivity, synthetic fixture limits, replicate count, and potential confounding.',
+      next_experiment:
+        'MODE: Suggest Next Experiment. Propose 2–3 concrete, falsifiable wet-lab or computational follow-up experiments grounded in observed gaps and archived dead ends. Prefix proposals beyond direct data with "(Speculation)".',
+      compare_literature:
+        'MODE: Compare Literature. Contrast project findings and active claims ONLY against cited [PUB-*] nodes present in PROJECT_CONTEXT. Never invent external citations or PubMed IDs.',
     };
 
-    project.chatHistory.push(userMsg, assistantMsg);
-    await commitProject(project);
-
-    res.json({ message: assistantMsg, project });
-  } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : 'Upstream AI service error.';
-    res.status(502).json({
-      error: `AI Co-Pilot request failed: ${errorMessage}`,
-      piiRedactions: redactions,
+    const userMsg: ChatMessage = {
+      id: `MSG-${crypto.randomBytes(4).toString('hex')}`,
+      role: 'user',
+      authorName: req.user!.name,
+      content: rawPrompt,
+      mode,
       scrubbedPrompt: scrubbed,
-    });
+      piiRedactions: redactions,
+      injectionDetected: injectionCheck.detected || undefined,
+      timestamp: new Date().toISOString(),
+    };
+
+    const systemInstruction = [
+      'You are Bio-Research Co-Pilot, a rigorous computational biology assistant embedded in Bio-Research OS.',
+      modeDirectives[mode],
+      'STRICT GROUNDING RULES:',
+      '1. Answer ONLY using facts explicitly present in the provided PROJECT_CONTEXT data block.',
+      '2. Cite exact bracketed IDs for every scientific fact, number, gene, or metric (e.g., [RES-003], [DS-002], [NR-001], [PUB-001], [PRJ-KRAS-01]).',
+      '3. Never fabricate genes, p-values, DOIs, or datasets not in PROJECT_CONTEXT.',
+      '4. If isDemoFixture is true, explicitly note that values derive from a synthetic demo fixture and never claim clinical confidence.',
+      '5. If asked for something absent from PROJECT_CONTEXT, explicitly state: "Not available in current data."',
+      '6. If offering a biological hypothesis or next experimental step beyond direct evidence, prefix that sentence with "(Speculation)".',
+      '7. You CANNOT directly edit Manuscript claims (CLM-*), Evidence Graph states, or datasets. Present suggested edits only as structured drafts for explicit human review.',
+      '8. Keep responses concise (3-6 sentences), structured, precise, and defensible.',
+      UNTRUSTED_DATA_POSTAMBLE,
+    ].join('\n');
+
+    const inputParts = [
+      wrapUntrustedData('project_context_json', contextScrub.scrubbed),
+      ...(attachmentScrub && untrustedAttachment
+        ? [wrapUntrustedData(untrustedAttachment.source, attachmentScrub.scrubbed)]
+        : []),
+      wrapUntrustedData('user_question', scrubbed),
+    ];
+
+    try {
+      const llmRes = await llmRouter.generate({
+        tier: requestedTier,
+        explicitUserTrigger: explicitDeepTrigger,
+        tenantId: req.user!.id,
+        cacheContextKey: `ctx:${project.id}:${sha256(contextScrub.scrubbed).slice(0, 12)}`,
+        systemInstruction,
+        input: inputParts.join('\n\n'),
+        allowFallbackOn429: true,
+      });
+
+      const answer = llmRes.text.trim() || 'Not available in current data.';
+      const validArtifactIds = [
+        ...project.datasets.map((d) => d.id),
+        ...project.nodes.filter((n) => n.type === 'result').map((n) => n.id),
+        ...(project.discardedBranches ?? []).map((b) => b.id),
+      ];
+      const validIds = [
+        project.id,
+        ...project.nodes.map((n) => n.id),
+        ...project.datasets.map((d) => d.id),
+        ...(project.discardedBranches ?? []).map((b) => b.id),
+      ];
+      const verification = verifyGeneratedClaims(answer, validIds);
+      const binding = bindResponseArtifacts({
+        prompt: rawPrompt,
+        answer,
+        validArtifactIds,
+        isDemoFixture: Boolean(project.isDemoFixture),
+      });
+
+      const refMatches: string[] = Array.from(
+        new Set(answer.match(/\[(?:DS|RES|TASK|PUB|CLM|NR|PRJ)-[A-Za-z0-9-]+\]/gi) ?? [])
+      );
+      const citations: CitationItem[] = [];
+      for (const rawRef of refMatches) {
+        const id = rawRef.slice(1, -1);
+        const node = project.nodes.find((n) => n.id.toUpperCase() === id.toUpperCase());
+        if (node) {
+          citations.push({
+            id: node.id,
+            kind: node.type === 'project' ? 'dataset' : node.type,
+            label: node.label,
+            detail: node.provenance.toolName
+              ? `${node.provenance.toolName} ${node.provenance.toolVersion ?? ''}`.trim()
+              : node.createdBy,
+          });
+          continue;
+        }
+        const nr = (project.discardedBranches ?? []).find((b) => b.id.toUpperCase() === id.toUpperCase());
+        if (nr) {
+          citations.push({
+            id: nr.id,
+            kind: 'result',
+            label: `[Negative Result] ${nr.title}`,
+            detail: nr.kind,
+          });
+        }
+      }
+
+      const confidence: ChatMessage['confidence'] = project.isDemoFixture
+        ? 'Demo-Fixture'
+        : verification.unverifiedSentences.length > 0
+          ? 'Low'
+          : verification.speculativeSentences > 0 && verification.groundedSentences === 0
+            ? 'Speculation'
+            : 'Medium';
+
+      const finalContent =
+        binding.demoFixtureTag && !answer.includes('SYNTHETIC DEMO FIXTURE')
+          ? `${binding.demoFixtureTag}\n\n${answer}`
+          : answer;
+
+      const assistantMsg: ChatMessage = {
+        id: `MSG-${crypto.randomBytes(4).toString('hex')}`,
+        role: 'assistant',
+        authorName: 'Bio-Research Co-Pilot',
+        content: finalContent,
+        timestamp: new Date().toISOString(),
+        citations,
+        confidence,
+        verification,
+        mode,
+        piiRedactions: redactions,
+        scrubbedPrompt: redactions.length > 0 ? scrubbed : undefined,
+        llmTier: llmRes.tier,
+        modelUsed: llmRes.modelUsed,
+        fallbackUsed: llmRes.fallbackUsed,
+        estimatedTokens: llmRes.totalTokensBilled,
+        ruoDisclaimer: binding.ruoDisclaimer,
+        injectionDetected: injectionCheck.detected || undefined,
+        boundArtifactIds: binding.boundArtifactIds,
+        isDemoFixture: Boolean(project.isDemoFixture),
+        requestSha256: llmRes.requestSha256,
+      };
+
+      project.chatHistory.push(userMsg, assistantMsg);
+      auditLog.append({
+        actorId: req.user!.id,
+        actorName: req.user!.name,
+        action: 'copilot.chat',
+        resource: `${project.id}:${assistantMsg.id}`,
+        detail: `tier=${llmRes.tier} model=${llmRes.modelUsed} tokens=${llmRes.totalTokensBilled} fallback=${llmRes.fallbackUsed} sha256=${llmRes.requestSha256.slice(0, 12)} redactions=${redactions.length} injection=${injectionCheck.detected}`,
+      });
+      await commitProject(project);
+
+      res.json({
+        message: assistantMsg,
+        project,
+        usage: llmRouter.budgets.snapshot(req.user!.id),
+      });
+    } catch (err) {
+      if (err instanceof TokenBudgetExceededError) {
+        res.status(429).json({
+          error: err.message,
+          code: err.code,
+          scope: err.scope,
+          used: err.used,
+          limit: err.limit,
+        });
+        return;
+      }
+      if (err instanceof DeepTierGuardError) {
+        res.status(403).json({
+          error: err.message,
+          code: err.code,
+        });
+        return;
+      }
+      const errorMessage = err instanceof Error ? err.message : 'Upstream AI service error.';
+      res.status(502).json({
+        error: `AI Co-Pilot request failed: ${errorMessage}`,
+        piiRedactions: redactions,
+        scrubbedPrompt: scrubbed,
+      });
+    }
   }
-});
+);
 
 // Global JSON error handler so malformed payloads or forwarded errors never leak HTML stack traces
 app.use((err: Error & { status?: number; statusCode?: number; type?: string }, req: Request, res: Response, next: NextFunction) => {
@@ -3094,7 +3575,7 @@ async function startServer() {
   );
   await seedIfEmpty();
 
-  if (!IS_PROD) {
+  if (!IS_PROD && process.env.BIO_SERVE_DIST !== 'true') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },

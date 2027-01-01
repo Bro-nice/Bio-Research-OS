@@ -4,7 +4,7 @@ Bio-Research OS — Scientific Core & Provenance API (FastAPI + PyDESeq2 / Scanp
 Production companion service for workloads that exceed browser WebAssembly:
 - Full negative-binomial GLM differential expression via PyDESeq2 (or R/Bioconductor bridge)
 - Single-cell QC & normalization hooks via Scanpy / AnnData
-- Strict Pydantic v2 validation for RO-Crate 1.1 provenance metadata & typed claims
+- Strict Pydantic v2 validation for RO-Crate 1.3 provenance metadata & typed claims
 - Optional Rust hot-path acceleration via bio_rust_core (PyO3 + SHA-256 + FASTQ parser)
 """
 
@@ -15,13 +15,15 @@ import hmac
 import json
 import math
 import os
+import re
+import secrets
 import time
-from typing import Any, Dict, List, Literal, Optional, Sequence
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 ALLOWED_DATA_DIR = os.path.realpath(os.getenv("BIO_ENGINE_DATA_DIR", "/data"))
@@ -32,7 +34,7 @@ app = FastAPI(
     version="1.3.0",
     description=(
         "Containerized Python control plane for PyDESeq2, Scanpy, R/Bioconductor bridges, "
-        "Pydantic RO-Crate 1.1 validation, and optional Rust PyO3 hot paths."
+        "Pydantic RO-Crate 1.3 validation, and optional Rust PyO3 hot paths."
     ),
 )
 
@@ -215,25 +217,112 @@ def build_design_warnings(
     return warnings
 
 
+_TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$", re.IGNORECASE)
+_SECRET_VALUE_RE = re.compile(
+    r"(Bearer\s+[A-Za-z0-9._~+/=-]+|sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
+)
+
+
+def parse_traceparent(header: Optional[str]) -> Tuple[str, Optional[str]]:
+    """Parse W3C traceparent header; mint a fresh trace_id if absent or invalid."""
+    if header:
+        m = _TRACEPARENT_RE.match(header.strip())
+        if m and m.group(1) != "0" * 32:
+            return m.group(1).lower(), m.group(2).lower()
+    return secrets.token_hex(16), None
+
+
+def format_traceparent(trace_id: str, span_id: str) -> str:
+    return f"00-{trace_id}-{span_id}-01"
+
+
+def scrub_telemetry_str(text: str) -> str:
+    return _SECRET_VALUE_RE.sub("[REDACTED]", text[:500])
+
+
+_METRICS: Dict[str, Any] = {
+    "requests_total": {},
+    "request_duration_sum": 0.0,
+    "request_duration_count": 0,
+    "deg_duration_sum": 0.0,
+    "deg_duration_count": 0,
+    "deg_errors_total": 0,
+}
+
+
+def render_prometheus_metrics() -> str:
+    lines = [
+        "# HELP bio_engine_requests_total Total HTTP requests handled by bio-engine.",
+        "# TYPE bio_engine_requests_total counter",
+    ]
+    for (method, path, status), count in sorted(_METRICS["requests_total"].items()):
+        lines.append(
+            f'bio_engine_requests_total{{method="{method}",path="{path}",status="{status}"}} {count}'
+        )
+    lines.extend(
+        [
+            "# HELP bio_engine_request_duration_seconds Total request latency summary.",
+            "# TYPE bio_engine_request_duration_seconds summary",
+            f'bio_engine_request_duration_seconds_sum {_METRICS["request_duration_sum"]:.6f}',
+            f'bio_engine_request_duration_seconds_count {_METRICS["request_duration_count"]}',
+            "# HELP bio_engine_deg_duration_seconds Total PyDESeq2/SciPy DE execution time summary.",
+            "# TYPE bio_engine_deg_duration_seconds summary",
+            f'bio_engine_deg_duration_seconds_sum {_METRICS["deg_duration_sum"]:.6f}',
+            f'bio_engine_deg_duration_seconds_count {_METRICS["deg_duration_count"]}',
+            "# HELP bio_engine_deg_errors_total Total failed DE executions.",
+            "# TYPE bio_engine_deg_errors_total counter",
+            f'bio_engine_deg_errors_total {_METRICS["deg_errors_total"]}',
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
 @app.middleware("http")
 async def structured_logging_middleware(request: Request, call_next):
     start = time.perf_counter()
+    trace_id, parent_span_id = parse_traceparent(request.headers.get("traceparent"))
+    span_id = secrets.token_hex(8)
     response = await call_next(request)
     duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+    duration_s = duration_ms / 1000.0
+
+    key = (request.method, request.url.path, str(response.status_code))
+    _METRICS["requests_total"][key] = _METRICS["requests_total"].get(key, 0) + 1
+    _METRICS["request_duration_sum"] += duration_s
+    _METRICS["request_duration_count"] += 1
+
+    response.headers["traceparent"] = format_traceparent(trace_id, span_id)
     print(
         json.dumps(
             {
-                "service": "bio-engine",
+                "service": os.getenv("OTEL_SERVICE_NAME", "bio-engine"),
+                "traceId": trace_id,
+                "spanId": span_id,
+                "parentSpanId": parent_span_id,
                 "method": request.method,
-                "path": request.url.path,
+                "path": scrub_telemetry_str(request.url.path),
                 "status": response.status_code,
                 "durationMs": duration_ms,
-                "requestId": request.headers.get("x-request-id", ""),
+                "requestId": scrub_telemetry_str(request.headers.get("x-request-id", "")),
             }
         ),
         flush=True,
     )
     return response
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics_endpoint(authorization: Optional[str] = Header(default=None)) -> PlainTextResponse:
+    metrics_token = os.getenv("METRICS_TOKEN", "").strip()
+    if metrics_token:
+        provided = authorization[7:].strip() if authorization and authorization.startswith("Bearer ") else ""
+        if not hmac.compare_digest(provided, metrics_token):
+            raise HTTPException(status_code=401, detail="Unauthorized metrics scrape.")
+    return PlainTextResponse(
+        content=render_prometheus_metrics(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 class CountRow(BaseModel):
@@ -458,6 +547,7 @@ def scrna_qc(req: ScanpyQcRequest) -> Dict[str, Any]:
 
 @app.post("/v1/deg/analyze", response_model=DeseqResponse, dependencies=[Depends(require_service_token)])
 def analyze_deg(req: DeseqRequest) -> DeseqResponse:
+    deg_start = time.perf_counter()
     import numpy as np
     import pandas as pd
     from scipy import stats
@@ -465,6 +555,7 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
     input_digest = _sha256_bytes(req.model_dump_json().encode("utf-8"))
 
     if req.method == "r_deseq2_script":
+        _METRICS["deg_errors_total"] += 1
         raise HTTPException(
             status_code=501,
             detail="Invoke services/bio-engine/deseq2_bridge.R inside a Bioconductor container for native R DESeq2/edgeR.",
@@ -624,6 +715,8 @@ def analyze_deg(req: DeseqRequest) -> DeseqResponse:
     results_digest = _sha256_bytes(
         ",".join(f"{r.gene}:{r.log2_fold_change}:{r.padj}" for r in out_rows).encode("utf-8")
     )
+    _METRICS["deg_duration_sum"] += max(0.0, time.perf_counter() - deg_start)
+    _METRICS["deg_duration_count"] += 1
 
     return DeseqResponse(
         project_id=req.project_id,

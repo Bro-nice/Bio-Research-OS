@@ -1,5 +1,12 @@
 import { STAT_FORMULAS, computeSamplePca } from './bioinformatics';
 import { computePcaLabelLayout } from './pcaLayout';
+import {
+  BIOSCHEMAS_TERMS,
+  FORMAT_SPEC_VERSIONS,
+  MINSEQE_VERSION,
+  RO_CRATE_VERSION,
+  RUO_DISCLAIMER,
+} from './provenance';
 import { selectProjectStats } from './selectors';
 import type { ResearchProject } from './types';
 
@@ -187,6 +194,18 @@ export function buildPublicationBundleHtml(project: ResearchProject): string {
 
   const provenancePayload = {
     schema: 'bioos-provenance-v1',
+    roCrateVersion: RO_CRATE_VERSION,
+    bioschemasTerms: BIOSCHEMAS_TERMS,
+    license: 'https://spdx.org/licenses/Apache-2.0.html',
+    ruoDisclaimer: RUO_DISCLAIMER,
+    minseqe: {
+      version: MINSEQE_VERSION,
+      organism: project.organism,
+      assay: project.assay,
+      replicatesControl: project.degResults[0]?.controlCounts.length ?? 0,
+      replicatesTreated: project.degResults[0]?.treatedCounts.length ?? 0,
+      formatSpecs: FORMAT_SPEC_VERSIONS,
+    },
     exportedAt: new Date().toISOString(),
     projectId: project.id,
     shortCode: project.shortCode,
@@ -224,6 +243,8 @@ export function buildPublicationBundleHtml(project: ResearchProject): string {
       kind: e.kind,
       title: e.title,
       rationale: e.rationale,
+      parameters: e.parameters,
+      evidenceIds: e.evidenceIds,
       archivedAt: e.archivedAt,
     })),
   };
@@ -279,6 +300,7 @@ export function buildPublicationBundleHtml(project: ResearchProject): string {
   const demoBanner = project.isDemoFixture
     ? `<div class="banner">SYNTHETIC DEMO FIXTURE — Generated for verification only. Do not cite as clinical or empirical evidence.</div>`
     : '';
+  const ruoBanner = `<div class="muted" style="font-family:system-ui,sans-serif;font-size:11px;margin:0 0 12px;">${esc(RUO_DISCLAIMER)} · RO-Crate ${esc(RO_CRATE_VERSION)} · ${esc(MINSEQE_VERSION)} · License: Apache-2.0</div>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -314,6 +336,7 @@ export function buildPublicationBundleHtml(project: ResearchProject): string {
 <body>
   <div class="toolbar"><button class="print-btn" onclick="window.print()">Print / Save as PDF</button></div>
   ${demoBanner}
+  ${ruoBanner}
   <div class="mono muted">${esc(project.id)} · ${esc(project.shortCode)} · ${esc(project.organism)} · ${esc(project.assay)}</div>
   <h1>${esc(project.title)}</h1>
   <div class="meta">

@@ -176,6 +176,27 @@ class _BioOsBridge:
         import pandas as pd
         return pd.DataFrame(_json.loads(_BIO_OS_DEG_JSON))
 
+    def list_tables(self):
+        tables = _json.loads(_BIO_OS_TABLES_JSON)
+        return [
+            {
+                "name": t["name"],
+                "columns": t["columns"],
+                "rows": len(t.get("rows", [])),
+                "updatedAt": t.get("updatedAt"),
+            }
+            for t in tables
+        ]
+
+    def get_table(self, name):
+        key = str(name).strip()
+        tables = _json.loads(_BIO_OS_TABLES_JSON)
+        for t in tables:
+            if t["name"] == key:
+                import pandas as pd
+                return pd.DataFrame(t.get("rows", []), columns=t.get("columns", []))
+        raise KeyError(f"Data table '{key}' not found in active notebook.")
+
     def log_result(self, label, metrics=None, description=""):
         _bio_os_results.append({
             "label": str(label),
@@ -258,8 +279,12 @@ self.onmessage = async (event: MessageEvent<PyodideRunRequest>) => {
       });
       await withTimeout(py.loadPackagesFromImports(req.code), 45_000, 'Package import');
 
-      // Also load pandas if user invokes bio_os.get_dataset or bio_os.get_deg_table
-      if (req.code.includes('bio_os.get_dataset') || req.code.includes('bio_os.get_deg_table')) {
+      // Also load pandas if user invokes bio_os.get_dataset, bio_os.get_table, or bio_os.get_deg_table
+      if (
+        req.code.includes('bio_os.get_dataset') ||
+        req.code.includes('bio_os.get_table') ||
+        req.code.includes('bio_os.get_deg_table')
+      ) {
         await withTimeout(py.loadPackage('pandas'), 45_000, 'Loading pandas');
       }
       if (req.code.includes('matplotlib') || req.code.includes('plt.')) {
@@ -267,6 +292,7 @@ self.onmessage = async (event: MessageEvent<PyodideRunRequest>) => {
       }
 
       py.globals.set('_BIO_OS_DATASETS_JSON', JSON.stringify(req.datasets));
+      py.globals.set('_BIO_OS_TABLES_JSON', JSON.stringify(req.dataTables ?? []));
       py.globals.set('_BIO_OS_DEG_JSON', JSON.stringify(req.degResults));
       await py.runPythonAsync(BIO_OS_PYTHON_BRIDGE);
       await py.runPythonAsync(PYTHON_NETWORK_LOCKDOWN);

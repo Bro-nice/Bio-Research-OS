@@ -16,7 +16,14 @@ export type EpistemicClass = 'ESTABLISHED' | 'COMPUTED' | 'PREDICTION' | 'AI_HYP
 
 export type CopilotMode = 'interpret' | 'critique' | 'next_experiment' | 'compare_literature';
 
-export type BioConnectorSource = 'pubmed' | 'uniprot' | 'ensembl' | 'string' | 'quickgo';
+export type BioConnectorSource =
+  | 'pubmed'
+  | 'geo'
+  | 'uniprot'
+  | 'ensembl'
+  | 'string'
+  | 'rcsb_pdb'
+  | 'quickgo';
 
 export interface BioConnectorRecord {
   id: string;
@@ -24,6 +31,13 @@ export interface BioConnectorRecord {
   subtitle?: string;
   detail?: string;
   url: string;
+}
+
+export interface BioConnectorRateLimitInfo {
+  limit?: number;
+  remaining?: number;
+  resetSeconds?: number;
+  periodSeconds?: number;
 }
 
 export interface BioConnectorResponse {
@@ -36,6 +50,10 @@ export interface BioConnectorResponse {
   status: 'live' | 'empty' | 'offline' | 'error';
   notice: string;
   records: BioConnectorRecord[];
+  retryable?: boolean;
+  httpStatus?: number;
+  retryAfterMs?: number;
+  rateLimitInfo?: BioConnectorRateLimitInfo;
 }
 
 export type StatisticalMethod = 'welch_log2cpm' | 'wilcoxon_ranksum';
@@ -296,9 +314,17 @@ export interface NotebookOutputTable {
   rows: Array<Array<string | number>>;
 }
 
+export interface NotebookDataTable {
+  name: string;
+  columns: string[];
+  rows: string[][];
+  updatedAt: string;
+}
+
 export interface NotebookCell {
   id: string;
   title: string;
+  kind?: 'code' | 'table_entry';
   language: 'python';
   runtime?: 'pyodide-wasm';
   code: string;
@@ -307,9 +333,14 @@ export interface NotebookCell {
   status: 'idle' | 'ran' | 'error';
   lastRunAt?: string;
   lastRunBy?: string;
+  lastDurationMs?: number;
+  lastMemoryBytes?: number;
   stdout: string;
   stderr?: string;
   table?: NotebookOutputTable;
+  tableData?: NotebookDataTable;
+  stale?: boolean;
+  staleReason?: string;
   figureDataUrl?: string;
   chartKind?: 'volcano' | 'expression' | 'qc' | 'none';
   generatedNodeId?: string;
@@ -380,10 +411,28 @@ export interface ClaimVerificationResult {
 }
 
 export interface PiiRedaction {
-  kind: 'email' | 'phone' | 'ssn' | 'patient_id' | 'mrn' | 'name' | 'dob' | 'address' | 'clinical_id' | 'ip';
+  kind:
+    | 'email'
+    | 'phone'
+    | 'ssn'
+    | 'patient_id'
+    | 'mrn'
+    | 'name'
+    | 'dob'
+    | 'date'
+    | 'age_over_89'
+    | 'address'
+    | 'zip'
+    | 'clinical_id'
+    | 'device_id'
+    | 'certificate_license'
+    | 'url'
+    | 'ip';
   placeholder: string;
   count: number;
 }
+
+export type LlmTier = 'fast' | 'interactive' | 'deep';
 
 export interface ChatMessage {
   id: string;
@@ -398,6 +447,15 @@ export interface ChatMessage {
   piiRedactions?: PiiRedaction[];
   scrubbedPrompt?: string;
   error?: boolean;
+  llmTier?: LlmTier;
+  modelUsed?: string;
+  fallbackUsed?: boolean;
+  estimatedTokens?: number;
+  ruoDisclaimer?: string;
+  injectionDetected?: boolean;
+  boundArtifactIds?: string[];
+  isDemoFixture?: boolean;
+  requestSha256?: string;
 }
 
 export interface ResearchProject {
@@ -463,4 +521,102 @@ export interface GraphQueryResult {
   nodes: GraphNode[];
   edges: GraphEdge[];
   summary: string;
+}
+
+export interface SanitizedShareSnapshotPayload {
+  projectSummary: {
+    id: string;
+    shortCode: string;
+    title: string;
+    researchQuestion: string;
+    organism: string;
+    assay: string;
+    isDemoFixture: boolean;
+    tags: string[];
+  };
+  statParameters: {
+    activeMethod: StatisticalMethod;
+    excludedReplicates: string[];
+    lfcThreshold: number;
+    padjThreshold: number;
+    minPhred: number;
+  };
+  nodes: Array<{
+    id: string;
+    type: GraphNodeType;
+    label: string;
+    description: string;
+    status: EpistemicStatus;
+    reason?: string;
+    metrics?: Record<string, string | number>;
+    doi?: string;
+    pmid?: string;
+    checksumSha256?: string;
+    toolName?: string;
+    toolVersion?: string;
+  }>;
+  edges: Array<{
+    id: string;
+    sourceId: string;
+    targetId: string;
+    relation: GraphEdgeType;
+  }>;
+  degSummary: {
+    testedGenes: number;
+    upCount: number;
+    downCount: number;
+    robustCount: number;
+    sensitiveCount: number;
+    topGenes: Array<{
+      gene: string;
+      pathway: string;
+      log2FoldChange: number;
+      padj: number;
+      regulation: 'Up' | 'Down' | 'NS';
+      robustness?: RobustnessLabel;
+    }>;
+  };
+  negativeResults: Array<{
+    id: string;
+    kind: NegativeResultKind;
+    title: string;
+    rationale: string;
+    evidenceIds: string[];
+    archivedAt: string;
+    severity?: DriftSeverity;
+  }>;
+  qcSummary?: {
+    totalReads: number;
+    gcPercent: number;
+    meanPhredQuality: number;
+    q30Percent: number;
+    verdict: 'PASS' | 'WARN' | 'FAIL';
+  };
+  datasetsMeta: Array<{
+    id: string;
+    name: string;
+    format: DatasetFile['format'];
+    sizeBytes: number;
+    checksumSha256: string;
+    isSyntheticFixture: boolean;
+  }>;
+  rawReadsPreview?: Array<{
+    datasetId: string;
+    name: string;
+    excerpt: string;
+  }>;
+  includeRawReads: boolean;
+  ruoDisclaimer: string;
+}
+
+export interface ShareSnapshot {
+  id: string;
+  token: string;
+  projectId: string;
+  createdAt: string;
+  createdBy: string;
+  revokedAt?: string;
+  includeRawReads: boolean;
+  snapshotSha256: string;
+  payload: SanitizedShareSnapshotPayload;
 }

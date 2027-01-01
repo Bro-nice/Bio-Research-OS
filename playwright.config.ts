@@ -25,7 +25,7 @@ export default defineConfig({
     trace: 'retain-on-failure',
   },
   webServer: {
-    command: `rm -rf /tmp/bio-research-os-e2e && mkdir -p /tmp/bio-research-os-e2e && PORT=${E2E_PORT} NODE_ENV=production BIO_DATA_DIR=/tmp/bio-research-os-e2e SESSION_SECRET=ci_playwright_smoke_secret_32bytes node dist/server.mjs`,
+    command: `rm -rf /tmp/bio-research-os-e2e && mkdir -p /tmp/bio-research-os-e2e && PORT=${E2E_PORT} NODE_ENV=test BIO_SERVE_DIST=true BIO_DATA_DIR=/tmp/bio-research-os-e2e SESSION_SECRET=ci_playwright_smoke_secret_32bytes node dist/server.mjs`,
     url: `http://127.0.0.1:${E2E_PORT}/api/health`,
     timeout: 30_000,
     reuseExistingServer: false,

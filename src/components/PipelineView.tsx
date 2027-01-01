@@ -378,14 +378,14 @@ export function PipelineView({
         </div>
       </header>
 
-      {/* Single-Line Sleek Parameter Toolbar */}
-      <section className="flex flex-wrap items-center gap-x-5 gap-y-2.5 pb-5 border-b border-[var(--border-hairline)] text-[12px]">
-        <label className="flex items-center gap-2 text-[var(--ink-muted)]">
-          <span>Input</span>
+      {/* Responsive Parameter Grid */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-[minmax(220px,1.4fr)_minmax(190px,1fr)_minmax(190px,1fr)_minmax(145px,0.75fr)] gap-3 pb-5 border-b border-[var(--border-hairline)] text-[12px] items-center">
+        <label className="flex items-center gap-2 text-[var(--ink-muted)] min-w-0">
+          <span className="shrink-0">Input</span>
           <select
             value={selectedFastq}
             onChange={(e) => setSelectedFastq(e.target.value)}
-            className="px-2.5 py-1 font-mono bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
+            className="flex-1 min-w-0 px-2.5 py-1 font-mono bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)] truncate"
           >
             {fastqFiles.length === 0 ? (
               <option value="">None</option>
@@ -398,8 +398,8 @@ export function PipelineView({
             )}
           </select>
         </label>
-        <label className="flex items-center gap-2 text-[var(--ink-muted)]">
-          <span>|log2FC|</span>
+        <label className="flex items-center gap-2 text-[var(--ink-muted)] min-w-0">
+          <span className="shrink-0">|log2FC|</span>
           <input
             type="range"
             aria-label="log2FC threshold slider"
@@ -408,7 +408,7 @@ export function PipelineView({
             max="4"
             value={lfcThreshold}
             onChange={(e) => setLfcThreshold(Math.max(0.2, Number(e.target.value) || 1.0))}
-            className="w-16 accent-[var(--accent-focus)]"
+            className="flex-1 min-w-[48px] accent-[var(--accent-focus)]"
           />
           <input
             type="number"
@@ -417,11 +417,11 @@ export function PipelineView({
             max="5"
             value={lfcThreshold}
             onChange={(e) => setLfcThreshold(Math.max(0.2, Number(e.target.value) || 1.0))}
-            className="w-20 px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
+            className="w-16 shrink-0 px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
           />
         </label>
-        <label className="flex items-center gap-2 text-[var(--ink-muted)]">
-          <span>FDR</span>
+        <label className="flex items-center gap-2 text-[var(--ink-muted)] min-w-0">
+          <span className="shrink-0">FDR</span>
           <input
             type="range"
             aria-label="FDR threshold slider"
@@ -430,7 +430,7 @@ export function PipelineView({
             max="0.2"
             value={Math.min(0.2, padjThreshold)}
             onChange={(e) => setPadjThreshold(Math.max(0.001, Number(e.target.value) || 0.05))}
-            className="w-16 accent-[var(--accent-focus)]"
+            className="flex-1 min-w-[48px] accent-[var(--accent-focus)]"
           />
           <input
             type="number"
@@ -439,18 +439,18 @@ export function PipelineView({
             max="0.5"
             value={padjThreshold}
             onChange={(e) => setPadjThreshold(Math.max(0.001, Number(e.target.value) || 0.05))}
-            className="w-20 px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
+            className="w-16 shrink-0 px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
           />
         </label>
-        <label className="flex items-center gap-2 text-[var(--ink-muted)]">
-          <span>min_phred</span>
+        <label className="flex items-center gap-2 text-[var(--ink-muted)] min-w-0">
+          <span className="shrink-0">min_phred</span>
           <input
             type="number"
             min="10"
             max="42"
             value={minPhred}
             onChange={(e) => handleSyncMinPhred(Math.max(10, Math.min(42, Number(e.target.value) || 30)))}
-            className="w-20 px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
+            className="flex-1 min-w-[60px] max-w-[84px] px-2 py-1 font-mono tabular-nums bg-[var(--bg-elevated)] border border-[var(--border-strong)] rounded-[2px] text-[var(--ink-primary)]"
           />
         </label>
       </section>
@@ -461,7 +461,7 @@ export function PipelineView({
           <span>Pre-flight statistical guardrails · PyDESeq2 (NB-GLM) requires raw integer counts</span>
           <span>Local Welch / Wilcoxon = exploratory sensitivity checks only</span>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+        <div className={`grid gap-2 ${guardrails.length === 1 ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'}`}>
           {guardrails.map((g) => (
             <div
               key={g.id}
@@ -649,7 +649,7 @@ export function PipelineView({
             rows={16}
             spellCheck={false}
             style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
-            className="w-full p-4 font-mono text-[12px] leading-relaxed rounded-[2px] border border-[var(--border-hairline)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus)]"
+            className="dark-scrollbar w-full p-4 font-mono text-[12px] leading-relaxed rounded-[2px] border border-[var(--border-hairline)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus)]"
           />
           {yamlError && <p className="text-[12px]" style={{ color: 'var(--status-invalid)' }}>{yamlError}</p>}
           {saveMessage && <p className="text-[12px]" style={{ color: 'var(--status-valid)' }}>{saveMessage}</p>}
@@ -695,7 +695,7 @@ export function PipelineView({
           </div>
           <pre
             style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
-            className="p-4 rounded-[2px] font-mono text-[12px] leading-relaxed overflow-x-auto"
+            className="dark-scrollbar p-4 rounded-[2px] font-mono text-[12px] leading-relaxed overflow-x-auto"
           >
             {nextflowText}
           </pre>
@@ -776,7 +776,7 @@ export function PipelineView({
 
           <pre
             style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
-            className="p-4 rounded-md font-mono text-[12px] leading-relaxed overflow-x-auto max-h-[340px]"
+            className="dark-scrollbar p-4 rounded-md font-mono text-[12px] leading-relaxed overflow-x-auto max-h-[340px]"
           >
             {containerFileTab === 'dockerfile'
               ? containerFiles.dockerfile
@@ -833,7 +833,7 @@ export function PipelineView({
         ) : (
           <pre
             style={{ backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' }}
-            className="p-4 rounded-[2px] font-mono text-[12px] leading-relaxed overflow-x-auto max-h-[260px]"
+            className="dark-scrollbar p-4 rounded-[2px] font-mono text-[12px] leading-relaxed overflow-x-auto max-h-[260px]"
           >
             {activeRun.steps.map((s) => `— ${s.name} (${s.tool} v${s.version}) · ${s.durationMs ?? 0}ms —\n${s.logs.join('\n')}`).join('\n\n')}
           </pre>

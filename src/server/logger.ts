@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { metrics, normalizeRouteForMetrics } from './metrics';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -15,13 +16,25 @@ const CONFIGURED_LEVEL: LogLevel = (() => {
   return raw === 'debug' || raw === 'info' || raw === 'warn' || raw === 'error' ? raw : 'info';
 })();
 
-const SECRET_KEYS = /password|secret|token|apikey|api_key|authorization|cookie|keyhash|salt|privatekey|email/i;
+const SECRET_KEYS = /password|secret|token|apikey|api_key|authorization|cookie|keyhash|salt|privatekey|email|ssn|mrn|prompt|rawcontent/i;
+
+/**
+ * Redacts PII/PHI/secrets from free-form strings before they enter JSON logs or OTel spans.
+ */
+export function scrubStringForTelemetry(input: string): string {
+  const clipped = input.length > 500 ? `${input.slice(0, 500)}…` : input;
+  return clipped
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|bio_[A-Za-z0-9_-]{8,}|snp_[a-f0-9]{16,})\b/g, '[REDACTED_SECRET]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
+    .replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[REDACTED_SSN]');
+}
 
 function sanitizeLogValue(value: unknown, depth = 0): unknown {
   if (depth > 4) return '[max-depth]';
   if (value === null || value === undefined) return value;
   if (typeof value === 'string') {
-    return value.length > 500 ? `${value.slice(0, 500)}…` : value;
+    return scrubStringForTelemetry(value);
   }
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (Array.isArray(value)) return value.slice(0, 20).map((v) => sanitizeLogValue(v, depth + 1));
@@ -32,7 +45,7 @@ function sanitizeLogValue(value: unknown, depth = 0): unknown {
     }
     return out;
   }
-  return String(value);
+  return scrubStringForTelemetry(String(value));
 }
 
 export interface LogRecord {
@@ -129,12 +142,16 @@ export function startSpan(name: string, parent?: { traceId?: string; parentSpanI
     name,
     startTimeMs,
     setAttribute(key, value) {
-      attributes[key] = value;
+      if (SECRET_KEYS.test(key)) {
+        attributes[key] = '[REDACTED]';
+        return;
+      }
+      attributes[key] = typeof value === 'string' ? scrubStringForTelemetry(value) : value;
     },
     end(status = 'ok', errorMsg) {
       if (ended) return;
       ended = true;
-      if (errorMsg) attributes['error.message'] = errorMsg.slice(0, 200);
+      if (errorMsg) attributes['error.message'] = scrubStringForTelemetry(errorMsg).slice(0, 200);
       const event: SpanExportEvent = {
         traceId,
         spanId,
@@ -178,7 +195,8 @@ export function tracingAndLoggingMiddleware(req: TracedRequest, res: Response, n
       ? req.headers['x-request-id'].replace(/[^a-zA-Z0-9_-]/g, '')
       : `req_${crypto.randomBytes(6).toString('hex')}`;
 
-  const span = startSpan(`${req.method} ${req.path}`, parsed);
+  const routeTemplate = normalizeRouteForMetrics(req.path);
+  const span = startSpan(`${req.method} ${routeTemplate}`, parsed);
   req.traceId = span.traceId;
   req.spanId = span.spanId;
   req.requestId = requestId;
@@ -187,20 +205,27 @@ export function tracingAndLoggingMiddleware(req: TracedRequest, res: Response, n
   res.setHeader('traceparent', formatTraceparent(span.traceId, span.spanId));
 
   res.on('finish', () => {
+    const durationMs = Number((performance.now() - span.startTimeMs).toFixed(2));
     span.setAttribute('http.method', req.method);
-    span.setAttribute('http.route', req.path);
+    span.setAttribute('http.route', routeTemplate);
     span.setAttribute('http.status_code', res.statusCode);
     span.end(res.statusCode >= 500 ? 'error' : 'ok');
 
     if (req.path.startsWith('/api/')) {
+      metrics.recordHttpRequest({
+        method: req.method,
+        path: req.path,
+        statusCode: res.statusCode,
+        durationMs,
+      });
       logger.info('http.request', {
         requestId,
         traceId: span.traceId,
         spanId: span.spanId,
         method: req.method,
-        path: req.path,
+        route: routeTemplate,
         status: res.statusCode,
-        durationMs: Number((performance.now() - span.startTimeMs).toFixed(2)),
+        durationMs,
       });
     }
   });

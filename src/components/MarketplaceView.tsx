@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Check, Plus, Puzzle, Trash2 } from 'lucide-react';
+import { Check, Lock, Plus, Puzzle, ShieldAlert, Trash2 } from 'lucide-react';
+import { canEnablePlugin, isCommunityPlugin } from '../lib/phase8';
 import type { BioPlugin, PluginCategory } from '../lib/plugins';
 import type { ResearchProject } from '../lib/types';
 
@@ -7,6 +8,7 @@ interface MarketplaceViewProps {
   project: ResearchProject;
   plugins: BioPlugin[];
   enabledIds: string[];
+  allowCommunityPlugins?: boolean;
   onTogglePlugin: (id: string) => void;
   onAddCustomPlugin: (plugin: BioPlugin) => void;
   onRemoveCustomPlugin: (id: string) => void;
@@ -23,6 +25,7 @@ const CATEGORIES: Array<{ id: 'all' | PluginCategory; label: string }> = [
 export function MarketplaceView({
   plugins,
   enabledIds,
+  allowCommunityPlugins = false,
   onTogglePlugin,
   onAddCustomPlugin,
   onRemoveCustomPlugin,
@@ -92,16 +95,35 @@ export function MarketplaceView({
           </button>
           <button
             type="button"
+            disabled={!allowCommunityPlugins}
             onClick={() => setShowBuilder((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12.5px] font-medium bg-[var(--ink-primary)] text-[var(--bg-canvas)] rounded-md cursor-pointer"
+            title={
+              allowCommunityPlugins
+                ? 'Publish a custom widget'
+                : 'Disabled while ALLOW_COMMUNITY_PLUGINS=false'
+            }
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12.5px] font-medium bg-[var(--ink-primary)] text-[var(--bg-canvas)] rounded-md cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
-            <Plus className="w-3.5 h-3.5" />
+            {allowCommunityPlugins ? <Plus className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
             Publish Custom Widget
           </button>
         </div>
       </header>
 
-      {showBuilder && (
+      {!allowCommunityPlugins && (
+        <div
+          className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-[12.5px] text-amber-900 dark:text-amber-200"
+          data-testid="community-plugins-frozen-banner"
+        >
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <span className="font-semibold">Community plugin execution is frozen (ALLOW_COMMUNITY_PLUGINS=false).</span>{' '}
+            Curated <span className="font-mono">Verified</span> built-in plugins remain active; unverified third-party and custom plugins are blocked to prevent supply-chain risk (OWASP A03 / LLM03).
+          </div>
+        </div>
+      )}
+
+      {allowCommunityPlugins && showBuilder && (
         <form
           onSubmit={handlePublish}
           className="border border-[var(--border-strong)] bg-[var(--bg-panel)] rounded-md p-5 space-y-4"
@@ -220,18 +242,35 @@ export function MarketplaceView({
               </div>
 
               <div className="flex items-center justify-between gap-2 pt-3 border-t border-[var(--border-hairline)]">
-                <button
-                  type="button"
-                  onClick={() => onTogglePlugin(plugin.id)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-md border cursor-pointer instrument-ease ${
-                    enabled
-                      ? 'border-[var(--status-valid)] text-[var(--status-valid)] bg-[var(--status-valid-bg)]'
-                      : 'border-[var(--border-strong)] bg-[var(--bg-panel)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]'
-                  }`}
-                >
-                  {enabled && <Check className="w-3.5 h-3.5" />}
-                  {enabled ? 'Enabled' : 'Install & Enable'}
-                </button>
+                {(() => {
+                  const guard = canEnablePlugin(plugin, allowCommunityPlugins);
+                  const blocked = !enabled && !guard.allowed;
+                  return (
+                    <button
+                      type="button"
+                      disabled={blocked}
+                      title={blocked ? guard.reason : undefined}
+                      onClick={() => onTogglePlugin(plugin.id)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-md border instrument-ease ${
+                        blocked
+                          ? 'border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--ink-muted)] opacity-60 cursor-not-allowed'
+                          : enabled
+                            ? 'border-[var(--status-valid)] text-[var(--status-valid)] bg-[var(--status-valid-bg)] cursor-pointer'
+                            : 'border-[var(--border-strong)] bg-[var(--bg-panel)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer'
+                      }`}
+                    >
+                      {blocked && <Lock className="w-3.5 h-3.5" />}
+                      {!blocked && enabled && <Check className="w-3.5 h-3.5" />}
+                      {blocked
+                        ? isCommunityPlugin(plugin)
+                          ? 'Frozen (Flag Off)'
+                          : 'Unavailable'
+                        : enabled
+                          ? 'Enabled'
+                          : 'Install & Enable'}
+                    </button>
+                  );
+                })()}
                 {plugin.custom && (
                   <button
                     type="button"

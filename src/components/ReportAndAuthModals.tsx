@@ -1,5 +1,17 @@
-import { useMemo, useState } from 'react';
-import { Check, CheckCircle2, Copy, Download, FileCode2, Globe, Package, Printer, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  FileCode2,
+  Globe,
+  Link2,
+  Package,
+  Printer,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { buildPublicationBundleHtml } from '../lib/publicationBundle';
 import { buildProjectReportMarkdown } from '../lib/reportGenerator';
 import { buildRoCrateZip } from '../lib/roCrateExport';
@@ -8,7 +20,7 @@ import {
   buildJsonLdExport,
   buildProvTurtleExport,
 } from '../lib/semanticExport';
-import type { AuthUser, ResearchProject } from '../lib/types';
+import type { AuthUser, ResearchProject, ShareSnapshot } from '../lib/types';
 
 type ExportPreviewTab = 'publication' | 'html' | 'markdown' | 'jsonld' | 'turtle';
 
@@ -28,13 +40,37 @@ export function ReportModal({
   open,
   onClose,
   project,
+  onCreateShareSnapshot,
+  onListShareSnapshots,
+  onRevokeShareSnapshot,
 }: {
   open: boolean;
   onClose: () => void;
   project: ResearchProject;
+  onCreateShareSnapshot?: (includeRawReads: boolean) => Promise<ShareSnapshot>;
+  onListShareSnapshots?: () => Promise<Array<Omit<ShareSnapshot, 'payload'>>>;
+  onRevokeShareSnapshot?: (snapshotId: string) => Promise<void>;
 }) {
   const [exportingCrate, setExportingCrate] = useState(false);
   const [tab, setTab] = useState<ExportPreviewTab>('publication');
+  const [includeRawReads, setIncludeRawReads] = useState(false);
+  const [creatingShare, setCreatingShare] = useState(false);
+  const [shareError, setShareError] = useState('');
+  const [snapshots, setSnapshots] = useState<Array<Omit<ShareSnapshot, 'payload'>>>([]);
+  const [copiedToken, setCopiedToken] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || !onListShareSnapshots) return;
+    let cancelled = false;
+    onListShareSnapshots()
+      .then((list) => {
+        if (!cancelled) setSnapshots(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, project.id, onListShareSnapshots]);
 
   const exports = useMemo(() => {
     if (!open) return null;
@@ -148,6 +184,96 @@ export function ReportModal({
           )}
         </div>
 
+        {onCreateShareSnapshot && (
+          <div className="px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)]/50 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-[var(--ink-primary)]">
+                  <Link2 className="w-3.5 h-3.5" />
+                  Read-Only Verifiable Share Link
+                </span>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeRawReads}
+                    onChange={(e) => setIncludeRawReads(e.target.checked)}
+                    className="rounded-[2px]"
+                  />
+                  Include raw sequencing read excerpts (off by default)
+                </label>
+              </div>
+              <button
+                type="button"
+                disabled={creatingShare}
+                onClick={async () => {
+                  setCreatingShare(true);
+                  setShareError('');
+                  try {
+                    const created = await onCreateShareSnapshot(includeRawReads);
+                    const { payload: _omit, ...summary } = created;
+                    setSnapshots((prev) => [summary, ...prev]);
+                  } catch (err) {
+                    setShareError(err instanceof Error ? err.message : 'Failed to create snapshot.');
+                  } finally {
+                    setCreatingShare(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--ink-primary)] rounded-[2px] cursor-pointer disabled:opacity-45"
+              >
+                <Link2 className="w-3 h-3" />
+                {creatingShare ? 'Creating…' : 'Create Immutable Snapshot'}
+              </button>
+            </div>
+            {shareError && (
+              <p className="text-[11px] text-red-700 dark:text-red-300">{shareError}</p>
+            )}
+            {snapshots.length > 0 && (
+              <ul className="space-y-1.5 max-h-28 overflow-y-auto">
+                {snapshots.map((snap) => {
+                  const shareUrl = `${window.location.origin}/?snapshot=${encodeURIComponent(snap.token)}`;
+                  return (
+                    <li
+                      key={snap.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-[var(--bg-elevated)] border border-[var(--border-hairline)] rounded-[2px] font-mono text-[10.5px]"
+                    >
+                      <div className="min-w-0 flex-1 truncate text-[var(--ink-secondary)]">
+                        <span className="font-semibold text-[var(--ink-primary)]">{snap.id}</span> · sha:{snap.snapshotSha256.slice(0, 10)} · {snap.includeRawReads ? 'with raw reads' : 'PII & reads stripped'}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                            setCopiedToken(snap.token);
+                            setTimeout(() => setCopiedToken(null), 1600);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 border border-[var(--border-hairline)] rounded-[2px] text-[var(--ink-primary)] hover:border-[var(--accent-primary)] cursor-pointer"
+                        >
+                          {copiedToken === snap.token ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          {copiedToken === snap.token ? 'Copied' : 'Copy Link'}
+                        </button>
+                        {onRevokeShareSnapshot && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onRevokeShareSnapshot(snap.id);
+                              setSnapshots((prev) => prev.filter((s) => s.id !== snap.id));
+                            }}
+                            aria-label={`Revoke ${snap.id}`}
+                            className="p-1 text-[var(--ink-muted)] hover:text-red-600 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+
         <div className="px-5 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)] flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
@@ -184,7 +310,7 @@ export function ReportModal({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-40 rounded-[2px] instrument-ease cursor-pointer"
           >
             <Package className="w-3.5 h-3.5" />
-            {exportingCrate ? 'Bundling…' : 'RO-Crate 1.1 (.zip)'}
+            {exportingCrate ? 'Bundling…' : 'RO-Crate 1.3 (.zip)'}
           </button>
           <button
             type="button"
