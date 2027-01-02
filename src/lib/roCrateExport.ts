@@ -1,5 +1,9 @@
 import JSZip from 'jszip';
-import { generateNextflowConfig, generateNextflowSamplesheet } from './bioinformatics';
+import {
+  generateNextflowConfig,
+  generateNextflowSamplesheet,
+  parseCountMatrixCsv,
+} from './bioinformatics';
 import { generateContainerBundleFiles } from './containerize';
 import { analyzeProjectDrift } from './driftDetection';
 import {
@@ -262,8 +266,11 @@ export async function buildRoCrateMetadata(
 
   const datasetParts: Array<{ '@id': string }> = [];
   const datasetEntities: Array<Record<string, unknown>> = [];
+  const usedDatasetIds = new Set<string>();
   for (const ds of project.datasets) {
-    const entityId = `datasets/${ds.name}`;
+    const baseEntityId = `datasets/${ds.name}`;
+    const entityId = usedDatasetIds.has(baseEntityId) ? `datasets/${ds.id}_${ds.name}` : baseEntityId;
+    usedDatasetIds.add(entityId);
     const sha = await recordHash(entityId, ds.rawContent || `${ds.id}:${ds.name}:${ds.sizeBytes}`, ds.checksumSha256);
     datasetParts.push({ '@id': entityId });
     datasetEntities.push({
@@ -408,9 +415,15 @@ export async function buildRoCrateMetadata(
     },
   ];
 
-  const primaryMatrix = [...project.datasets]
-    .reverse()
-    .find((d) => d.format === 'csv' || d.format === 'tsv');
+  const primaryMatrix =
+    [...project.datasets]
+      .reverse()
+      .find(
+        (d) =>
+          (d.format === 'csv' || d.format === 'tsv') &&
+          parseCountMatrixCsv(d.rawContent).length > 0
+      ) ??
+    [...project.datasets].reverse().find((d) => d.format === 'csv' || d.format === 'tsv');
   const nCtrl = project.degResults[0]?.controlCounts.length ?? 0;
   const nTrt = project.degResults[0]?.treatedCounts.length ?? 0;
 

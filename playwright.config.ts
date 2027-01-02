@@ -17,7 +17,19 @@ export default defineConfig({
     timeout: 15_000,
   },
   retries: process.env.CI ? 1 : 0,
+  workers: 1,
   reporter: process.env.CI ? [['list'], ['github']] : [['list']],
+  projects: [
+    {
+      name: 'smoke',
+      testMatch: /smoke\.spec\.ts/,
+    },
+    {
+      name: 'acceptance',
+      testMatch: /acceptance\.spec\.ts/,
+      dependencies: ['smoke'],
+    },
+  ],
   use: {
     baseURL: `http://127.0.0.1:${E2E_PORT}`,
     headless: true,

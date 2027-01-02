@@ -305,7 +305,9 @@ export function CanvasVolcanoPlot({
     }
 
     // Collision-free halo-outlined gene labels with threshold-line clearance
-    const placedBoxes: Array<{ left: number; right: number; top: number; bottom: number }> = [];
+    const placedBoxes: Array<{ gene: string; left: number; right: number; top: number; bottom: number }> = [];
+    const labelPadX = 10;
+    const labelPadY = 7;
     const labelCandidates = [...geometry.points]
       .sort(
         (a, b) =>
@@ -317,9 +319,14 @@ export function CanvasVolcanoPlot({
 
     const geneOffsets: Record<string, Array<{ dx: number; dy: number }>> = {
       VEGFA: [
-        { dx: 18, dy: -16 },
-        { dx: 0, dy: -18 },
-        { dx: 24, dy: 16 },
+        { dx: 20, dy: -18 },
+        { dx: 0, dy: -22 },
+        { dx: 28, dy: 18 },
+      ],
+      CDK4: [
+        { dx: -20, dy: 20 },
+        { dx: -28, dy: -16 },
+        { dx: 0, dy: 26 },
       ],
       CCND1: [
         { dx: -16, dy: -18 },
@@ -351,16 +358,20 @@ export function CanvasVolcanoPlot({
       const textH = 12;
 
       const baseOffsets = [
-        { dx: 0, dy: -12 },
-        { dx: 0, dy: 18 },
-        { dx: -Math.max(22, halfW * 0.75), dy: -14 },
-        { dx: Math.max(22, halfW * 0.75), dy: -14 },
-        { dx: -Math.max(26, halfW * 0.9), dy: 16 },
-        { dx: Math.max(26, halfW * 0.9), dy: 16 },
-        { dx: 0, dy: -26 },
-        { dx: 0, dy: 30 },
-        { dx: -Math.max(36, halfW + 10), dy: 4 },
-        { dx: Math.max(36, halfW + 10), dy: 4 },
+        { dx: 0, dy: -13 },
+        { dx: 0, dy: 19 },
+        { dx: -Math.max(24, halfW * 0.8), dy: -16 },
+        { dx: Math.max(24, halfW * 0.8), dy: -16 },
+        { dx: -Math.max(28, halfW * 0.95), dy: 18 },
+        { dx: Math.max(28, halfW * 0.95), dy: 18 },
+        { dx: 0, dy: -30 },
+        { dx: 0, dy: 34 },
+        { dx: -Math.max(40, halfW + 14), dy: 4 },
+        { dx: Math.max(40, halfW + 14), dy: 4 },
+        { dx: -Math.max(36, halfW + 10), dy: -28 },
+        { dx: Math.max(36, halfW + 10), dy: -28 },
+        { dx: -Math.max(36, halfW + 10), dy: 32 },
+        { dx: Math.max(36, halfW + 10), dy: 32 },
       ];
       const candidates = [...(geneOffsets[pt.row.gene] ?? []), ...baseOffsets].map((o) => ({
         x: pt.sx + o.dx,
@@ -369,6 +380,7 @@ export function CanvasVolcanoPlot({
       }));
 
       const makeBox = (cx: number, cy: number) => ({
+        gene: pt.row.gene,
         left: cx - halfW,
         right: cx + halfW,
         top: cy - textH,
@@ -384,10 +396,10 @@ export function CanvasVolcanoPlot({
       const collides = (box: { left: number; right: number; top: number; bottom: number }) =>
         placedBoxes.some(
           (p) =>
-            box.left < p.right + 4 &&
-            box.right + 4 > p.left &&
-            box.top < p.bottom + 3 &&
-            box.bottom + 3 > p.top
+            box.left < p.right + labelPadX &&
+            box.right + labelPadX > p.left &&
+            box.top < p.bottom + labelPadY &&
+            box.bottom + labelPadY > p.top
         );
 
       const fit =
@@ -419,6 +431,15 @@ export function CanvasVolcanoPlot({
       ctx.fillStyle = inkPrimary;
       ctx.fillText(pt.row.gene, fit.x, fit.y);
     }
+    canvas.dataset.placedLabels = JSON.stringify(
+      placedBoxes.map((b) => ({
+        gene: b.gene,
+        left: Number(b.left.toFixed(1)),
+        right: Number(b.right.toFixed(1)),
+        top: Number(b.top.toFixed(1)),
+        bottom: Number(b.bottom.toFixed(1)),
+      }))
+    );
 
     // Threshold label
     ctx.font = '400 11px "JetBrains Mono", monospace';

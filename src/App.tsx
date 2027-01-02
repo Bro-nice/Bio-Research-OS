@@ -995,8 +995,13 @@ export default function App() {
     showToast(`Switched session to ${data.user.name}`);
   };
 
-  const handleGoogleLogin = async () => {
-    const { user: fbUser, accessToken } = await signInWithGoogleDrive();
+  const handleGoogleLogin = async (): Promise<boolean> => {
+    const signInResult = await signInWithGoogleDrive();
+    if (!signInResult) {
+      showToast('Google sign-in cancelled.');
+      return false;
+    }
+    const { user: fbUser, accessToken } = signInResult;
     setGoogleAccessToken(accessToken);
     setGoogleEmail(fbUser.email ?? null);
     const data = await authFetch('/api/auth/google', {
@@ -1007,6 +1012,7 @@ export default function App() {
     setUser(data.user);
     await loadWorkspace(data.token);
     showToast(`Signed in with Google as ${data.user.name}`);
+    return true;
   };
 
   const handleGoogleSignOut = async () => {

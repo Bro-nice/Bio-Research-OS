@@ -82,8 +82,19 @@ export function MultivariatePlotsPanel({
     const xs = degRows.map((d) => Math.log10(Math.max(0, d.baseMean) + 1));
     const dataMinX = xs.length > 0 ? Math.min(...xs) : 0;
     const dataMaxX = xs.length > 0 ? Math.max(...xs) : 3;
-    const minX = xs.length > 0 ? Math.max(0, Math.floor((dataMinX - 0.12) * 4) / 4) : 0;
-    const maxX = Math.max(minX + 0.5, Math.ceil((dataMaxX + 0.12) * 4) / 4);
+    const rawMinX = xs.length > 0 ? Math.max(0, dataMinX - 0.04) : 0;
+    const rawMaxX = xs.length > 0 ? dataMaxX + 0.04 : 3;
+    const rawSpanX = Math.max(0.5, rawMaxX - rawMinX);
+    const stepCandidates = [0.25, 0.5, 1, 2, 5];
+    const niceStepX =
+      stepCandidates.find((step) => {
+        const lo = Math.max(0, Math.floor(rawMinX / step) * step);
+        const hi = Math.ceil(rawMaxX / step) * step;
+        const count = Math.round((hi - lo) / step) + 1;
+        return count >= 3 && count <= 6 && hi - lo >= rawSpanX * 0.9;
+      }) ?? 0.5;
+    const minX = xs.length > 0 ? Math.max(0, Math.floor(rawMinX / niceStepX) * niceStepX) : 0;
+    const maxX = Math.max(minX + niceStepX * 2, Math.ceil(rawMaxX / niceStepX) * niceStepX);
     const maxAbsY = Math.max(
       2.5,
       Math.ceil(Math.max(...degRows.map((d) => Math.abs(d.log2FoldChange)), 2) * 1.15)
@@ -94,12 +105,11 @@ export function MultivariatePlotsPanel({
     const yStep = maxAbsY > 5 ? 2 : 1;
     for (let t = -Math.floor(maxAbsY); t <= Math.floor(maxAbsY); t += yStep) yTicks.push(t);
     const xTicks: number[] = [];
-    const spanX = maxX - minX;
-    const tickCount = 5;
-    for (let i = 0; i < tickCount; i += 1) {
-      xTicks.push(Number((minX + (spanX * i) / (tickCount - 1)).toFixed(2)));
+    for (let t = minX; t <= maxX + niceStepX * 1e-6; t += niceStepX) {
+      xTicks.push(Number(t.toFixed(4)));
     }
-    return { w, h, padL, padR, padT, padB, plotW, plotH, minX, maxX, maxAbsY, sx, sy, yTicks, xTicks };
+    const xTickDecimals = niceStepX >= 1 ? 0 : niceStepX === 0.5 ? 1 : 2;
+    return { w, h, padL, padR, padT, padB, plotW, plotH, minX, maxX, maxAbsY, sx, sy, yTicks, xTicks, xTickDecimals };
   }, [degRows]);
 
   const pcaGeom = useMemo(() => {
@@ -223,7 +233,7 @@ export function MultivariatePlotsPanel({
                     fontFamily="JetBrains Mono, monospace"
                     fontSize={10.5}
                   >
-                    {Number.isInteger(t) ? t : t.toFixed(1)}
+                    {t.toFixed(maStats.xTickDecimals)}
                   </text>
                 </g>
               ))}

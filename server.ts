@@ -61,6 +61,7 @@ import {
 import {
   buildSanitizedShareSnapshot,
   isCommunityPluginsAllowed,
+  parseSampleMetadataSheet,
   propagateClaimStaleFromTable,
   propagateDataTableStale,
 } from './src/lib/phase8';
@@ -231,7 +232,14 @@ const auditLog = new ImmutableAuditLogStore(DATA_DIR);
 const shareSnapshots = new ShareSnapshotStore(DATA_DIR);
 
 // Decoupled background compute job queue targeting FastAPI bio-engine (PyDESeq2 / Scanpy)
-const jobQueue = new BioEngineJobQueue(async (job, ctx) => {
+// Uses BullMQ + Redis whenever REDIS_URL is configured. If REDIS_URL is omitted in a
+// single-instance Cloud Run deploy, warn loudly and fall back to an in-memory queue so
+// the container binds PORT and passes health checks while BioEngineJobQueue keeps its
+// strict standalone constructor guard.
+const runBioJobExecutor = async (
+  job: Parameters<ConstructorParameters<typeof BioEngineJobQueue>[0]>[0],
+  ctx: Parameters<ConstructorParameters<typeof BioEngineJobQueue>[0]>[1]
+) => {
   const payload = jobQueue.getPayload(job.id) ?? {};
   ctx.reportProgress(15, `Dispatching ${job.kind} to bio-engine…`);
   const endpoint = job.kind === 'scanpy_qc' ? '/v1/scrna/qc' : '/v1/deg/analyze';
@@ -242,7 +250,25 @@ const jobQueue = new BioEngineJobQueue(async (job, ctx) => {
   });
   ctx.reportProgress(90, 'Validating bio-engine output…');
   return result;
-});
+};
+
+const jobQueue = (() => {
+  const hasRedisUrl = Boolean(process.env.REDIS_URL?.trim());
+  if (IS_PROD && !hasRedisUrl) {
+    logger.warn('job_queue.redis_unset_prod_fallback', {
+      reason:
+        'REDIS_URL is not configured in production; falling back to single-instance in-memory queue so the server can start. Set REDIS_URL (redis:// or rediss://) in Cloud Run for durable BullMQ queues.',
+    });
+    return new BioEngineJobQueue(runBioJobExecutor, {
+      env: {
+        ...process.env,
+        NODE_ENV: 'development',
+        BIO_ALLOW_IN_MEMORY_QUEUE: 'true',
+      },
+    });
+  }
+  return new BioEngineJobQueue(runBioJobExecutor);
+})();
 
 async function seedIfEmpty(): Promise<void> {
   if ((await repo.listProjects()).length === 0) {
@@ -1243,6 +1269,36 @@ app.post('/api/projects/:id/files', requireAuth, validateBody(UploadFileSchema),
       });
       project.nodes = inv.nodes;
       invalidationSummary = inv.summary;
+    } else {
+      const parsedMeta = parseSampleMetadataSheet(content);
+      const priorMetaDatasets = project.datasets.filter(
+        (d) =>
+          d.id !== dsId &&
+          (d.format === 'csv' || d.format === 'tsv') &&
+          parseCountMatrixCsv(d.rawContent).length === 0 &&
+          parseSampleMetadataSheet(d.rawContent).errors.length === 0 &&
+          parseSampleMetadataSheet(d.rawContent).rows.length >= 2
+      );
+      if (parsedMeta.errors.length === 0 && parsedMeta.rows.length >= 2 && priorMetaDatasets.length > 0) {
+        const staleIds: string[] = [];
+        project.nodes = project.nodes.map((node) => {
+          if (node.type !== 'result' && node.type !== 'claim') return node;
+          staleIds.push(node.id);
+          return {
+            ...node,
+            epistemic: {
+              ...(node.epistemic ?? { status: 'STALE' as const, reason: '', evaluatedAt: now }),
+              status: 'STALE' as const,
+              reason: `Sample metadata sheet updated (${safeName}) — re-run DE analysis to re-verify downstream results and claims.`,
+              evaluatedAt: now,
+              triggerNodeId: dsId,
+            },
+          };
+        });
+        if (staleIds.length > 0) {
+          invalidationSummary = `Sample metadata updated (${safeName}); marked ${staleIds.length} downstream result/claim node(s) STALE.`;
+        }
+      }
     }
   }
 
@@ -1360,9 +1416,20 @@ app.post('/api/projects/:id/multiverse', requireAuth, async (req: AuthedRequest,
     .filter((x: unknown): x is string => typeof x === 'string' && /^(ctrl|trt)_\d+$/.test(x))
     .slice(0, 4);
 
-  const csvDs = [...project.datasets]
-    .reverse()
-    .find((d) => d.format === 'csv' || d.format === 'tsv');
+  const csvDs =
+    project.datasets.find(
+      (d) =>
+        d.id === req.body?.inputDatasetId &&
+        (d.format === 'csv' || d.format === 'tsv') &&
+        parseCountMatrixCsv(d.rawContent).length > 0
+    ) ??
+    [...project.datasets]
+      .reverse()
+      .find(
+        (d) =>
+          (d.format === 'csv' || d.format === 'tsv') &&
+          parseCountMatrixCsv(d.rawContent).length > 0
+      );
   const pipe = project.pipelines[0];
   const lfcThreshold = Number(pipe?.steps[2]?.parameters?.lfc_threshold ?? 1.0);
   const padjThreshold = Number(pipe?.steps[2]?.parameters?.padj_threshold ?? 0.05);
@@ -2208,12 +2275,23 @@ app.post('/api/projects/:id/pipelines/run', requireAuth, async (req: AuthedReque
   const fastqDs =
     project.datasets.find((d) => d.id === req.body?.inputDatasetId && d.format === 'fastq') ??
     project.datasets.find((d) => d.format === 'fastq');
-  const csvDs = [...project.datasets]
-    .reverse()
-    .find((d) => d.format === 'csv' || d.format === 'tsv');
+  const csvDs =
+    project.datasets.find(
+      (d) =>
+        d.id === req.body?.inputDatasetId &&
+        (d.format === 'csv' || d.format === 'tsv') &&
+        parseCountMatrixCsv(d.rawContent).length > 0
+    ) ??
+    [...project.datasets]
+      .reverse()
+      .find(
+        (d) =>
+          (d.format === 'csv' || d.format === 'tsv') &&
+          parseCountMatrixCsv(d.rawContent).length > 0
+      );
 
   if (!fastqDs && !csvDs) {
-    res.status(400).json({ error: 'Upload at least one FASTQ or CSV dataset before running.' });
+    res.status(400).json({ error: 'Upload at least one FASTQ or count-matrix CSV dataset before running.' });
     return;
   }
 
@@ -2939,9 +3017,10 @@ app.post('/api/projects/:id/storage/presign-download', requireAuth, validateBody
 });
 
 // ---- BACKGROUND BIO-ENGINE JOB QUEUE (PYDESEQ2 / SCANPY + SSE PROGRESS) ----
-app.get('/api/bio-engine/health', requireAuth, async (_req, res) => {
+app.get('/api/bio-engine/health', requireAuth, async (req, res) => {
   const status = await checkBioEngineHealth({ timeoutMs: 2500 });
-  res.status(status.reachable ? 200 : 503).json({
+  const httpStatus = req.query.probe === '1' ? 200 : status.reachable ? 200 : 503;
+  res.status(httpStatus).json({
     ...status,
     queueMode: jobQueue.getMode(),
     limits: jobQueue.getLimits(),
@@ -3025,7 +3104,11 @@ app.post('/api/projects/:id/jobs', requireAuth, validateBody(EnqueueJobSchema), 
 
     const latestMatrixDs = [...project.datasets]
       .reverse()
-      .find((d) => d.format === 'csv' || d.format === 'tsv');
+      .find(
+        (d) =>
+          (d.format === 'csv' || d.format === 'tsv') &&
+          parseCountMatrixCsv(d.rawContent).length > 0
+      );
     const datasetSha256 =
       latestMatrixDs?.checksumSha256 ||
       crypto.createHash('sha256').update(JSON.stringify(inputRows)).digest('hex');

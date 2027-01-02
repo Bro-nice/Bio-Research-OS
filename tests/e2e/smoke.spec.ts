@@ -61,11 +61,14 @@ test.describe('Bio-Research OS Stabilization Smoke Suite', () => {
     // Wait briefly for initial bootstrap / SSE sync heartbeat to settle
     await expect(page.getByText('Sync:')).toBeVisible();
 
-    // Open Command Palette (⌘K) and verify build provenance footer
+    // Open Command Palette (⌘K) and verify build provenance footer matches /health exactly
+    const healthRes = await page.request.get('/health');
+    expect(healthRes.status()).toBe(200);
+    const healthJson = (await healthRes.json()) as { buildSha: string };
     await page.locator('button[title="Command Palette (⌘K)"]').click();
     const provenance = page.getByTestId('build-provenance');
     await expect(provenance).toBeVisible();
-    await expect(provenance).toHaveText(/build\s+[a-z0-9_.-]+\s+·\s+/i);
+    await expect(provenance).toContainText(`build ${healthJson.buildSha} ·`);
     await page.keyboard.press('Escape');
 
     expect(consoleErrors, `Console errors: ${consoleErrors.join('\n')}`).toEqual([]);
@@ -461,5 +464,136 @@ test.describe('Bio-Research OS Stabilization Smoke Suite', () => {
       .locator('aside[aria-label="Primary workspace navigation"] button[title="Notebook"]')
       .click();
     await expect(page.getByTestId('pyodide-upgrade-path')).toBeVisible();
+  });
+
+  test('10. Phase 10 UI polish: Volcano label clearance, MA nice ticks, balanced Pipelines guardrails, and Top Loci Status padding', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/', { waitUntil: 'load' });
+    await expect(page.locator('table').first()).toBeVisible();
+
+    // Manuscript Top Regulated Loci Status column has >= 12px right padding (pr-3)
+    const statusPadding = await page.evaluate(() => {
+      const table = document.querySelector('table');
+      if (!table) return null;
+      const th = Array.from(table.querySelectorAll('thead th')).find(
+        (el) => el.textContent?.trim() === 'Status'
+      );
+      const td = table.querySelector('tbody tr td:last-child');
+      if (!th || !td) return null;
+      return {
+        thPadRight: parseFloat(window.getComputedStyle(th).paddingRight || '0'),
+        tdPadRight: parseFloat(window.getComputedStyle(td).paddingRight || '0'),
+      };
+    });
+    expect(statusPadding).not.toBeNull();
+    expect(statusPadding!.thPadRight).toBeGreaterThanOrEqual(12);
+    expect(statusPadding!.tdPadRight).toBeGreaterThanOrEqual(12);
+
+    // Pipelines Pre-flight guardrail grid has zero orphan space
+    await page
+      .locator('aside[aria-label="Primary workspace navigation"] button[title="Pipelines"]')
+      .click();
+    const guardrailSection = page.locator('section[aria-label="Pre-flight statistical guardrails"]');
+    await expect(guardrailSection).toBeVisible();
+    const gridMetrics = await guardrailSection.evaluate((section) => {
+      const cards = Array.from(
+        section.querySelectorAll<HTMLElement>('[data-testid="preflight-guardrail-card"]')
+      );
+      const grid = cards[0]?.parentElement;
+      if (!grid || cards.length === 0) return null;
+      const gridRect = grid.getBoundingClientRect();
+      const rows = new Map<number, DOMRect[]>();
+      for (const c of cards) {
+        const r = c.getBoundingClientRect();
+        const key = Math.round(r.top);
+        const list = rows.get(key) ?? [];
+        list.push(r);
+        rows.set(key, list);
+      }
+      const rowSummaries = Array.from(rows.values()).map((rects) => ({
+        count: rects.length,
+        minLeft: Math.min(...rects.map((r) => r.left)),
+        maxRight: Math.max(...rects.map((r) => r.right)),
+      }));
+      return {
+        cardCount: cards.length,
+        gridLeft: gridRect.left,
+        gridRight: gridRect.right,
+        rowSummaries,
+      };
+    });
+    expect(gridMetrics).not.toBeNull();
+    expect(gridMetrics!.cardCount).toBeGreaterThanOrEqual(1);
+    for (const row of gridMetrics!.rowSummaries) {
+      expect(
+        gridMetrics!.gridRight - row.maxRight,
+        `Orphan space on Pipelines guardrail row (${row.count} cards)`
+      ).toBeLessThanOrEqual(2);
+    }
+
+    // Visuals: Figure 1 Volcano zero overlapping label boxes at 1440x900 and 1280x720
+    await page
+      .locator('aside[aria-label="Primary workspace navigation"] button[title="Visuals"]')
+      .click();
+    const volcanoCanvas = page.locator('canvas[aria-label^="High-scale canvas volcano plot"]');
+    await expect(volcanoCanvas).toBeVisible();
+
+    for (const vp of VIEWPORTS) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await expect
+        .poll(async () => volcanoCanvas.getAttribute('data-placed-labels'))
+        .not.toBeNull();
+      const rawLabels = await volcanoCanvas.getAttribute('data-placed-labels');
+      const labels = JSON.parse(rawLabels || '[]') as Array<{
+        gene: string;
+        left: number;
+        right: number;
+        top: number;
+        bottom: number;
+      }>;
+      expect(labels.length, `Expected placed Volcano labels at ${vp.name}`).toBeGreaterThanOrEqual(4);
+      for (let i = 0; i < labels.length; i += 1) {
+        for (let j = i + 1; j < labels.length; j += 1) {
+          const a = labels[i];
+          const b = labels[j];
+          const overlaps =
+            a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+          expect(
+            overlaps,
+            `Volcano label overlap at ${vp.name} between ${a.gene} and ${b.gene}`
+          ).toBe(false);
+        }
+      }
+    }
+
+    // Figure 4 MA Plot X-axis uses deterministic nice-number ticks
+    const multivariateTab = page.getByRole('tab', { name: 'Multivariate & QC' });
+    await multivariateTab.click();
+    const maSvg = page.locator('svg[aria-label="MA plot of mean expression versus log2 fold change"]');
+    await expect(maSvg).toBeVisible();
+    const xTickLabels = await maSvg.locator('text').evaluateAll((nodes) => {
+      const svgRect = nodes[0]?.closest('svg')?.getBoundingClientRect();
+      if (!svgRect) return [];
+      return nodes
+        .filter((n) => {
+          const r = n.getBoundingClientRect();
+          const txt = (n.textContent ?? '').trim();
+          return (
+            /^\d+(\.\d+)?$/.test(txt) &&
+            r.top > svgRect.top + svgRect.height * 0.72 &&
+            r.bottom < svgRect.bottom - 14
+          );
+        })
+        .map((n) => Number((n.textContent ?? '').trim()));
+    });
+    expect(xTickLabels.length).toBeGreaterThanOrEqual(3);
+    for (let i = 1; i < xTickLabels.length; i += 1) {
+      const step = Number((xTickLabels[i] - xTickLabels[i - 1]).toFixed(4));
+      expect([0.25, 0.5, 1, 2, 5], `Non-nice MA X-axis step: ${step} (${xTickLabels.join(', ')})`).toContain(
+        step
+      );
+    }
   });
 });

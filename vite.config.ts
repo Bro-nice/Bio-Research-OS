@@ -6,16 +6,27 @@ import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+function normalizeShortSha(raw: string | undefined): string {
+  const cleaned = (raw ?? '').trim();
+  if (!cleaned || cleaned === 'unknown') return '';
+  return cleaned.slice(0, 7);
+}
+
 function resolveGitShortSha(): string {
   const fromEnv =
-    process.env.VITE_GIT_SHA?.trim() ||
-    process.env.GITHUB_SHA?.trim() ||
-    process.env.SOURCE_VERSION?.trim();
-  if (fromEnv) return fromEnv.slice(0, 7);
+    normalizeShortSha(process.env.VITE_GIT_SHA) ||
+    normalizeShortSha(process.env.GITHUB_SHA) ||
+    normalizeShortSha(process.env.COMMIT_SHA) ||
+    normalizeShortSha(process.env.SOURCE_VERSION);
+  if (fromEnv) return fromEnv;
   try {
-    return execSync('git rev-parse --short=7 HEAD', { stdio: ['ignore', 'pipe', 'ignore'] })
-      .toString()
-      .trim();
+    return (
+      normalizeShortSha(
+        execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] })
+          .toString()
+          .trim()
+      ) || 'unknown'
+    );
   } catch {
     return 'unknown';
   }

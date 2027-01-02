@@ -54,10 +54,37 @@ export function initGoogleAuth(
   });
 }
 
+function getFirebaseErrorCode(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    return String((err as { code?: unknown }).code ?? '');
+  }
+  return '';
+}
+
+export function isGooglePopupDismissed(err: unknown): boolean {
+  const code = getFirebaseErrorCode(err);
+  return code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request';
+}
+
+export function formatGoogleAuthError(err: unknown): string {
+  const code = getFirebaseErrorCode(err);
+  if (code === 'auth/popup-blocked') {
+    return 'Google sign-in popup was blocked by your browser. Please allow popups for this site and try again.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This domain is not authorized for Google sign-in in Firebase Authentication settings.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while connecting to Google sign-in. Check your connection and try again.';
+  }
+  return err instanceof Error ? err.message : 'Google sign-in failed.';
+}
+
 export async function signInWithGoogleDrive(): Promise<{
   user: User;
   accessToken: string;
-}> {
+} | null> {
+  if (isSigningIn) return null;
   isSigningIn = true;
   try {
     const result = await signInWithPopup(auth, provider);
@@ -67,6 +94,11 @@ export async function signInWithGoogleDrive(): Promise<{
     }
     cachedDriveAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedDriveAccessToken };
+  } catch (err) {
+    if (isGooglePopupDismissed(err)) {
+      return null;
+    }
+    throw new Error(formatGoogleAuthError(err));
   } finally {
     isSigningIn = false;
   }

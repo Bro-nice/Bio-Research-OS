@@ -1260,6 +1260,32 @@ test('resolveBuildProvenance injects short SHA, reads dist/build-info.json, and 
     });
     assert.equal(fromEnv.buildSha, 'deadbee');
     assert.equal(fromEnv.buildTime, '2026-12-31T13:00:00Z');
+
+    // Precedence chain: GITHUB_SHA -> COMMIT_SHA -> SOURCE_VERSION, skipping "unknown"
+    assert.equal(
+      resolveBuildProvenance({
+        cwd: tmpDir,
+        env: { VITE_GIT_SHA: 'unknown', GITHUB_SHA: '1111111aaaa', COMMIT_SHA: '2222222bbbb', SOURCE_VERSION: '3333333cccc' },
+        tryGit: false,
+      }).buildSha,
+      '1111111'
+    );
+    assert.equal(
+      resolveBuildProvenance({
+        cwd: tmpDir,
+        env: { COMMIT_SHA: '2222222bbbb', SOURCE_VERSION: '3333333cccc' },
+        tryGit: false,
+      }).buildSha,
+      '2222222'
+    );
+    assert.equal(
+      resolveBuildProvenance({
+        cwd: tmpDir,
+        env: { SOURCE_VERSION: '3333333cccc' },
+        tryGit: false,
+      }).buildSha,
+      '3333333'
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

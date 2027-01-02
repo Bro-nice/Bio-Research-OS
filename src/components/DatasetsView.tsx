@@ -14,7 +14,7 @@ interface DatasetsViewProps {
   onLookupConnector: (source: BioConnectorSource, query: string) => Promise<BioConnectorResponse>;
   googleAccessToken?: string | null;
   googleEmail?: string | null;
-  onConnectGoogle?: () => Promise<void>;
+  onConnectGoogle?: () => Promise<boolean | void>;
   onGoogleTokenExpired?: () => void;
   onNotify?: (msg: string) => void;
 }

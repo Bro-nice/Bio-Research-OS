@@ -585,6 +585,23 @@ export function KnowledgeGraphView({
                     >
                       {node.id}
                     </text>
+                    {(node.epistemic?.status === 'STALE' || node.epistemic?.status === 'INVALIDATED') && (
+                      <text
+                        x={layout.nodeWidth - 12}
+                        y={20.5}
+                        textAnchor="end"
+                        fontFamily="JetBrains Mono, monospace"
+                        fontSize={9.5}
+                        fontWeight={600}
+                        fill={
+                          node.epistemic.status === 'INVALIDATED'
+                            ? 'var(--status-invalid)'
+                            : 'var(--status-stale)'
+                        }
+                      >
+                        {node.epistemic.status === 'INVALIDATED' ? 'INVALIDATED' : 'STALE'}
+                      </text>
+                    )}
                     {lines.map((line, i) => (
                       <text
                         key={i}

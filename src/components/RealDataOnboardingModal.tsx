@@ -70,10 +70,11 @@ export function RealDataOnboardingModal({
     if (!open) return;
     let cancelled = false;
     setSubmitError('');
-    apiFetch('/api/bio-engine/health')
+    apiFetch('/api/bio-engine/health?probe=1')
       .then(async (res) => {
         if (cancelled) return;
-        if (res.ok) {
+        const payload = (await res.json().catch(() => null)) as { reachable?: boolean } | null;
+        if (res.ok && payload?.reachable === true) {
           setEngineStatus({
             checked: true,
             reachable: true,
@@ -225,7 +226,7 @@ export function RealDataOnboardingModal({
           latestProject = pipeData.project;
           setExecutionModeLabel('Exploratory local sensitivity check (Welch log2-CPM — PyDESeq2 backend offline)');
         } else {
-          setExecutionModeLabel('Dataset uploaded & validated (DE pending — run from Pipelines view)');
+          throw new Error(pipeData.error || `Exploratory DE pipeline run failed (HTTP ${pipeRes.status}).`);
         }
       }
 

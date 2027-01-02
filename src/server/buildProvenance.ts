@@ -36,19 +36,26 @@ export function resolveBuildProvenance(options?: {
   const env = options?.env ?? process.env;
   const tryGit = options?.tryGit ?? true;
 
+  const validSha = (raw: string | undefined): string => {
+    const s = normalizeShortSha(raw);
+    return s && s !== 'unknown' ? s : '';
+  };
+
+  // Fallback order: VITE_GIT_SHA -> GITHUB_SHA -> COMMIT_SHA -> SOURCE_VERSION -> dist/build-info.json -> git rev-parse --short HEAD -> "unknown"
   const envSha =
-    normalizeShortSha(env.VITE_GIT_SHA) ||
-    normalizeShortSha(env.GITHUB_SHA) ||
-    normalizeShortSha(env.SOURCE_VERSION);
+    validSha(env.VITE_GIT_SHA) ||
+    validSha(env.GITHUB_SHA) ||
+    validSha(env.COMMIT_SHA) ||
+    validSha(env.SOURCE_VERSION);
 
   const fileInfo = readBuildInfoFile(cwd);
-  const fileSha = normalizeShortSha(fileInfo?.buildSha);
+  const fileSha = validSha(fileInfo?.buildSha);
 
   let gitSha = '';
-  if (tryGit && (!envSha || envSha === 'unknown') && (!fileSha || fileSha === 'unknown')) {
+  if (tryGit && !envSha && !fileSha) {
     try {
-      gitSha = normalizeShortSha(
-        execSync('git rev-parse --short=7 HEAD', {
+      gitSha = validSha(
+        execSync('git rev-parse --short HEAD', {
           cwd,
           stdio: ['ignore', 'pipe', 'ignore'],
         })
@@ -60,11 +67,7 @@ export function resolveBuildProvenance(options?: {
     }
   }
 
-  const buildSha =
-    (envSha && envSha !== 'unknown' ? envSha : '') ||
-    (fileSha && fileSha !== 'unknown' ? fileSha : '') ||
-    (gitSha && gitSha !== 'unknown' ? gitSha : '') ||
-    'unknown';
+  const buildSha = envSha || fileSha || gitSha || 'unknown';
 
   const envTime = env.VITE_BUILD_TIME?.trim() || '';
   const fileTime = typeof fileInfo?.buildTime === 'string' ? fileInfo.buildTime.trim() : '';

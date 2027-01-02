@@ -212,9 +212,19 @@ export function IntegrationsView({
                 detail: 'Parameterized multi-profile nextflow.config & samplesheet.csv ready for HPC cluster queues.',
               },
               {
-                name: 'FastAPI Scientific Core + PostgreSQL Adapter',
-                badge: 'SCAFFOLDED',
-                detail: 'External compute scaffold under services/bio-engine/ and services/bio-rust-core/.',
+                name: 'PostgreSQL 16 Adapter (src/server/repository.ts)',
+                badge: 'WIRED*',
+                detail: 'pg.Pool + SQL migrations wired for users/projects. API keys, audit log, and share snapshots remain SQLite WAL-only; mock-pool unit tested.',
+              },
+              {
+                name: 'Cloudflare R2 / S3 Presigned Storage (objectStorage.ts)',
+                badge: 'PARTIAL',
+                detail: 'Server SigV4 PUT/GET/HEAD routes and checksum verification wired. No frontend upload UI callers yet; untested against a live bucket.',
+              },
+              {
+                name: 'BullMQ + Redis Job Queue (src/server/jobQueue.ts)',
+                badge: 'PARTIAL',
+                detail: 'bullmq + ioredis wired when REDIS_URL is set, but job/payload Maps are in-memory (single-API-node); prod falls back to in-memory if unset.',
               },
             ].map((item) => (
               <div key={item.name} className="py-2.5 flex items-start justify-between gap-3">

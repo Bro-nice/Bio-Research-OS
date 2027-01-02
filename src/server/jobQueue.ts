@@ -831,7 +831,21 @@ export async function checkBioEngineHealth(options?: {
     } catch {
       payload = { raw: text.slice(0, 200) };
     }
-    return { reachable: res.ok, status: res.status, baseUrl, payload };
+    const isBioEngine =
+      res.ok &&
+      typeof payload === 'object' &&
+      payload !== null &&
+      (payload as Record<string, unknown>).service === 'bio-research-os-engine';
+    if (res.ok && !isBioEngine) {
+      return {
+        reachable: false,
+        status: res.status,
+        baseUrl,
+        payload,
+        error: `Unexpected service at ${baseUrl}/health (expected service "bio-research-os-engine").`,
+      };
+    }
+    return { reachable: isBioEngine, status: res.status, baseUrl, payload };
   } catch (err) {
     return {
       reachable: false,

@@ -52,6 +52,7 @@ export function ReportModal({
   onRevokeShareSnapshot?: (snapshotId: string) => Promise<void>;
 }) {
   const [exportingCrate, setExportingCrate] = useState(false);
+  const [crateError, setCrateError] = useState('');
   const [tab, setTab] = useState<ExportPreviewTab>('publication');
   const [includeRawReads, setIncludeRawReads] = useState(false);
   const [creatingShare, setCreatingShare] = useState(false);
@@ -89,16 +90,19 @@ export function ReportModal({
 
   const handleDownloadRoCrate = async () => {
     setExportingCrate(true);
+    setCrateError('');
     try {
       const zipBlob = await buildRoCrateZip(project);
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${slug}_rocrate_1_1.zip`;
+      a.download = `${slug}_rocrate_1_3.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
+    } catch (err) {
+      setCrateError(err instanceof Error ? err.message : 'Failed to build RO-Crate 1.3 archive.');
     } finally {
       setExportingCrate(false);
     }
@@ -271,6 +275,12 @@ export function ReportModal({
                 })}
               </ul>
             )}
+          </div>
+        )}
+
+        {crateError && (
+          <div className="px-5 py-2 border-t border-red-500/30 bg-red-500/10 text-[12px] text-red-700 dark:text-red-300">
+            {crateError}
           </div>
         )}
 
@@ -806,7 +816,7 @@ export function AuthModal({
   onLogin: (email: string, password: string) => Promise<void>;
   onRegister: (name: string, email: string, password: string, role: AuthUser['role']) => Promise<void>;
   onSwitchDemo: (profile: 'elena' | 'marcus') => Promise<void>;
-  onGoogleLogin?: () => Promise<void>;
+  onGoogleLogin?: () => Promise<boolean | void>;
   onGoogleSignOut?: () => Promise<void>;
   googleEmail?: string | null;
 }) {
@@ -883,8 +893,10 @@ export function AuthModal({
                 setError('');
                 setGoogleBusy(true);
                 try {
-                  await onGoogleLogin();
-                  onClose();
+                  const signedIn = await onGoogleLogin();
+                  if (signedIn !== false) {
+                    onClose();
+                  }
                 } catch (err) {
                   setError(err instanceof Error ? err.message : 'Google sign-in failed.');
                 } finally {

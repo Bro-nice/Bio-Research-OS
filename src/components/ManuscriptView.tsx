@@ -708,7 +708,7 @@ export function ManuscriptView({
                     <th scope="col" className="py-1.5 font-medium text-right">
                       {method === 'wilcoxon_ranksum' ? 'p-value' : 'padj'}
                     </th>
-                    <th scope="col" className="py-1.5 font-medium text-right">Status</th>
+                    <th scope="col" className="py-1.5 pr-3 font-medium text-right">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)] text-[13px]">
@@ -734,7 +734,7 @@ export function ManuscriptView({
                           {getP(g).toExponential(2)}
                         </td>
                         <td
-                          className="py-2 font-mono text-[12px] text-right"
+                          className="py-2 pr-3 font-mono text-[12px] text-right"
                           style={{
                             color:
                               reg === 'Up'

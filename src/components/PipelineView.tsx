@@ -461,11 +461,24 @@ export function PipelineView({
           <span>Pre-flight statistical guardrails · PyDESeq2 (NB-GLM) requires raw integer counts</span>
           <span>Local Welch / Wilcoxon = exploratory sensitivity checks only</span>
         </div>
-        <div className={`grid gap-2 ${guardrails.length === 1 ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'}`}>
-          {guardrails.map((g) => (
+        <div
+          className={`grid gap-2 ${
+            guardrails.length === 1
+              ? 'grid-cols-1'
+              : guardrails.length === 3
+                ? 'grid-cols-1 md:grid-cols-3'
+                : 'grid-cols-1 md:grid-cols-2'
+          }`}
+        >
+          {guardrails.map((g, idx) => (
             <div
               key={g.id}
-              className="px-3.5 py-2.5 border rounded-[2px] bg-[var(--bg-elevated)] flex items-start justify-between gap-3 text-[12px]"
+              data-testid="preflight-guardrail-card"
+              className={`px-3.5 py-2.5 border rounded-[2px] bg-[var(--bg-elevated)] flex items-start justify-between gap-3 text-[12px] ${
+                guardrails.length > 3 && guardrails.length % 2 === 1 && idx === guardrails.length - 1
+                  ? 'md:col-span-2'
+                  : ''
+              }`}
               style={{
                 borderColor:
                   g.severity === 'critical'

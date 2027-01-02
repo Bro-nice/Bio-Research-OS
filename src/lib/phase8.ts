@@ -511,7 +511,7 @@ export function propagateClaimStaleFromTable(
 }
 
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
-const SECRET_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|bos_[A-Za-z0-9_-]{16,}|snp_[a-f0-9]{24,})\b/g;
+const SECRET_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|bios_[A-Za-z0-9_-]{12,}|bos_[A-Za-z0-9_-]{16,}|snp_[a-f0-9]{24,}|inv-[a-f0-9]{12})\b/g;
 
 function redactPublicText(text: string): string {
   return text.replace(EMAIL_RE, '[redacted-email]').replace(SECRET_RE, '[redacted-secret]');
